@@ -1,0 +1,186 @@
+import type { ComputedToolpath, MachineSettings, PartContour, Point2D } from '../types/cad';
+import { getWorldHoles, getWorldPoints } from './geometry';
+
+const fmt = (n: number) => n.toFixed(3);
+
+/**
+ * Generates an AutoCAD R12 (AC1009) ASCII DXF with millimeters ($INSUNITS = 4)
+ * containing the single continuous hot-wire cut path as a POLYLINE on layer CUT_PATH,
+ * optionally accompanied by the machine bed outline and reference part contours.
+ */
+export function generateDxfExport(
+  parts: PartContour[],
+  toolpath: ComputedToolpath,
+  settings: MachineSettings,
+): string {
+  const lines: string[] = [];
+
+  const push = (code: number, value: string | number) => {
+    lines.push(String(code), String(value));
+  };
+
+  // HEADER section
+  push(0, 'SECTION');
+  push(2, 'HEADER');
+  push(9, '$ACADVER');
+  push(1, 'AC1009');
+  push(9, '$INSUNITS');
+  push(70, 4); // Millimeters
+  push(9, '$EXTMIN');
+  push(10, fmt(0));
+  push(20, fmt(0));
+  push(30, fmt(0));
+  push(9, '$EXTMAX');
+  push(10, fmt(settings.bedWidth));
+  push(20, fmt(settings.bedHeight));
+  push(30, fmt(0));
+  push(0, 'ENDSEC');
+
+  // TABLES section (Layer definitions for SoftCUT / CorelDraw / CAD color clarity)
+  push(0, 'SECTION');
+  push(2, 'TABLES');
+  push(0, 'TABLE');
+  push(2, 'LAYER');
+  push(70, 3);
+
+  const writeLayer = (name: string, aciColor: number) => {
+    push(0, 'LAYER');
+    push(2, name);
+    push(70, 0);
+    push(62, aciColor);
+    push(6, 'CONTINUOUS');
+  };
+
+  writeLayer('CUT_PATH', 30); // Thermal orange
+  if (settings.includeRefPartsInExport) writeLayer('PARTS_REF', 5); // Cobalt blue
+  if (settings.includeBedBoundsInExport) writeLayer('BED_BOUNDS', 8); // Subtle slate gray
+
+  push(0, 'ENDTAB');
+  push(0, 'ENDSEC');
+
+  const writePolyline = (pts: Point2D[], layer: string, closed = false) => {
+    if (pts.length < 2) return;
+    push(0, 'POLYLINE');
+    push(8, layer);
+    push(66, 1);
+    push(10, '0.0');
+    push(20, '0.0');
+    push(30, '0.0');
+    push(70, closed ? 1 : 0);
+    for (const p of pts) {
+      push(0, 'VERTEX');
+      push(8, layer);
+      push(10, fmt(p.x));
+      push(20, fmt(p.y));
+      push(30, '0.0');
+    }
+    push(0, 'SEQEND');
+    push(8, layer);
+  };
+
+  // ENTITIES section
+  push(0, 'SECTION');
+  push(2, 'ENTITIES');
+
+  if (settings.includeBedBoundsInExport) {
+    writePolyline(
+      [
+        { x: 0, y: 0 },
+        { x: settings.bedWidth, y: 0 },
+        { x: settings.bedWidth, y: settings.bedHeight },
+        { x: 0, y: settings.bedHeight },
+      ],
+      'BED_BOUNDS',
+      true,
+    );
+  }
+
+  if (settings.includeRefPartsInExport) {
+    for (const part of parts) {
+      writePolyline(getWorldPoints(part), 'PARTS_REF', true);
+      for (const hole of getWorldHoles(part)) {
+        writePolyline(hole, 'PARTS_REF', true);
+      }
+    }
+  }
+
+  // Primary continuous hot-wire cut path
+  if (toolpath.polyline.length >= 2) {
+    writePolyline(toolpath.polyline, 'CUT_PATH', false);
+  }
+
+  push(0, 'ENDSEC');
+  push(0, 'EOF');
+
+  return lines.join('\n');
+}
+
+/**
+ * Generates HPGL/PLT format compatible with Coner SoftCUT / ThermoCut C1/60
+ * and CorelDraw plotter workflows (40 plotter units per millimeter = 1016 DPI).
+ */
+export function generatePltExport(
+  parts: PartContour[],
+  toolpath: ComputedToolpath,
+  settings: MachineSettings,
+): string {
+  const UNITS_PER_MM = 40;
+  const toUnits = (mm: number) => Math.round(mm * UNITS_PER_MM);
+
+  const cmds: string[] = ['IN;', 'VS10;'];
+
+  if (settings.includeBedBoundsInExport) {
+    const w = toUnits(settings.bedWidth);
+    const h = toUnits(settings.bedHeight);
+    cmds.push('SP2;');
+    cmds.push(`PU0,0;`);
+    cmds.push(`PD${w},0,${w},${h},0,${h},0,0;`);
+    cmds.push('PU;');
+  }
+
+  if (settings.includeRefPartsInExport && parts.length > 0) {
+    cmds.push('SP3;');
+    for (const part of parts) {
+      const loops = [getWorldPoints(part), ...getWorldHoles(part)];
+      for (const wPts of loops) {
+        if (wPts.length < 3) continue;
+        cmds.push(`PU${toUnits(wPts[0].x)},${toUnits(wPts[0].y)};`);
+        const coords = wPts.slice(1).map((p) => `${toUnits(p.x)},${toUnits(p.y)}`);
+        coords.push(`${toUnits(wPts[0].x)},${toUnits(wPts[0].y)}`);
+        cmds.push(`PD${coords.join(',')};`);
+        cmds.push('PU;');
+      }
+    }
+  }
+
+  // Primary continuous cut path on Pen 1
+  if (toolpath.polyline.length >= 2) {
+    cmds.push('SP1;');
+    const first = toolpath.polyline[0];
+    cmds.push(`PU${toUnits(first.x)},${toUnits(first.y)};`);
+
+    // Chunk PD commands gently so older SoftCUT parsers stay well under line length limits
+    const CHUNK = 40;
+    const rest = toolpath.polyline.slice(1);
+    for (let i = 0; i < rest.length; i += CHUNK) {
+      const slice = rest.slice(i, i + CHUNK);
+      const pairs = slice.map((p) => `${toUnits(p.x)},${toUnits(p.y)}`).join(',');
+      cmds.push(`PD${pairs};`);
+    }
+    cmds.push('PU;');
+  }
+
+  return cmds.join('\n');
+}
+
+export function triggerTextDownload(content: string, filename: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

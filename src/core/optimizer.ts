@@ -1,0 +1,1989 @@
+import type {
+  BoundingBox,
+  BridgeCrossingIssue,
+  ComputedToolpath,
+  EntryCornerStatus,
+  MachineSettings,
+  OptimizationSummary,
+  OverlapPairIssue,
+  PartContour,
+  PartPathReport,
+  PartTransform,
+  Point2D,
+  StartEdge,
+  ToolpathSegment,
+  ValidationResult,
+} from '../types/cad';
+import {
+  dist,
+  getBoundingBox,
+  getCandidateCorners,
+  getWorldHoles,
+  getWorldPoints,
+  isPolygonInBed,
+  normalizeAngleDeg,
+  normalizeVec,
+  polygonsOverlapOrTooClose,
+  polygonPerimeter,
+  polylineLength,
+  segmentCrossesPolygonInterior,
+  segmentsIntersect,
+  transformDirection,
+  bboxesOverlap,
+} from './geometry';
+import { routeSafeBridge, type ObstaclePoly } from './router';
+
+export function getStartAnchor(
+  _edge: StartEdge,
+  _bedWidth: number,
+  _bedHeight: number,
+  _target?: Point2D,
+): Point2D {
+  return { x: 0, y: 0 };
+}
+
+interface CornerChoice {
+  entryIdx: number;
+  exitIdx: number;
+  status: EntryCornerStatus;
+  turnAngleDeg: number;
+}
+
+/** Pick the best sharp corner on a part relative to incoming point and outgoing point */
+function chooseBestSingleCorner(
+  part: PartContour,
+  worldPts: Point2D[],
+  prevPt: Point2D,
+  nextPt: Point2D | null,
+  respectPinned: boolean,
+): CornerChoice {
+  const candidates = getCandidateCorners(part);
+
+  if (respectPinned && part.pinnedEntryCornerIndex !== null && part.pinnedEntryCornerIndex < worldPts.length) {
+    const pinnedMeta = part.corners.find((c) => c.index === part.pinnedEntryCornerIndex);
+    return {
+      entryIdx: part.pinnedEntryCornerIndex,
+      exitIdx: part.pinnedEntryCornerIndex,
+      status: pinnedMeta ? 'pinned_sharp' : 'pinned_smooth',
+      turnAngleDeg: pinnedMeta?.turnAngleDeg ?? 0,
+    };
+  }
+
+  let bestIdx = candidates[0]?.index ?? 0;
+  let bestTurn = candidates[0]?.turnAngleDeg ?? 0;
+  let bestIsSharp = candidates[0]?.isSharp ?? false;
+  let bestScore = Infinity;
+
+  for (const c of candidates) {
+    const pt = worldPts[c.index];
+    const dPrev = dist(prevPt, pt);
+    const dNext = nextPt ? dist(pt, nextPt) : 0;
+
+    // Outward corner alignment bonus: incoming wire should approach from outside the corner apex
+    const outDir = transformDirection(c.outwardNormal, part.transform);
+    const toPrev = normalizeVec({ x: prevPt.x - pt.x, y: prevPt.y - pt.y });
+    const alignPrev = toPrev.x * outDir.x + toPrev.y * outDir.y; // +1 = dead-on straight entry into apex
+
+    let alignNext = 0;
+    if (nextPt) {
+      const toNext = normalizeVec({ x: nextPt.x - pt.x, y: nextPt.y - pt.y });
+      alignNext = toNext.x * outDir.x + toNext.y * outDir.y;
+    }
+
+    // Strongly reward exposed convex sharp corners & outward alignment; penalize concave notches
+    const n = worldPts.length;
+    const prevV = worldPts[(c.index - 1 + n) % n];
+    const nextV = worldPts[(c.index + 1) % n];
+    const cross =
+      (pt.x - prevV.x) * (nextV.y - pt.y) - (pt.y - prevV.y) * (nextV.x - pt.x);
+    const windingSign = part.transform.flipX !== part.transform.flipY ? -1 : 1;
+    const isConcave = cross * windingSign < -1e-2;
+    const sharpBonus = c.isSharp ? (isConcave ? 45 : -45) : 80;
+    const alignPenalty = (1 - alignPrev) * 35 + (nextPt ? (1 - alignNext) * 20 : 0);
+    const score = dPrev + dNext * 0.75 + sharpBonus + alignPenalty;
+
+    if (score < bestScore) {
+      bestScore = score;
+      bestIdx = c.index;
+      bestTurn = c.turnAngleDeg;
+      bestIsSharp = c.isSharp;
+    }
+  }
+
+  return {
+    entryIdx: bestIdx,
+    exitIdx: bestIdx,
+    status: bestIsSharp ? 'sharp' : 'fallback_smooth',
+    turnAngleDeg: bestTurn,
+  };
+}
+
+function closestPointOnSegment(p: Point2D, a: Point2D, b: Point2D): { pt: Point2D; t: number; d: number } {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-12) return { pt: { x: a.x, y: a.y }, t: 0, d: dist(p, a) };
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const pt = { x: a.x + dx * t, y: a.y + dy * t };
+  return { pt, t, d: dist(p, pt) };
+}
+
+interface HoleFirstEntryResult {
+  choice: CornerChoice;
+  holeVertexIdx: number;
+  /** When entering perpendicular to a straight edge instead of a vertex */
+  customOuterPt?: Point2D;
+  /** Vertex index immediately before customOuterPt on the outer polygon */
+  edgeStartIdx?: number;
+}
+
+/**
+ * For single-hole parts (especially rounded rings, ovals, bezels, tri-cams, hex nuts,
+ * and letters like A, O, R), pick the outer entry that makes the through-material slit
+ * into the hole as short as possible, goes straight inside to cut the hole first,
+ * returns along the exact same slit, and then cuts the outer contour.
+ */
+function chooseBestHoleFirstEntry(
+  part: PartContour,
+  worldPts: Point2D[],
+  holes: Point2D[][],
+  prevPt: Point2D,
+  nextPt: Point2D | null,
+  respectPinned: boolean,
+): HoleFirstEntryResult {
+  const hole = holes[0];
+  const nOut = worldPts.length;
+  const sharpMap = new Map(part.corners.map((c) => [c.index, c]));
+
+  const findBestHoleVertForPoint = (oPt: Point2D) => {
+    let minHv = 0;
+    let minD = Infinity;
+    for (let hv = 0; hv < hole.length; hv++) {
+      const d = dist(oPt, hole[hv]);
+      if (d < minD) {
+        minD = d;
+        minHv = hv;
+      }
+    }
+    if (!slitPenalizesGeometry(oPt, hole[minHv], worldPts, holes, 0)) {
+      return { hv: minHv, d: minD, blocked: false };
+    }
+    const ranked = hole
+      .map((hPt, hv) => ({ hv, d: dist(oPt, hPt) }))
+      .sort((a, b) => a.d - b.d);
+    for (let r = 1; r < ranked.length; r++) {
+      const cand = ranked[r];
+      if (!slitPenalizesGeometry(oPt, hole[cand.hv], worldPts, holes, 0)) {
+        return { hv: cand.hv, d: cand.d, blocked: false };
+      }
+    }
+    return { hv: minHv, d: minD, blocked: true };
+  };
+
+  if (respectPinned && part.pinnedEntryCornerIndex !== null && part.pinnedEntryCornerIndex < nOut) {
+    const entryIdx = part.pinnedEntryCornerIndex;
+    const pinnedMeta = sharpMap.get(entryIdx);
+    const { hv } = findBestHoleVertForPoint(worldPts[entryIdx]);
+    return {
+      choice: {
+        entryIdx,
+        exitIdx: entryIdx,
+        status: pinnedMeta ? 'pinned_sharp' : 'pinned_smooth',
+        turnAngleDeg: pinnedMeta?.turnAngleDeg ?? 0,
+      },
+      holeVertexIdx: hv,
+    };
+  }
+
+  interface Candidate {
+    entryIdx: number;
+    pt: Point2D;
+    hv: number;
+    wallDist: number;
+    blocked: boolean;
+    isSharp: boolean;
+    turnAngleDeg: number;
+    outDir: Point2D;
+    customOuterPt?: Point2D;
+    edgeStartIdx?: number;
+  }
+
+  const candidates: Candidate[] = [];
+
+  // 1. Evaluate all outer vertices (subsample only on very dense curves > 96 verts)
+  const stride = nOut > 96 ? Math.max(1, Math.floor(nOut / 72)) : 1;
+  const vertexIndices = new Set<number>();
+  for (const c of part.corners) vertexIndices.add(c.index);
+  for (let i = 0; i < nOut; i += stride) vertexIndices.add(i);
+
+  for (const idx of vertexIndices) {
+    const pt = worldPts[idx];
+    const { hv, d: wallDist, blocked } = findBestHoleVertForPoint(pt);
+    const sharpMeta = sharpMap.get(idx);
+    const outDir = sharpMeta
+      ? transformDirection(sharpMeta.outwardNormal, part.transform)
+      : normalizeVec({ x: pt.x - part.transform.x, y: pt.y - part.transform.y });
+    candidates.push({
+      entryIdx: idx,
+      pt,
+      hv,
+      wallDist,
+      blocked,
+      isSharp: Boolean(sharpMeta),
+      turnAngleDeg: sharpMeta?.turnAngleDeg ?? 0,
+      outDir,
+    });
+  }
+
+  // 2. Evaluate perpendicular mid-edge projections onto straight outer edges so flat-sided
+  //    parts (e.g. Hex Nut, Tri Cam, Rounded Bezel) can cut straight across the thinnest wall.
+  let minVertSlit = Infinity;
+  for (const c of candidates) {
+    if (!c.blocked && c.wallDist < minVertSlit) minVertSlit = c.wallDist;
+  }
+
+  for (let i = 0; i < nOut; i++) {
+    const a = worldPts[i];
+    const b = worldPts[(i + 1) % nOut];
+    const edgeLen = dist(a, b);
+    if (edgeLen < 12) continue; // Tiny curve chord already well-represented by vertices
+    const midX = (a.x + b.x) * 0.5;
+    const midY = (a.y + b.y) * 0.5;
+    const halfEdge = edgeLen * 0.5;
+    for (let hv = 0; hv < hole.length; hv++) {
+      const hPt = hole[hv];
+      if (Math.hypot(hPt.x - midX, hPt.y - midY) - halfEdge + 4.0 >= minVertSlit) continue;
+      const proj = closestPointOnSegment(hPt, a, b);
+      if (proj.t <= 0.06 || proj.t >= 0.94) continue;
+      // Only add mid-edge entry if it beats the shortest vertex slit by a meaningful margin (> 4 mm)
+      if (proj.d + 4.0 >= minVertSlit) continue;
+      if (slitPenalizesGeometry(proj.pt, hPt, worldPts, holes, 0)) continue;
+      const edgeDir = normalizeVec({ x: b.x - a.x, y: b.y - a.y });
+      const rawOut = { x: edgeDir.y, y: -edgeDir.x };
+      const toCenter = { x: proj.pt.x - hPt.x, y: proj.pt.y - hPt.y };
+      const outDir = rawOut.x * toCenter.x + rawOut.y * toCenter.y >= 0 ? rawOut : { x: -rawOut.x, y: -rawOut.y };
+      candidates.push({
+        entryIdx: i,
+        pt: proj.pt,
+        hv,
+        wallDist: proj.d,
+        blocked: false,
+        isSharp: false,
+        turnAngleDeg: 0,
+        outDir,
+        customOuterPt: proj.pt,
+        edgeStartIdx: i,
+      });
+    }
+  }
+
+  let minValidWallDist = Infinity;
+  for (const c of candidates) {
+    if (!c.blocked && c.wallDist < minValidWallDist) {
+      minValidWallDist = c.wallDist;
+    }
+  }
+  if (!Number.isFinite(minValidWallDist)) minValidWallDist = 0;
+
+  let best = candidates[0];
+  let bestScore = Infinity;
+
+  for (const c of candidates) {
+    const dPrev = dist(prevPt, c.pt);
+    const dNext = nextPt ? dist(c.pt, nextPt) : 0;
+
+    // Primary priority: shortest possible through-material slit into the hole!
+    // Excess slit beyond minValidWallDist is heavily penalized so we never slice across thick
+    // sections (like the top peak of Letter A) when a short inner-corner wall exists.
+    const excessWall = Math.max(0, c.wallDist - minValidWallDist);
+    const slitPenalty = excessWall * 18;
+
+    // Gentle sharp-corner tie-breaker (both convex and concave corners hide dwell marks)
+    const sharpTieBreak = part.corners.length > 0 && c.isSharp ? -14 : 0;
+
+    const toPrev = normalizeVec({ x: prevPt.x - c.pt.x, y: prevPt.y - c.pt.y });
+    const alignPrev = toPrev.x * c.outDir.x + toPrev.y * c.outDir.y;
+    const alignPenalty = (1 - alignPrev) * 16;
+
+    const score =
+      slitPenalty +
+      dPrev +
+      dNext * 0.65 +
+      sharpTieBreak +
+      alignPenalty +
+      (c.blocked ? 5000 : 0);
+
+    if (score < bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+
+  return {
+    choice: {
+      entryIdx: best.entryIdx,
+      exitIdx: best.entryIdx,
+      status: best.customOuterPt ? 'fallback_smooth' : best.isSharp ? 'sharp' : 'fallback_smooth',
+      turnAngleDeg: best.turnAngleDeg,
+    },
+    holeVertexIdx: best.hv,
+    customOuterPt: best.customOuterPt,
+    edgeStartIdx: best.edgeStartIdx,
+  };
+}
+
+/** Pick an entry corner facing `prevPt` and a distinct exit corner facing `nextPt` for Split Pass mode */
+function chooseSplitCorners(
+  part: PartContour,
+  worldPts: Point2D[],
+  prevPt: Point2D,
+  nextPt: Point2D,
+  respectPinned: boolean,
+): CornerChoice {
+  const candidates = getCandidateCorners(part);
+  let entryIdx = candidates[0]?.index ?? 0;
+  let exitIdx = candidates[Math.min(1, candidates.length - 1)]?.index ?? 0;
+  let entryTurn = 0;
+  let entryIsSharp = false;
+  let pinnedUsed = false;
+
+  if (respectPinned && part.pinnedEntryCornerIndex !== null && part.pinnedEntryCornerIndex < worldPts.length) {
+    entryIdx = part.pinnedEntryCornerIndex;
+    const meta = part.corners.find((c) => c.index === entryIdx);
+    entryTurn = meta?.turnAngleDeg ?? 0;
+    entryIsSharp = Boolean(meta);
+    pinnedUsed = true;
+  } else {
+    let bestIn = Infinity;
+    for (const c of candidates) {
+      const pt = worldPts[c.index];
+      const outDir = transformDirection(c.outwardNormal, part.transform);
+      const toPrev = normalizeVec({ x: prevPt.x - pt.x, y: prevPt.y - pt.y });
+      const align = toPrev.x * outDir.x + toPrev.y * outDir.y;
+      const score = dist(prevPt, pt) + (1 - align) * 40 + (c.isSharp ? -40 : 60);
+      if (score < bestIn) {
+        bestIn = score;
+        entryIdx = c.index;
+        entryTurn = c.turnAngleDeg;
+        entryIsSharp = c.isSharp;
+      }
+    }
+  }
+
+  if (respectPinned && part.pinnedExitCornerIndex !== null && part.pinnedExitCornerIndex < worldPts.length) {
+    exitIdx = part.pinnedExitCornerIndex;
+  } else {
+    let bestOut = Infinity;
+    for (const c of candidates) {
+      if (c.index === entryIdx && candidates.length > 1) continue;
+      const pt = worldPts[c.index];
+      const outDir = transformDirection(c.outwardNormal, part.transform);
+      const toNext = normalizeVec({ x: nextPt.x - pt.x, y: nextPt.y - pt.y });
+      const align = toNext.x * outDir.x + toNext.y * outDir.y;
+      const score = dist(pt, nextPt) + (1 - align) * 40 + (c.isSharp ? -35 : 50);
+      if (score < bestOut) {
+        bestOut = score;
+        exitIdx = c.index;
+      }
+    }
+  }
+
+  return {
+    entryIdx,
+    exitIdx,
+    status: pinnedUsed
+      ? entryIsSharp
+        ? 'pinned_sharp'
+        : 'pinned_smooth'
+      : entryIsSharp
+        ? 'sharp'
+        : 'fallback_smooth',
+    turnAngleDeg: entryTurn,
+  };
+}
+
+interface HoleAttachment {
+  holeIndex: number;
+  holePts: Point2D[];
+  holeVertexIdx: number;
+  arcPos: number;
+  distMm: number;
+  /** Optional perpendicular mid-edge point along segment arcPts[arcPos] -> arcPts[arcPos + 1] */
+  customOuterPt?: Point2D;
+}
+
+/**
+ * Checks whether a candidate slit segment from outer rim -> hole rim travels purely
+ * through solid foam without crossing another outer edge or another hole.
+ */
+function slitPenalizesGeometry(
+  outerPt: Point2D,
+  holePt: Point2D,
+  outerPoly: Point2D[],
+  holes: Point2D[][],
+  currentHoleIndex: number,
+): boolean {
+  const nOut = outerPoly.length;
+  for (let i = 0; i < nOut; i++) {
+    if (segmentsIntersect(outerPt, holePt, outerPoly[i], outerPoly[(i + 1) % nOut], true)) {
+      return true;
+    }
+  }
+  for (let h = 0; h < holes.length; h++) {
+    if (h === currentHoleIndex) continue;
+    const otherHole = holes[h];
+    if (segmentCrossesPolygonInterior(outerPt, holePt, otherHole)) {
+      return true;
+    }
+  }
+  // Also reject slits that cut across the interior of the target hole itself
+  const nHole = holes[currentHoleIndex].length;
+  for (let i = 0; i < nHole; i++) {
+    if (
+      segmentsIntersect(
+        outerPt,
+        holePt,
+        holes[currentHoleIndex][i],
+        holes[currentHoleIndex][(i + 1) % nHole],
+        true,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * For each requested hole, pick the shortest valid zero-width slit connecting it
+ * to a vertex (or perpendicular mid-edge point if > 4 mm shorter) along `arcPts`.
+ */
+function computeHoleAttachmentsForArc(
+  part: PartContour,
+  outerPoly: Point2D[],
+  holes: Point2D[][],
+  holeIndices: number[],
+  arcPts: Point2D[],
+  arcOriginalIndices: number[],
+  allowEndVertex: boolean,
+): HoleAttachment[] {
+  if (holeIndices.length === 0 || arcPts.length === 0) return [];
+  const sharpSet = new Set(part.corners.map((c) => c.index));
+  const maxPos = allowEndVertex ? arcPts.length - 1 : Math.max(0, arcPts.length - 2);
+  const attachments: HoleAttachment[] = [];
+
+  for (const hIdx of holeIndices) {
+    const hole = holes[hIdx];
+    let bestScore = Infinity;
+    let bestPos = 0;
+    let bestHoleV = 0;
+    let bestDist = Infinity;
+    let bestCustomPt: Point2D | undefined;
+
+    for (let p = 0; p <= maxPos; p++) {
+      const oPt = arcPts[p];
+      const sharpBonus = sharpSet.has(arcOriginalIndices[p]) ? -3.5 : 0;
+      let minHv = 0;
+      let minD = Infinity;
+      for (let hv = 0; hv < hole.length; hv++) {
+        const d = dist(oPt, hole[hv]);
+        if (d < minD) {
+          minD = d;
+          minHv = hv;
+        }
+      }
+      if (minD + sharpBonus >= bestScore) continue;
+      if (!slitPenalizesGeometry(oPt, hole[minHv], outerPoly, holes, hIdx)) {
+        const score = minD + sharpBonus;
+        if (score < bestScore) {
+          bestScore = score;
+          bestPos = p;
+          bestHoleV = minHv;
+          bestDist = minD;
+          bestCustomPt = undefined;
+        }
+        continue;
+      }
+      const ranked = hole
+        .map((hPt, hv) => ({ hv, d: dist(oPt, hPt) }))
+        .sort((a, b) => a.d - b.d);
+      for (let r = 1; r < ranked.length; r++) {
+        const cand = ranked[r];
+        if (cand.d + sharpBonus >= bestScore) break;
+        const collides = slitPenalizesGeometry(oPt, hole[cand.hv], outerPoly, holes, hIdx);
+        const score = cand.d + sharpBonus + (collides ? 5000 : 0);
+        if (score < bestScore) {
+          bestScore = score;
+          bestPos = p;
+          bestHoleV = cand.hv;
+          bestDist = cand.d;
+          bestCustomPt = undefined;
+        }
+        if (!collides) break;
+      }
+    }
+
+    // Check perpendicular mid-edge attachments along straight edges when > 4 mm shorter
+    const bestVertDist = bestDist;
+    for (let p = 0; p < arcPts.length - 1; p++) {
+      const a = arcPts[p];
+      const b = arcPts[p + 1];
+      if (dist(a, b) < 12) continue;
+      for (let hv = 0; hv < hole.length; hv++) {
+        const hPt = hole[hv];
+        const proj = closestPointOnSegment(hPt, a, b);
+        if (proj.t <= 0.06 || proj.t >= 0.94) continue;
+        if (proj.d + 4.0 >= bestVertDist || proj.d >= bestDist) continue;
+        if (slitPenalizesGeometry(proj.pt, hPt, outerPoly, holes, hIdx)) continue;
+        bestScore = proj.d;
+        bestPos = p;
+        bestHoleV = hv;
+        bestDist = proj.d;
+        bestCustomPt = proj.pt;
+      }
+    }
+
+    attachments.push({
+      holeIndex: hIdx,
+      holePts: hole,
+      holeVertexIdx: bestHoleV,
+      arcPos: bestPos,
+      distMm: bestDist,
+      customOuterPt: bestCustomPt,
+    });
+  }
+
+  return attachments;
+}
+
+/**
+ * Emit an arc of the outer contour while branching into attached inner holes via
+ * zero-width hot-wire slits (outerPt -> holePt -> full 360° hole -> outerPt).
+ */
+function emitArcWithHoleSlits(
+  arcPts: Point2D[],
+  attachments: HoleAttachment[],
+  part: PartContour,
+  pushSegment: (
+    kind: ToolpathSegment['kind'],
+    pts: Point2D[],
+    part?: PartContour,
+    detoured?: boolean,
+  ) => void,
+) {
+  if (attachments.length === 0) {
+    pushSegment('perimeter', arcPts, part);
+    return;
+  }
+
+  const byVertex = new Map<number, HoleAttachment[]>();
+  const byEdge = new Map<number, HoleAttachment[]>();
+  for (const att of attachments) {
+    const map = att.customOuterPt ? byEdge : byVertex;
+    const list = map.get(att.arcPos) ?? [];
+    list.push(att);
+    map.set(att.arcPos, list);
+  }
+  for (const list of byVertex.values()) {
+    list.sort((a, b) => a.distMm - b.distMm);
+  }
+
+  const emitHole = (anchorPt: Point2D, att: HoleAttachment) => {
+    const hLen = att.holePts.length;
+    const hEntry = att.holePts[att.holeVertexIdx];
+    pushSegment('slit', [anchorPt, hEntry], part);
+    const holeLoop: Point2D[] = [];
+    for (let m = 0; m <= hLen; m++) {
+      holeLoop.push(att.holePts[(att.holeVertexIdx + m) % hLen]);
+    }
+    pushSegment('perimeter', holeLoop, part);
+    pushSegment('slit', [hEntry, anchorPt], part);
+  };
+
+  let currentArc: Point2D[] = [];
+  for (let k = 0; k < arcPts.length; k++) {
+    const pt = arcPts[k];
+    currentArc.push(pt);
+    const here = byVertex.get(k);
+    if (here && here.length > 0) {
+      if (currentArc.length >= 2) {
+        pushSegment('perimeter', currentArc, part);
+      }
+      for (const att of here) emitHole(pt, att);
+      currentArc = [pt];
+    }
+
+    const edgeAtts = byEdge.get(k);
+    if (edgeAtts && edgeAtts.length > 0 && k < arcPts.length - 1) {
+      const nextPt = arcPts[k + 1];
+      edgeAtts.sort(
+        (a, b) => dist(pt, a.customOuterPt!) - dist(pt, b.customOuterPt!),
+      );
+      for (const att of edgeAtts) {
+        const mid = att.customOuterPt!;
+        currentArc.push(mid);
+        if (currentArc.length >= 2) {
+          pushSegment('perimeter', currentArc, part);
+        }
+        emitHole(mid, att);
+        currentArc = [mid];
+      }
+      void nextPt;
+    }
+  }
+  if (currentArc.length >= 2) {
+    pushSegment('perimeter', currentArc, part);
+  }
+}
+
+function sliceClosedArcIndices(n: number, startIdx: number, endIdx: number, forward: boolean): number[] {
+  const out: number[] = [startIdx];
+  let curr = startIdx;
+  const step = forward ? 1 : -1;
+  let guard = 0;
+  while (curr !== endIdx && guard < n + 1) {
+    curr = (curr + step + n) % n;
+    out.push(curr);
+    guard++;
+  }
+  return out;
+}
+
+/** Build the complete continuous hot-wire toolpath from current part order & transforms */
+export function computeToolpath(
+  parts: PartContour[],
+  settings: MachineSettings,
+  allowDetours = true,
+): ComputedToolpath {
+  const ordered = [...parts].sort((a, b) => a.order - b.order);
+  const startFallback = getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight);
+
+  if (ordered.length === 0) {
+    return {
+      segments: [],
+      polyline: [startFallback],
+      cumulativeDist: [0],
+      startPoint: startFallback,
+      endPoint: startFallback,
+      totalLengthMm: 0,
+      cutLengthMm: 0,
+      bridgeLengthMm: 0,
+      leadInLengthMm: 0,
+      returnLengthMm: 0,
+      partReports: [],
+      sharpEntryCount: 0,
+      detourCount: 0,
+      totalParts: 0,
+      holeCount: 0,
+      estimatedTimeSec: 0,
+    };
+  }
+
+  const worldMap = new Map<string, Point2D[]>();
+  const holesMap = new Map<string, Point2D[][]>();
+  const centerMap = new Map<string, Point2D>();
+  const obstacles: ObstaclePoly[] = [];
+  let holeCount = 0;
+  for (const p of ordered) {
+    const wPts = getWorldPoints(p);
+    const wHoles = getWorldHoles(p);
+    holeCount += wHoles.length;
+    worldMap.set(p.id, wPts);
+    holesMap.set(p.id, wHoles);
+    centerMap.set(p.id, { x: p.transform.x, y: p.transform.y });
+    obstacles.push({ id: p.id, pts: wPts, bb: getBoundingBox(wPts) });
+  }
+
+  const segments: ToolpathSegment[] = [];
+  const partReports: PartPathReport[] = [];
+
+  let cursor = getStartAnchor(
+    settings.startEdge,
+    settings.bedWidth,
+    settings.bedHeight,
+    centerMap.get(ordered[0].id),
+  );
+  const trueStartPoint = { ...cursor };
+  let totalDist = 0;
+
+  const pushSegment = (
+    kind: ToolpathSegment['kind'],
+    pts: Point2D[],
+    part?: PartContour,
+    detoured = false,
+  ) => {
+    if (pts.length < 2) return;
+    const len = polylineLength(pts);
+    if (len < 1e-4) return;
+    segments.push({
+      kind,
+      points: pts,
+      lengthMm: len,
+      startDistMm: totalDist,
+      endDistMm: totalDist + len,
+      partId: part?.id,
+      partName: part?.name,
+      detoured,
+    });
+    totalDist += len;
+    cursor = { ...pts[pts.length - 1] };
+  };
+
+  const bridgeCache = new Map<string, { points: Point2D[]; detoured: boolean }>();
+  const getCachedBridge = (fromPt: Point2D, toPt: Point2D) => {
+    const key = `${fromPt.x.toFixed(1)},${fromPt.y.toFixed(1)}->${toPt.x.toFixed(1)},${toPt.y.toFixed(1)}`;
+    let hit = bridgeCache.get(key);
+    if (!hit) {
+      hit = routeSafeBridge(
+        fromPt,
+        toPt,
+        obstacles,
+        settings.bedWidth,
+        settings.bedHeight,
+        settings.clearanceMm,
+      );
+      bridgeCache.set(key, hit);
+    }
+    return hit;
+  };
+
+  const pushTravelSegment = (
+    kind: 'lead_in' | 'bridge' | 'return',
+    target: Point2D,
+    part?: PartContour,
+  ) => {
+    if (dist(cursor, target) < 1e-4) return;
+    if (allowDetours) {
+      const routed = getCachedBridge(cursor, target);
+      pushSegment(kind, routed.points, part, routed.detoured);
+    } else {
+      pushSegment(kind, [cursor, target], part, false);
+    }
+  };
+
+  /** Emit a complete 1-point part (shortest-slit hole-first for 1 hole, single sharp corner otherwise) */
+  const emitCompleteSinglePart = (
+    part: PartContour,
+    orderIdx: number,
+    nextTarget: Point2D | null,
+    isFirst: boolean,
+  ) => {
+    const wPts = worldMap.get(part.id)!;
+    const wHoles = holesMap.get(part.id)!;
+
+    if (allowDetours && wHoles.length === 1) {
+      const { choice: ch, holeVertexIdx, customOuterPt, edgeStartIdx } = chooseBestHoleFirstEntry(
+        part,
+        wPts,
+        wHoles,
+        cursor,
+        nextTarget,
+        settings.respectPinnedCorners,
+      );
+      const entryPt = customOuterPt ?? wPts[ch.entryIdx];
+      const hole = wHoles[0];
+      const holeEntry = hole[holeVertexIdx];
+
+      pushTravelSegment(isFirst ? 'lead_in' : 'bridge', entryPt, part);
+
+      // 1. Cut straight inside to the hole via the shortest material slit
+      pushSegment('slit', [entryPt, holeEntry], part);
+      // 2. Cut full 360° inner hole while outer Styrodur piece stays rigidly supported
+      const holeLoop: Point2D[] = [];
+      for (let m = 0; m <= hole.length; m++) {
+        holeLoop.push(hole[(holeVertexIdx + m) % hole.length]);
+      }
+      pushSegment('perimeter', holeLoop, part);
+      // 3. Return outside along the exact same slit
+      pushSegment('slit', [holeEntry, entryPt], part);
+      // 4. Cut the full outer perimeter back to the single entry/exit point
+      const n = wPts.length;
+      const loop: Point2D[] = [];
+      if (customOuterPt && edgeStartIdx !== undefined) {
+        loop.push(customOuterPt);
+        for (let k = 1; k <= n; k++) {
+          loop.push(wPts[(edgeStartIdx + k) % n]);
+        }
+        loop.push(customOuterPt);
+      } else {
+        for (let k = 0; k <= n; k++) {
+          loop.push(wPts[(ch.entryIdx + k) % n]);
+        }
+      }
+      pushSegment('perimeter', loop, part);
+
+      const holePerimeter = polygonPerimeter(hole);
+      partReports.push({
+        partId: part.id,
+        partName: part.name,
+        order: orderIdx,
+        entryCornerIndex: ch.entryIdx,
+        exitCornerIndex: ch.entryIdx,
+        entryStatus: ch.status,
+        entryPoint: entryPt,
+        exitPoint: entryPt,
+        turnAngleDeg: ch.turnAngleDeg,
+        perimeterMm: polygonPerimeter(wPts) + holePerimeter,
+      });
+      return;
+    }
+
+    const ch = chooseBestSingleCorner(part, wPts, cursor, nextTarget, settings.respectPinnedCorners);
+    const entryPt = wPts[ch.entryIdx];
+
+    pushTravelSegment(isFirst ? 'lead_in' : 'bridge', entryPt, part);
+
+    // Reorder closed loop starting and ending at entry corner
+    const n = wPts.length;
+    const loopIndices: number[] = [];
+    const loop: Point2D[] = [];
+    for (let k = 0; k <= n; k++) {
+      const origIdx = (ch.entryIdx + k) % n;
+      loopIndices.push(origIdx);
+      loop.push(wPts[origIdx]);
+    }
+
+    if (allowDetours && wHoles.length > 0) {
+      const allHoleIndices = wHoles.map((_, idx) => idx);
+      const attachments = computeHoleAttachmentsForArc(
+        part,
+        wPts,
+        wHoles,
+        allHoleIndices,
+        loop,
+        loopIndices,
+        false,
+      );
+      emitArcWithHoleSlits(loop, attachments, part, pushSegment);
+    } else {
+      pushSegment('perimeter', loop, part);
+    }
+
+    const holePerimeter = wHoles.reduce((s, h) => s + polygonPerimeter(h), 0);
+    partReports.push({
+      partId: part.id,
+      partName: part.name,
+      order: orderIdx,
+      entryCornerIndex: ch.entryIdx,
+      exitCornerIndex: ch.entryIdx,
+      entryStatus: ch.status,
+      entryPoint: entryPt,
+      exitPoint: entryPt,
+      turnAngleDeg: ch.turnAngleDeg,
+      perimeterMm: polygonPerimeter(wPts) + holePerimeter,
+    });
+  };
+
+  if (settings.cutStrategy === 'split_pass' && ordered.length >= 1) {
+    // Hybrid loop-aware Shortest Path pass:
+    // - Pick the optimal prefix length `k` (0..n-1) of "stem" parts to split using real
+    //   corner-to-corner travel (including detours & burn-mark preference on holed parts):
+    //   * Forward pass cuts the outer/right half (vertical strip) or top half (horizontal row)
+    //     of each stem part `0..k-1`.
+    //   * Remaining parts `k..n-1` are cut completely in ONE point (no extra burn marks on
+    //     holed parts, and direct loop closure back to the stem end with no backtracking!).
+    //   * Return pass cuts the exact complementary left/home half of stem parts `k-1..0`.
+    let minCX = Infinity;
+    let maxCX = -Infinity;
+    let minCY = Infinity;
+    let maxCY = -Infinity;
+    for (const p of ordered) {
+      if (p.transform.x < minCX) minCX = p.transform.x;
+      if (p.transform.x > maxCX) maxCX = p.transform.x;
+      if (p.transform.y < minCY) minCY = p.transform.y;
+      if (p.transform.y > maxCY) maxCY = p.transform.y;
+    }
+    const isVertical = maxCY - minCY >= maxCX - minCX;
+    const n = ordered.length;
+
+    const runSplitPassWithK = (stemCount: number, emitToOutput: boolean, withDetours: boolean): number => {
+      const savedSegmentsLen = segments.length;
+      const savedReportsLen = partReports.length;
+      const savedTotalDist = totalDist;
+      const savedCursor = cursor;
+
+      let localTravel = 0;
+      let localCursor = { ...trueStartPoint };
+      const localEmit = (
+        kind: ToolpathSegment['kind'],
+        pts: Point2D[],
+        part?: PartContour,
+        detoured = false,
+      ) => {
+        if (emitToOutput) {
+          pushSegment(kind, pts, part, detoured);
+          localCursor = cursor;
+        } else {
+          if (kind === 'lead_in' || kind === 'bridge' || kind === 'return') {
+            for (let sIdx = 1; sIdx < pts.length; sIdx++) {
+              localTravel += dist(pts[sIdx - 1], pts[sIdx]);
+            }
+          }
+          if (pts.length > 0) localCursor = { ...pts[pts.length - 1] };
+        }
+      };
+
+      const localTravelTo = (kind: 'lead_in' | 'bridge' | 'return', target: Point2D, part?: PartContour) => {
+        if (dist(localCursor, target) < 1e-4) return;
+        if (withDetours) {
+          const routed = getCachedBridge(localCursor, target);
+          localEmit(kind, routed.points, part, routed.detoured);
+        } else {
+          localEmit(kind, [localCursor, target], part, false);
+        }
+      };
+
+      const choices: CornerChoice[] = [];
+      const forwardDirs: boolean[] = [];
+      const remainingHolesByPart = new Map<string, number[]>();
+
+      // 1. Forward pass along the split stem parts (0 .. stemCount - 1)
+      for (let i = 0; i < stemCount; i++) {
+        const part = ordered[i];
+        const wPts = worldMap.get(part.id)!;
+        const wHoles = holesMap.get(part.id)!;
+        const prevRef = i === 0 ? trueStartPoint : localCursor;
+        const nextCenter =
+          i === stemCount - 1 && stemCount < n
+            ? centerMap.get(ordered[stemCount].id)!
+            : i < n - 1
+              ? centerMap.get(ordered[i + 1].id)!
+              : isVertical
+                ? { x: centerMap.get(part.id)?.x ?? 0, y: settings.bedHeight }
+                : { x: settings.bedWidth, y: centerMap.get(part.id)?.y ?? 0 };
+        const ch = chooseSplitCorners(part, wPts, prevRef, nextCenter, settings.respectPinnedCorners);
+        choices.push(ch);
+
+        const entryPt = wPts[ch.entryIdx];
+        localTravelTo(i === 0 ? 'lead_in' : 'bridge', entryPt, part);
+
+        if (ch.entryIdx === ch.exitIdx) {
+          const np = wPts.length;
+          const fwdIndices: number[] = [];
+          for (let m = 0; m <= np; m++) {
+            fwdIndices.push((ch.entryIdx + m) % np);
+          }
+          const fwdArc = fwdIndices.map((idx) => wPts[idx]);
+          forwardDirs.push(true);
+
+          if (emitToOutput && withDetours && wHoles.length === 1) {
+            const { holeVertexIdx } = chooseBestHoleFirstEntry(
+              part,
+              wPts,
+              wHoles,
+              localCursor,
+              nextCenter,
+              settings.respectPinnedCorners,
+            );
+            const hole = wHoles[0];
+            const holeEntry = hole[holeVertexIdx];
+            localEmit('slit', [entryPt, holeEntry], part);
+            const holeLoop: Point2D[] = [];
+            for (let m = 0; m <= hole.length; m++) {
+              holeLoop.push(hole[(holeVertexIdx + m) % hole.length]);
+            }
+            localEmit('perimeter', holeLoop, part);
+            localEmit('slit', [holeEntry, entryPt], part);
+            localEmit('perimeter', fwdArc, part);
+            remainingHolesByPart.set(part.id, []);
+          } else if (emitToOutput && withDetours && wHoles.length > 0) {
+            const allHoles = wHoles.map((_, h) => h);
+            const fwdAtt = computeHoleAttachmentsForArc(part, wPts, wHoles, allHoles, fwdArc, fwdIndices, true);
+            emitArcWithHoleSlits(fwdArc, fwdAtt, part, localEmit);
+            remainingHolesByPart.set(part.id, []);
+          } else {
+            localEmit('perimeter', fwdArc, part);
+          }
+        } else {
+          // Pick the outer/right arc on vertical strips, or upper arc on horizontal rows
+          const idxFwd = sliceClosedArcIndices(wPts.length, ch.entryIdx, ch.exitIdx, true);
+          const idxBwd = sliceClosedArcIndices(wPts.length, ch.entryIdx, ch.exitIdx, false);
+          const arcFwd = idxFwd.map((idx) => wPts[idx]);
+          const arcBwd = idxBwd.map((idx) => wPts[idx]);
+          const metricFwd =
+            arcFwd.reduce((s, p) => s + (isVertical ? p.x : p.y), 0) / arcFwd.length;
+          const metricBwd =
+            arcBwd.reduce((s, p) => s + (isVertical ? p.x : p.y), 0) / arcBwd.length;
+          const takeFwd = metricFwd >= metricBwd;
+          forwardDirs.push(takeFwd);
+          const fwdIndices = takeFwd ? idxFwd : idxBwd;
+          const fwdArc = takeFwd ? arcFwd : arcBwd;
+
+          if (emitToOutput && withDetours && wHoles.length > 0) {
+            const retIndices = sliceClosedArcIndices(wPts.length, ch.exitIdx, ch.entryIdx, takeFwd);
+            const fwdSet = new Set(fwdIndices);
+            const fwdHoles: number[] = [];
+            const retHoles: number[] = [];
+
+            for (let h = 0; h < wHoles.length; h++) {
+              const hole = wHoles[h];
+              let minFwd = Infinity;
+              let minRet = Infinity;
+              for (const hv of hole) {
+                for (const ti of fwdIndices) {
+                  const d = dist(hv, wPts[ti]);
+                  if (d < minFwd) minFwd = d;
+                }
+                for (const bi of retIndices) {
+                  if (fwdSet.has(bi)) continue;
+                  const d = dist(hv, wPts[bi]);
+                  if (d < minRet) minRet = d;
+                }
+              }
+              if (minFwd <= minRet) fwdHoles.push(h);
+              else retHoles.push(h);
+            }
+
+            const fwdAtt = computeHoleAttachmentsForArc(part, wPts, wHoles, fwdHoles, fwdArc, fwdIndices, true);
+            emitArcWithHoleSlits(fwdArc, fwdAtt, part, localEmit);
+            remainingHolesByPart.set(part.id, retHoles);
+          } else {
+            localEmit('perimeter', fwdArc, part);
+          }
+        }
+
+        if (emitToOutput) {
+          const holePerimeter = wHoles.reduce((s, h) => s + polygonPerimeter(h), 0);
+          partReports.push({
+            partId: part.id,
+            partName: part.name,
+            order: i,
+            entryCornerIndex: ch.entryIdx,
+            exitCornerIndex: ch.exitIdx,
+            entryStatus: ch.status,
+            entryPoint: wPts[ch.entryIdx],
+            exitPoint: wPts[ch.exitIdx],
+            turnAngleDeg: ch.turnAngleDeg,
+            perimeterMm: polygonPerimeter(wPts) + holePerimeter,
+          });
+        }
+      }
+
+      // 2. Complete 1-point loop for remaining parts (stemCount .. n - 1)
+      for (let i = stemCount; i < n; i++) {
+        const part = ordered[i];
+        const nextTarget =
+          i < n - 1
+            ? centerMap.get(ordered[i + 1].id)!
+            : stemCount > 0
+              ? worldMap.get(ordered[stemCount - 1].id)![choices[stemCount - 1].exitIdx]
+              : settings.returnToStart
+                ? trueStartPoint
+                : null;
+        if (emitToOutput) {
+          emitCompleteSinglePart(part, i, nextTarget, i === 0);
+          localCursor = cursor;
+        } else {
+          const wPts = worldMap.get(part.id)!;
+          const wHoles = holesMap.get(part.id)!;
+          if (withDetours && wHoles.length === 1) {
+            const { choice: ch, customOuterPt } = chooseBestHoleFirstEntry(
+              part,
+              wPts,
+              wHoles,
+              localCursor,
+              nextTarget,
+              settings.respectPinnedCorners,
+            );
+            const pt = customOuterPt ?? wPts[ch.entryIdx];
+            localTravelTo(i === 0 ? 'lead_in' : 'bridge', pt, part);
+            localCursor = { ...pt };
+          } else {
+            const ch = chooseBestSingleCorner(part, wPts, localCursor, nextTarget, settings.respectPinnedCorners);
+            const pt = wPts[ch.entryIdx];
+            localTravelTo(i === 0 ? 'lead_in' : 'bridge', pt, part);
+            localCursor = { ...pt };
+          }
+        }
+      }
+
+      // 3. Return pass along the split stem parts (stemCount - 1 .. 0)
+      for (let i = stemCount - 1; i >= 0; i--) {
+        const ch = choices[i];
+        if (ch.entryIdx === ch.exitIdx) {
+          continue;
+        }
+        const part = ordered[i];
+        const wPts = worldMap.get(part.id)!;
+        const wHoles = holesMap.get(part.id)!;
+        const takeFwd = forwardDirs[i];
+        const exitPt = wPts[ch.exitIdx];
+
+        localTravelTo('bridge', exitPt, part);
+
+        const retIndices = sliceClosedArcIndices(wPts.length, ch.exitIdx, ch.entryIdx, takeFwd);
+        const returnArc = retIndices.map((idx) => wPts[idx]);
+
+        const retHoles = remainingHolesByPart.get(part.id) ?? [];
+        if (emitToOutput && withDetours && retHoles.length > 0) {
+          const retAtt = computeHoleAttachmentsForArc(part, wPts, wHoles, retHoles, returnArc, retIndices, true);
+          emitArcWithHoleSlits(returnArc, retAtt, part, localEmit);
+        } else {
+          localEmit('perimeter', returnArc, part);
+        }
+      }
+
+      if (!emitToOutput && settings.returnToStart) {
+        localTravelTo('return', trueStartPoint);
+      }
+
+      // Ensure dry-run leaves global toolpath state completely untouched
+      if (!emitToOutput) {
+        segments.length = savedSegmentsLen;
+        partReports.length = savedReportsLen;
+        totalDist = savedTotalDist;
+        cursor = savedCursor;
+      }
+
+      return localTravel;
+    };
+
+    // Pick best stemCount k using real routed travel; during fast straight-line scoring
+    // (allowDetours=false inside 2-opt/rotation sweeps) sample key split depths to stay snappy.
+    let bestK = Math.max(0, n - 1);
+    let bestKScore = Infinity;
+    const kCandidates: number[] =
+      allowDetours || n <= 2
+        ? Array.from({ length: n + 1 }, (_, k) => k)
+        : Array.from(new Set([0, Math.floor(n / 2), n - 1, n]));
+    for (const k of kCandidates) {
+      const travel = runSplitPassWithK(k, false, allowDetours);
+      // Prefer 1-point entry/exit on holed parts whenever splitting doesn't save meaningful travel
+      let burnPenalty = 0;
+      for (let i = 0; i < k; i++) {
+        const hasHoles = (holesMap.get(ordered[i].id)?.length ?? 0) > 0;
+        burnPenalty += hasHoles ? 45 : 10;
+      }
+      const score = travel + burnPenalty;
+      if (score < bestKScore) {
+        bestKScore = score;
+        bestK = k;
+      }
+    }
+
+    runSplitPassWithK(bestK, true, allowDetours);
+  } else {
+    // Default & cleanest corner-to-corner strategy (Part quality):
+    // Each part is cut completely one by one with 1 entry/exit point.
+    for (let i = 0; i < ordered.length; i++) {
+      const nextCenter =
+        i < ordered.length - 1
+          ? centerMap.get(ordered[i + 1].id)!
+          : settings.returnToStart
+            ? trueStartPoint
+            : null;
+      emitCompleteSinglePart(ordered[i], i, nextCenter, i === 0);
+    }
+  }
+
+  if (settings.returnToStart) {
+    pushTravelSegment('return', trueStartPoint);
+  }
+
+  // Flatten into continuous polyline + cumulative distance lookup
+  const polyline: Point2D[] = [];
+  const cumulativeDist: number[] = [];
+  let run = 0;
+  for (const seg of segments) {
+    for (let i = 0; i < seg.points.length; i++) {
+      const pt = seg.points[i];
+      if (polyline.length === 0) {
+        polyline.push({ ...pt });
+        cumulativeDist.push(0);
+      } else {
+        const prev = polyline[polyline.length - 1];
+        const d = dist(prev, pt);
+        if (d > 1e-4) {
+          run += d;
+          polyline.push({ ...pt });
+          cumulativeDist.push(run);
+        }
+      }
+    }
+  }
+
+  let cutLengthMm = 0;
+  let bridgeLengthMm = 0;
+  let leadInLengthMm = 0;
+  let returnLengthMm = 0;
+  for (const s of segments) {
+    if (s.kind === 'perimeter' || s.kind === 'slit') cutLengthMm += s.lengthMm;
+    else if (s.kind === 'bridge') bridgeLengthMm += s.lengthMm;
+    else if (s.kind === 'lead_in') leadInLengthMm += s.lengthMm;
+    else if (s.kind === 'return') returnLengthMm += s.lengthMm;
+  }
+
+  const sharpEntryCount = partReports.filter(
+    (r) => r.entryStatus === 'sharp' || r.entryStatus === 'pinned_sharp',
+  ).length;
+  const detourCount = segments.filter((s) => s.detoured).length;
+
+  return {
+    segments,
+    polyline,
+    cumulativeDist,
+    startPoint: trueStartPoint,
+    endPoint: polyline[polyline.length - 1] ?? trueStartPoint,
+    totalLengthMm: run,
+    cutLengthMm,
+    bridgeLengthMm,
+    leadInLengthMm,
+    returnLengthMm,
+    partReports,
+    sharpEntryCount,
+    detourCount,
+    totalParts: ordered.length,
+    holeCount,
+    estimatedTimeSec: settings.feedRateMmPerSec > 0 ? run / settings.feedRateMmPerSec : 0,
+  };
+}
+
+/** Validate bed bounds, part overlap/clearance, bridge crossings, and smooth fallback entries */
+export function validateLayoutAndToolpath(
+  parts: PartContour[],
+  toolpath: ComputedToolpath,
+  settings: MachineSettings,
+): ValidationResult {
+  const polys = parts.map((p) => ({
+    part: p,
+    pts: getWorldPoints(p),
+    bb: getBoundingBox(getWorldPoints(p)),
+  }));
+
+  const outOfBoundsPartIds: string[] = [];
+  for (const item of polys) {
+    if (!isPolygonInBed(item.pts, settings.bedWidth, settings.bedHeight, 0)) {
+      outOfBoundsPartIds.push(item.part.id);
+    }
+  }
+
+  const overlappingPairs: OverlapPairIssue[] = [];
+  for (let i = 0; i < polys.length; i++) {
+    for (let j = i + 1; j < polys.length; j++) {
+      if (
+        polygonsOverlapOrTooClose(
+          polys[i].pts,
+          polys[i].bb,
+          polys[j].pts,
+          polys[j].bb,
+          Math.max(0, settings.clearanceMm * 0.25),
+        )
+      ) {
+        overlappingPairs.push({
+          partAId: polys[i].part.id,
+          partBId: polys[j].part.id,
+          partAName: polys[i].part.name,
+          partBName: polys[j].part.name,
+        });
+      }
+    }
+  }
+
+  const bridgeCrossings: BridgeCrossingIssue[] = [];
+  toolpath.segments.forEach((seg, segIdx) => {
+    if (seg.kind !== 'bridge' && seg.kind !== 'lead_in' && seg.kind !== 'return') return;
+    if (seg.points.length < 2) return;
+    for (let k = 0; k + 1 < seg.points.length; k++) {
+      const a = seg.points[k];
+      const b = seg.points[k + 1];
+      for (const item of polys) {
+        if (segmentCrossesPolygonInterior(a, b, item.pts, item.bb)) {
+          bridgeCrossings.push({
+            segmentIndex: segIdx,
+            crossedPartId: item.part.id,
+            crossedPartName: item.part.name,
+            from: a,
+            to: b,
+          });
+        }
+      }
+    }
+  });
+
+  const smoothFallbackPartIds = toolpath.partReports
+    .filter((r) => r.entryStatus === 'fallback_smooth' || r.entryStatus === 'pinned_smooth')
+    .map((r) => r.partId);
+
+  return {
+    outOfBoundsPartIds,
+    overlappingPairs,
+    bridgeCrossings,
+    smoothFallbackPartIds,
+    isValid:
+      outOfBoundsPartIds.length === 0 &&
+      overlappingPairs.length === 0 &&
+      bridgeCrossings.length === 0,
+  };
+}
+
+/** Fast evenly-spaced sub-polygon proxy for high-speed collision checks on smooth curves */
+function simplifyLoop(pts: Point2D[], maxVerts = 18): Point2D[] {
+  if (pts.length <= maxVerts) return pts;
+  const out: Point2D[] = [];
+  const step = pts.length / maxVerts;
+  for (let i = 0; i < maxVerts; i++) {
+    out.push(pts[Math.floor(i * step)]);
+  }
+  return out;
+}
+
+/** Fast bridge-crossing count without redundant all-pairs part overlap checks */
+function countBridgeCrossingsFast(
+  parts: PartContour[],
+  toolpath: ComputedToolpath,
+): number {
+  const polys = parts.map((p) => {
+    const pts = simplifyLoop(getWorldPoints(p), 20);
+    return { pts, bb: getBoundingBox(pts) };
+  });
+  let count = 0;
+  for (const seg of toolpath.segments) {
+    if (seg.kind !== 'bridge' && seg.kind !== 'lead_in' && seg.kind !== 'return') continue;
+    for (let k = 0; k + 1 < seg.points.length; k++) {
+      const a = seg.points[k];
+      const b = seg.points[k + 1];
+      for (const item of polys) {
+        if (segmentCrossesPolygonInterior(a, b, item.pts, item.bb)) {
+          count++;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+function getCandidateAngles(settings: MachineSettings, currentDeg: number): number[] {
+  if (settings.rotationMode === 'locked') return [currentDeg];
+  if (settings.rotationMode === 'step90') return [0, 90, 180, 270];
+  if (settings.rotationMode === 'step15') {
+    const out: number[] = [];
+    for (let a = 0; a < 360; a += 15) out.push(a);
+    return out;
+  }
+  // Free mode: crisp 45° sweep + current angle + exact corner-facing alignment angles added per part
+  return [currentDeg, 0, 45, 90, 135, 180, 225, 270, 315];
+}
+
+/** Rotate a part so that a specific corner's outward normal faces `targetAngleRad` */
+function rotationForCornerFacing(
+  part: PartContour,
+  cornerNormal: Point2D,
+  targetDir: Point2D,
+): number {
+  const fx = part.transform.flipX ? -cornerNormal.x : cornerNormal.x;
+  const fy = part.transform.flipY ? -cornerNormal.y : cornerNormal.y;
+  const currentAngle = Math.atan2(fy, fx);
+  const targetAngle = Math.atan2(targetDir.y, targetDir.x);
+  return normalizeAngleDeg(((targetAngle - currentAngle) * 180) / Math.PI);
+}
+
+/**
+ * Tight bottom-left polygon nester with multi-angle interlocking & slide-to-contact compaction.
+ * Uses simplified proxy polygons + translated bounding boxes for fast mobile-friendly sweeps,
+ * followed by exact full-resolution compaction so final clearances are exact.
+ */
+function packUnlockedParts(
+  parts: PartContour[],
+  settings: MachineSettings,
+): PartContour[] {
+  const cloned = parts.map((p) => ({
+    ...p,
+    transform: { ...p.transform },
+    localPoints: p.localPoints,
+    localHoles: p.localHoles,
+    corners: p.corners,
+  }));
+
+  const gap = Math.max(1, settings.clearanceMm);
+  const margin = Math.max(4, Math.min(10, gap));
+
+  const lockedItems: { pts: Point2D[]; fastPts: Point2D[]; bb: BoundingBox }[] = [];
+  const unlocked: PartContour[] = [];
+
+  for (const p of cloned) {
+    if (p.locked) {
+      const pts = getWorldPoints(p);
+      lockedItems.push({ pts, fastPts: simplifyLoop(pts, 18), bb: getBoundingBox(pts) });
+    } else {
+      unlocked.push(p);
+    }
+  }
+
+  // Largest bounding-box area first packs small shapes tightly into remaining cavities
+  unlocked.sort((a, b) => {
+    const ba = getBoundingBox(a.localPoints);
+    const bb = getBoundingBox(b.localPoints);
+    return bb.width * bb.height - ba.width * ba.height;
+  });
+
+  const placed: { pts: Point2D[]; fastPts: Point2D[]; bb: BoundingBox }[] = [...lockedItems];
+
+  const isFreeExact = (candidatePts: Point2D[], candidateBb: BoundingBox) => {
+    if (!isPolygonInBed(candidatePts, settings.bedWidth, settings.bedHeight, margin - 0.5)) {
+      return false;
+    }
+    for (const other of placed) {
+      if (!bboxesOverlap(candidateBb, other.bb, gap)) continue;
+      if (polygonsOverlapOrTooClose(candidatePts, candidateBb, other.pts, other.bb, gap)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const isFreeTranslatedFast = (
+    zeroFastPts: Point2D[],
+    zeroBb: BoundingBox,
+    cx: number,
+    cy: number,
+  ) => {
+    const bb: BoundingBox = {
+      minX: zeroBb.minX + cx,
+      maxX: zeroBb.maxX + cx,
+      minY: zeroBb.minY + cy,
+      maxY: zeroBb.maxY + cy,
+      width: zeroBb.width,
+      height: zeroBb.height,
+    };
+    const bedPad = margin - 0.5;
+    if (
+      bb.minX < bedPad ||
+      bb.minY < bedPad ||
+      bb.maxX > settings.bedWidth - bedPad ||
+      bb.maxY > settings.bedHeight - bedPad
+    ) {
+      return null;
+    }
+    const minPad = gap + 0.5;
+    let movedPts: Point2D[] | null = null;
+    for (const other of placed) {
+      if (!bboxesOverlap(bb, other.bb, minPad)) continue;
+      if (!movedPts) {
+        movedPts = zeroFastPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
+      }
+      if (polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb, minPad)) {
+        return null;
+      }
+    }
+    return bb;
+  };
+
+  // Track current occupied material footprint anchored at (0,0)
+  let usedMaxX = lockedItems.reduce((m, o) => Math.max(m, o.bb.maxX), margin);
+  let usedMaxY = lockedItems.reduce((m, o) => Math.max(m, o.bb.maxY), margin);
+
+  // Pick a smart angle subset per part so nesting stays fast on phones and allows 180° interlocking
+  const getNestingAngles = (part: PartContour): number[] => {
+    if (settings.rotationMode === 'locked') return [part.transform.rotationDeg];
+    // Nearly circular parts look identical at every angle — test just 1 orientation!
+    const lbb = getBoundingBox(part.localPoints);
+    if (part.corners.length === 0 && Math.abs(lbb.width - lbb.height) < Math.min(lbb.width, lbb.height) * 0.08) {
+      return [0];
+    }
+    if (settings.rotationMode === 'step90') return [0, 90, 180, 270];
+    const set = new Set<number>([0, 90, 180, 270]);
+    if (settings.rotationMode === 'free' || settings.rotationMode === 'step15') {
+      // Favor narrowest horizontal width so parts stack tightly in vertical left columns
+      let bestNarrow = 0;
+      let bestWidth = Infinity;
+      const fastLocal = simplifyLoop(part.localPoints, 16);
+      for (let a = 0; a < 180; a += 15) {
+        const rad = (a * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        let minX = Infinity;
+        let maxX = -Infinity;
+        for (const p of fastLocal) {
+          const rx = p.x * cos - p.y * sin;
+          if (rx < minX) minX = rx;
+          if (rx > maxX) maxX = rx;
+        }
+        const width = maxX - minX;
+        if (width < bestWidth) {
+          bestWidth = width;
+          bestNarrow = a;
+        }
+      }
+      set.add(bestNarrow);
+      set.add((bestNarrow + 180) % 360);
+    }
+    return Array.from(set);
+  };
+
+  // Slide a placed part gently left & down until it rests at exact `gap` clearance
+  const compactTowardOrigin = (part: PartContour) => {
+    for (const step of [12, 4, 1]) {
+      let moved = true;
+      let guard = 0;
+      while (moved && guard < 20) {
+        moved = false;
+        guard++;
+        const tries: [number, number][] = [
+          [-step, 0],
+          [-step, -step],
+          [0, -step],
+        ];
+        for (const [dx, dy] of tries) {
+          const testT: PartTransform = {
+            ...part.transform,
+            x: part.transform.x + dx,
+            y: part.transform.y + dy,
+          };
+          const pts = getWorldPoints(part, testT);
+          const bb = getBoundingBox(pts);
+          if (isFreeExact(pts, bb)) {
+            part.transform.x = testT.x;
+            part.transform.y = testT.y;
+            moved = true;
+            break;
+          }
+        }
+      }
+    }
+  };
+
+  for (const p of unlocked) {
+    const angles = getNestingAngles(p);
+    const lbb = getBoundingBox(p.localPoints);
+    const isCircular =
+      p.corners.length === 0 && Math.abs(lbb.width - lbb.height) < Math.min(lbb.width, lbb.height) * 0.08;
+    const flipOptions =
+      settings.allowMirroring && !isCircular ? [p.transform.flipX, !p.transform.flipX] : [p.transform.flipX];
+
+    let bestAngle = p.transform.rotationDeg;
+    let bestFlipX = p.transform.flipX;
+    let bestX = margin;
+    let bestY = margin;
+    let bestScore = Infinity;
+
+    for (const flipX of flipOptions) {
+      for (const ang of angles) {
+        const zeroT: PartTransform = { ...p.transform, rotationDeg: ang, flipX, x: 0, y: 0 };
+        const zeroPts = getWorldPoints(p, zeroT);
+        const zeroFastPts = simplifyLoop(zeroPts, 16);
+        const zeroBb = getBoundingBox(zeroPts);
+        const minCenterX = margin - zeroBb.minX;
+        const maxCenterX = settings.bedWidth - margin - zeroBb.maxX;
+        const minCenterY = margin - zeroBb.minY;
+        const maxCenterY = settings.bedHeight - margin - zeroBb.maxY;
+        if (minCenterX > maxCenterX || minCenterY > maxCenterY) continue;
+
+        // Scan full sheet height on the left columns so parts stack vertically before moving right
+        const searchMaxX = Math.min(maxCenterX, Math.max(minCenterX + 40, usedMaxX - zeroBb.minX + gap + 40));
+        const searchMaxY = maxCenterY;
+
+        const stepX = Math.max(16, Math.min(28, zeroBb.width * 0.2));
+        const stepY = Math.max(16, Math.min(28, zeroBb.height * 0.2));
+
+        const candidateYs: number[] = [];
+        for (let cy = minCenterY; cy <= searchMaxY; cy += stepY) candidateYs.push(cy);
+        if (candidateYs[candidateYs.length - 1] !== searchMaxY) candidateYs.push(searchMaxY);
+
+        const candidateXs: number[] = [];
+        for (let cx = minCenterX; cx <= searchMaxX; cx += stepX) candidateXs.push(cx);
+        if (candidateXs[candidateXs.length - 1] !== searchMaxX) candidateXs.push(searchMaxX);
+
+        const bedPad = margin - 0.5;
+        const tryCandidate = (cx: number, cy: number): boolean => {
+          const bbMinX = zeroBb.minX + cx;
+          const bbMaxX = zeroBb.maxX + cx;
+          const bbMinY = zeroBb.minY + cy;
+          const bbMaxY = zeroBb.maxY + cy;
+          if (
+            bbMinX < bedPad ||
+            bbMinY < bedPad ||
+            bbMaxX > settings.bedWidth - bedPad ||
+            bbMaxY > settings.bedHeight - bedPad
+          ) {
+            return false;
+          }
+          const newMaxX = Math.max(usedMaxX, bbMaxX);
+          // Left-column strip objective: aggressively minimize rightmost X so the leftover
+          // Styrodur rectangle on the right is as wide and clean as possible!
+          const score =
+            newMaxX * 4.0 +
+            bbMaxX * 1.2 +
+            bbMinX * 0.75 +
+            bbMinY * 0.22 +
+            bbMaxY * 0.05;
+
+          // Branch-and-bound prune: require a meaningful improvement before mirroring flipX
+          const flipMargin = flipX !== p.transform.flipX ? 0.5 : 0;
+          if (score + flipMargin >= bestScore) return false;
+
+          const fastBb = isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy);
+          if (!fastBb) return false;
+
+          // Confirm winning candidate with full-resolution polygon geometry (zero overlaps guaranteed)
+          const exactPts = zeroPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
+          if (!isFreeExact(exactPts, fastBb)) return false;
+
+          bestScore = score;
+          bestAngle = ang;
+          bestFlipX = flipX;
+          bestX = cx;
+          bestY = cy;
+          return true;
+        };
+
+        let foundForAngle = false;
+        for (const cx of candidateXs) {
+          for (const cy of candidateYs) {
+            if (tryCandidate(cx, cy)) {
+              foundForAngle = true;
+            }
+          }
+        }
+
+        if (!foundForAngle && bestScore === Infinity) {
+          const fbStep = 28;
+          for (let gx = minCenterX; gx <= maxCenterX; gx += fbStep) {
+            for (let gy = minCenterY; gy <= maxCenterY; gy += fbStep) {
+              tryCandidate(gx, gy);
+            }
+          }
+        }
+      }
+    }
+
+    p.transform.rotationDeg = bestAngle;
+    p.transform.flipX = bestFlipX;
+    p.transform.x = bestX;
+    p.transform.y = bestY;
+
+    // Fine exact slide-to-contact compaction so parts sit snugly at exact clearanceMm
+    compactTowardOrigin(p);
+
+    const finalPts = getWorldPoints(p);
+    const finalBb = getBoundingBox(finalPts);
+    placed.push({ pts: finalPts, fastPts: simplifyLoop(finalPts, 18), bb: finalBb });
+    usedMaxX = Math.max(usedMaxX, finalBb.maxX);
+    usedMaxY = Math.max(usedMaxY, finalBb.maxY);
+  }
+
+  return cloned;
+}
+
+/** Nearest-neighbor + 2-opt swap ordering across part sequence */
+function optimizeSequenceOrder(parts: PartContour[], settings: MachineSettings): PartContour[] {
+  if (parts.length <= 1) return parts.map((p, i) => ({ ...p, order: i }));
+
+  const remaining = [...parts];
+  const anchor = getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight);
+  const ordered: PartContour[] = [];
+
+  let currentPt = anchor;
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const c = { x: remaining[i].transform.x, y: remaining[i].transform.y };
+      const d = dist(currentPt, c);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    const next = remaining.splice(bestIdx, 1)[0];
+    ordered.push(next);
+    currentPt = { x: next.transform.x, y: next.transform.y };
+  }
+
+  // 2-opt local search optimizing true bridge length + modest straight-line crossing preference
+  // (using a massive crossing penalty caused detours to be rejected in favor of jumping across the sheet!)
+  const scoreOrderFast = (seq: PartContour[]) => {
+    const withOrd = seq.map((p, idx) => ({ ...p, order: idx }));
+    const tp = computeToolpath(withOrd, settings, false);
+    const crossCount = countBridgeCrossingsFast(withOrd, tp);
+    return tp.bridgeLengthMm + tp.leadInLengthMm + tp.returnLengthMm + crossCount * 140;
+  };
+
+  let bestSeq = ordered;
+  let bestCost = scoreOrderFast(bestSeq);
+  let improved = true;
+  let passes = 0;
+  while (improved && passes < 6) {
+    improved = false;
+    passes++;
+    for (let i = 0; i < bestSeq.length - 1; i++) {
+      for (let j = i + 1; j < bestSeq.length; j++) {
+        const candidate = [
+          ...bestSeq.slice(0, i),
+          ...bestSeq.slice(i, j + 1).reverse(),
+          ...bestSeq.slice(j + 1),
+        ];
+        const cost = scoreOrderFast(candidate);
+        if (cost + 0.5 < bestCost) {
+          bestCost = cost;
+          bestSeq = candidate;
+          improved = true;
+        }
+      }
+    }
+  }
+
+  const nnWithOrd = ordered.map((p, idx) => ({ ...p, order: idx }));
+  const optWithOrd = bestSeq.map((p, idx) => ({ ...p, order: idx }));
+  if (bestSeq.every((p, idx) => p.id === ordered[idx].id)) {
+    return optWithOrd;
+  }
+
+  // Compare the 2-opt winner against the pure bottom-left nearest-neighbor order using
+  // the real obstacle-avoiding bridge router, and keep whichever actually has shorter travel!
+  const nnTp = computeToolpath(nnWithOrd, settings, true);
+  const optTp = computeToolpath(optWithOrd, settings, true);
+  const nnTravel = nnTp.bridgeLengthMm + nnTp.leadInLengthMm + nnTp.returnLengthMm;
+  const optTravel = optTp.bridgeLengthMm + optTp.leadInLengthMm + optTp.returnLengthMm;
+
+  return nnTravel + 1 < optTravel ? nnWithOrd : optWithOrd;
+}
+
+/** Rotate unlocked parts in-place to align sharp entry corners straight toward incoming/outgoing bridge vectors */
+function refinePartRotationsForBridges(
+  parts: PartContour[],
+  settings: MachineSettings,
+): PartContour[] {
+  if (settings.rotationMode === 'locked' && !settings.allowMirroring) return parts;
+
+  const working = parts.map((p) => ({ ...p, transform: { ...p.transform } }));
+  const gap = Math.max(1.5, settings.clearanceMm * 0.9);
+
+  const evalGlobalCost = (list: PartContour[], useDetours: boolean) => {
+    const tp = computeToolpath(list, settings, useDetours);
+    const crossCount = useDetours ? 0 : countBridgeCrossingsFast(list, tp);
+    const smoothPenalty = (list.length - tp.sharpEntryCount) * 180;
+    // Account for single-hole slit cutting length (in + out) so asymmetric parts like Letter A
+    // rotate their shorter-slit corner toward the incoming bridge instead of cutting long diagonal slits!
+    let slitCost = 0;
+    for (const report of tp.partReports) {
+      const part = list.find((p) => p.id === report.partId);
+      if (!part || !part.localHoles || part.localHoles.length !== 1) continue;
+      const hole = getWorldHoles(part)[0];
+      if (!hole || hole.length === 0) continue;
+      const entryPt = report.entryPoint;
+      let minD = Infinity;
+      for (const hv of hole) {
+        const d = dist(entryPt, hv);
+        if (d < minD) minD = d;
+      }
+      slitCost += minD * 2.0;
+    }
+    return (
+      tp.bridgeLengthMm +
+      tp.leadInLengthMm +
+      tp.returnLengthMm * (settings.cutStrategy === 'split_pass' ? 1.0 : 0.65) +
+      slitCost +
+      crossCount * 140 +
+      smoothPenalty
+    );
+  };
+
+  let currentBestCost = evalGlobalCost(working, false);
+
+  const passLimit = settings.allowMirroring || working.length > 5 ? 1 : 2;
+  for (let pass = 0; pass < passLimit; pass++) {
+    for (let idx = 0; idx < working.length; idx++) {
+      const part = working[idx];
+      if (part.locked) continue;
+
+      // Skip rotation sweep on nearly circular parts with zero sharp corners
+      const lbb = getBoundingBox(part.localPoints);
+      if (part.corners.length === 0 && Math.abs(lbb.width - lbb.height) < Math.min(lbb.width, lbb.height) * 0.08) {
+        continue;
+      }
+
+      const originalAngle = part.transform.rotationDeg;
+      const originalFlipX = part.transform.flipX;
+      const baseAngles = getCandidateAngles(settings, originalAngle);
+      const flipOptions = settings.allowMirroring ? [originalFlipX, !originalFlipX] : [originalFlipX];
+
+      let bestAngle = originalAngle;
+      let bestFlipX = originalFlipX;
+      let bestCost = currentBestCost;
+
+      const others = working
+        .filter((o) => o.id !== part.id)
+        .map((o) => {
+          const pts = getWorldPoints(o);
+          return { pts, bb: getBoundingBox(pts) };
+        });
+
+      const prevPt =
+        idx === 0
+          ? getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight, { x: part.transform.x, y: part.transform.y })
+          : { x: working[idx - 1].transform.x, y: working[idx - 1].transform.y };
+      const nextPt =
+        idx < working.length - 1
+          ? { x: working[idx + 1].transform.x, y: working[idx + 1].transform.y }
+          : settings.returnToStart
+            ? getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight, { x: part.transform.x, y: part.transform.y })
+            : null;
+      const dirPrev = normalizeVec({ x: prevPt.x - part.transform.x, y: prevPt.y - part.transform.y });
+      const dirAvg = nextPt
+        ? normalizeVec({
+            x: dirPrev.x + (nextPt.x - part.transform.x) / Math.max(1, dist(nextPt, { x: part.transform.x, y: part.transform.y })),
+            y: dirPrev.y + (nextPt.y - part.transform.y) / Math.max(1, dist(nextPt, { x: part.transform.x, y: part.transform.y })),
+          })
+        : dirPrev;
+      const sharpCandidates = part.corners;
+
+      for (const flipX of flipOptions) {
+        const candidateAngles = [...baseAngles];
+        if (settings.rotationMode === 'free' && sharpCandidates.length > 0) {
+          const flippedPart: PartContour = { ...part, transform: { ...part.transform, flipX } };
+          for (const c of sharpCandidates.slice(0, 4)) {
+            candidateAngles.push(rotationForCornerFacing(flippedPart, c.outwardNormal, dirPrev));
+            if (Math.hypot(dirAvg.x, dirAvg.y) > 0.1) {
+              candidateAngles.push(rotationForCornerFacing(flippedPart, c.outwardNormal, dirAvg));
+            }
+          }
+        }
+
+        // Deduplicate near-identical candidate angles within 2° for faster mobile sweeps
+        const uniqueAngles: number[] = [];
+        for (const rawAng of candidateAngles) {
+          const a = normalizeAngleDeg(rawAng);
+          if (!uniqueAngles.some((u) => Math.min(Math.abs(u - a), 360 - Math.abs(u - a)) < 2)) {
+            uniqueAngles.push(a);
+          }
+        }
+
+        for (const ang of uniqueAngles) {
+          const testT: PartTransform = { ...part.transform, rotationDeg: ang, flipX };
+          const testPts = getWorldPoints(part, testT);
+          if (!isPolygonInBed(testPts, settings.bedWidth, settings.bedHeight, 2)) continue;
+          const testBb = getBoundingBox(testPts);
+          let collides = false;
+          for (const o of others) {
+            if (!bboxesOverlap(testBb, o.bb, gap)) continue;
+            if (polygonsOverlapOrTooClose(testPts, testBb, o.pts, o.bb, gap)) {
+              collides = true;
+              break;
+            }
+          }
+          if (collides) continue;
+
+          part.transform.rotationDeg = normalizeAngleDeg(ang);
+          part.transform.flipX = flipX;
+          const cost = evalGlobalCost(working, false);
+          if (cost + 0.25 < bestCost) {
+            bestCost = cost;
+            bestAngle = part.transform.rotationDeg;
+            bestFlipX = flipX;
+          }
+        }
+      }
+
+      part.transform.rotationDeg = bestAngle;
+      part.transform.flipX = bestFlipX;
+      currentBestCost = bestCost;
+    }
+  }
+
+  return working;
+}
+
+/**
+ * Full automatic corner-to-corner optimization pipeline:
+ * 1) Rotate & pack unlocked parts onto bed cleanly with clearance
+ * 2) Reorder cut sequence via Nearest-Neighbor + 2-opt to minimize bridges and eliminate crossings
+ * 3) Refine individual part rotations/mirroring with real routed bridge verification
+ * 4) Re-optimize cut sequence for the final orientations and keep the shortest valid path
+ */
+export function autoOptimizeParts(
+  parts: PartContour[],
+  settings: MachineSettings,
+): { parts: PartContour[]; summary: OptimizationSummary } {
+  const t0 = performance.now();
+  const beforeTp = computeToolpath(parts, settings);
+  const beforeVal = validateLayoutAndToolpath(parts, beforeTp, settings);
+
+  if (parts.length === 0) {
+    return {
+      parts,
+      summary: {
+        beforeBridgeMm: 0,
+        afterBridgeMm: 0,
+        beforeTotalMm: 0,
+        afterTotalMm: 0,
+        beforeSharpCount: 0,
+        afterSharpCount: 0,
+        beforeCrossings: 0,
+        afterCrossings: 0,
+        totalParts: 0,
+        elapsedMs: 0,
+      },
+    };
+  }
+
+  const optimizeVariant = (varSettings: MachineSettings): PartContour[] => {
+    const p = packUnlockedParts(parts, varSettings);
+    const ro = optimizeSequenceOrder(p, varSettings);
+    const rotated = refinePartRotationsForBridges(ro, varSettings);
+    const changed = rotated.some(
+      (part, i) =>
+        Math.abs(part.transform.rotationDeg - ro[i].transform.rotationDeg) > 0.5 ||
+        part.transform.flipX !== ro[i].transform.flipX,
+    );
+    if (!changed) return ro;
+    const rf = optimizeSequenceOrder(rotated, varSettings);
+    const roTp = computeToolpath(ro, varSettings);
+    const rfTp = computeToolpath(rf, varSettings);
+    return roTp.totalLengthMm + 1 < rfTp.totalLengthMm ? ro : rf;
+  };
+
+  let finalParts = optimizeVariant(settings);
+  let afterTp = computeToolpath(finalParts, settings);
+
+  // Only check 90°-aligned orientations if free/15° rotation actually tilted any unlocked part off-axis
+  if (
+    (settings.rotationMode === 'free' || settings.rotationMode === 'step15') &&
+    finalParts.some((p) => !p.locked && Math.round(p.transform.rotationDeg) % 90 !== 0)
+  ) {
+    const orthoCandidate = optimizeVariant({ ...settings, rotationMode: 'step90' });
+    const orthoTp = computeToolpath(orthoCandidate, settings);
+    if (orthoTp.totalLengthMm + 1 < afterTp.totalLengthMm) {
+      finalParts = orthoCandidate;
+      afterTp = orthoTp;
+    }
+  }
+
+  // Only check unmirrored fallback if mirroring actually flipped at least one part
+  if (settings.allowMirroring && finalParts.some((p) => p.transform.flipX)) {
+    const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false });
+    const unmirroredTp = computeToolpath(unmirroredCandidate, settings);
+    if (unmirroredTp.totalLengthMm + 1 < afterTp.totalLengthMm) {
+      finalParts = unmirroredCandidate;
+      afterTp = unmirroredTp;
+    }
+    if (
+      (settings.rotationMode === 'free' || settings.rotationMode === 'step15') &&
+      unmirroredCandidate.some((p) => !p.locked && Math.round(p.transform.rotationDeg) % 90 !== 0)
+    ) {
+      const orthoUnmirrored = optimizeVariant({ ...settings, rotationMode: 'step90', allowMirroring: false });
+      const orthoUnmirroredTp = computeToolpath(orthoUnmirrored, settings);
+      if (orthoUnmirroredTp.totalLengthMm + 1 < afterTp.totalLengthMm) {
+        finalParts = orthoUnmirrored;
+        afterTp = orthoUnmirroredTp;
+      }
+    }
+  }
+
+  const afterVal = validateLayoutAndToolpath(finalParts, afterTp, settings);
+
+  return {
+    parts: finalParts,
+    summary: {
+      beforeBridgeMm: beforeTp.bridgeLengthMm + beforeTp.leadInLengthMm + beforeTp.returnLengthMm,
+      afterBridgeMm: afterTp.bridgeLengthMm + afterTp.leadInLengthMm + afterTp.returnLengthMm,
+      beforeTotalMm: beforeTp.totalLengthMm,
+      afterTotalMm: afterTp.totalLengthMm,
+      beforeSharpCount: beforeTp.sharpEntryCount,
+      afterSharpCount: afterTp.sharpEntryCount,
+      beforeCrossings: beforeVal.bridgeCrossings.length,
+      afterCrossings: afterVal.bridgeCrossings.length,
+      totalParts: finalParts.length,
+      elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
+    },
+  };
+}

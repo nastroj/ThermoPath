@@ -1,0 +1,33 @@
+import { DEFAULT_MACHINE_SETTINGS, type MachineSettings } from '../types/cad';
+
+const SETTINGS_KEY = 'thermopath_machine_settings_v1';
+
+export function loadMachineSettings(): MachineSettings {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_MACHINE_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<MachineSettings>;
+    return {
+      ...DEFAULT_MACHINE_SETTINGS,
+      ...parsed,
+      bedWidth: Math.max(100, Math.min(5000, Number(parsed.bedWidth) || DEFAULT_MACHINE_SETTINGS.bedWidth)),
+      bedHeight: Math.max(100, Math.min(3000, Number(parsed.bedHeight) || DEFAULT_MACHINE_SETTINGS.bedHeight)),
+      clearanceMm: Math.max(0, Math.min(200, Number.isFinite(parsed.clearanceMm) ? Number(parsed.clearanceMm) : DEFAULT_MACHINE_SETTINGS.clearanceMm)),
+      minCornerAngleDeg: Math.max(5, Math.min(140, Number(parsed.minCornerAngleDeg) || DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg)),
+      feedRateMmPerSec: Math.max(1, Math.min(120, Number(parsed.feedRateMmPerSec) || DEFAULT_MACHINE_SETTINGS.feedRateMmPerSec)),
+      gridSnapMm: Math.max(1, Math.min(100, Number(parsed.gridSnapMm) || DEFAULT_MACHINE_SETTINGS.gridSnapMm)),
+      allowMirroring: Boolean(parsed.allowMirroring),
+      startEdge: 'origin',
+    };
+  } catch {
+    return { ...DEFAULT_MACHINE_SETTINGS };
+  }
+}
+
+export function saveMachineSettings(settings: MachineSettings): void {
+  try {
+    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota errors
+  }
+}

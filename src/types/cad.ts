@@ -1,0 +1,218 @@
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+export interface BoundingBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+}
+
+export interface CornerInfo {
+  /** Index into localPoints / worldPoints */
+  index: number;
+  /** Exterior turning angle in degrees (0 = straight, 90 = square corner, 150 = acute spike) */
+  turnAngleDeg: number;
+  /** Interior angle in degrees (180 - turnAngleDeg) */
+  interiorAngleDeg: number;
+  /** Whether it meets the current minCornerAngle threshold */
+  isSharp: boolean;
+  /** Normalized outward bisector direction in local coords */
+  outwardNormal: Point2D;
+}
+
+export interface PartTransform {
+  x: number;
+  y: number;
+  rotationDeg: number;
+  flipX: boolean;
+  flipY: boolean;
+}
+
+export type PartSourceFormat = 'SVG' | 'DXF' | 'Sample';
+
+export interface PartContour {
+  id: string;
+  name: string;
+  source: PartSourceFormat;
+  /** Closed polygon vertices centered around local origin (0,0), ordered CCW, in mm */
+  localPoints: Point2D[];
+  /** Optional inner cutout loops centered around the same local origin (0,0), ordered CW, in mm */
+  localHoles?: Point2D[][];
+  /** Original unoptimized transform for ghost overlay / reset */
+  originalTransform: PartTransform;
+  /** Current world transform on the machine bed (in mm) */
+  transform: PartTransform;
+  /** Sequence order index (0..n-1) */
+  order: number;
+  /** Locked parts keep their transform during Auto-Optimize */
+  locked: boolean;
+  /** Manually pinned entry corner index (index into localPoints) */
+  pinnedEntryCornerIndex: number | null;
+  /** Manually pinned exit corner index used in split_pass mode */
+  pinnedExitCornerIndex: number | null;
+  /** Detected candidate corners (recomputed when corner angle threshold changes) */
+  corners: CornerInfo[];
+}
+
+export type RotationMode = 'free' | 'step15' | 'step90' | 'locked';
+export type CutStrategy = 'single_corner' | 'split_pass';
+export type StartEdge = 'left' | 'right' | 'bottom' | 'top' | 'origin';
+export type ImportUnit = 'auto' | 'mm' | 'cm' | 'in' | 'px96';
+export type CanvasTool = 'select' | 'corner' | 'pan';
+export type AppView = 'workspace' | 'export' | 'samples';
+
+export interface MachineSettings {
+  bedWidth: number;
+  bedHeight: number;
+  clearanceMm: number;
+  minCornerAngleDeg: number;
+  rotationMode: RotationMode;
+  allowMirroring: boolean;
+  cutStrategy: CutStrategy;
+  startEdge: StartEdge;
+  returnToStart: boolean;
+  respectPinnedCorners: boolean;
+  feedRateMmPerSec: number;
+  gridSnapMm: number;
+  snapEnabled: boolean;
+  includeBedBoundsInExport: boolean;
+  includeRefPartsInExport: boolean;
+}
+
+export type SegmentKind = 'lead_in' | 'perimeter' | 'bridge' | 'slit' | 'return';
+
+export interface ToolpathSegment {
+  kind: SegmentKind;
+  points: Point2D[];
+  lengthMm: number;
+  startDistMm: number;
+  endDistMm: number;
+  partId?: string;
+  partName?: string;
+  /** True when routed around other parts to avoid crossing Styrodur */
+  detoured?: boolean;
+}
+
+export type EntryCornerStatus = 'sharp' | 'pinned_sharp' | 'pinned_smooth' | 'fallback_smooth';
+
+export interface PartPathReport {
+  partId: string;
+  partName: string;
+  order: number;
+  entryCornerIndex: number;
+  exitCornerIndex: number;
+  entryStatus: EntryCornerStatus;
+  entryPoint: Point2D;
+  exitPoint: Point2D;
+  turnAngleDeg: number;
+  perimeterMm: number;
+}
+
+export interface ComputedToolpath {
+  segments: ToolpathSegment[];
+  /** Flattened continuous polyline for export and fast canvas rendering */
+  polyline: Point2D[];
+  /** Cumulative distance at each vertex of polyline */
+  cumulativeDist: number[];
+  startPoint: Point2D;
+  endPoint: Point2D;
+  totalLengthMm: number;
+  cutLengthMm: number;
+  bridgeLengthMm: number;
+  leadInLengthMm: number;
+  returnLengthMm: number;
+  partReports: PartPathReport[];
+  sharpEntryCount: number;
+  detourCount: number;
+  holeCount: number;
+  totalParts: number;
+  estimatedTimeSec: number;
+}
+
+export interface BridgeCrossingIssue {
+  segmentIndex: number;
+  crossedPartId: string;
+  crossedPartName: string;
+  from: Point2D;
+  to: Point2D;
+}
+
+export interface OverlapPairIssue {
+  partAId: string;
+  partBId: string;
+  partAName: string;
+  partBName: string;
+}
+
+export interface ValidationResult {
+  outOfBoundsPartIds: string[];
+  overlappingPairs: OverlapPairIssue[];
+  bridgeCrossings: BridgeCrossingIssue[];
+  smoothFallbackPartIds: string[];
+  isValid: boolean;
+}
+
+export interface LayerVisibility {
+  parts: boolean;
+  corners: boolean;
+  bridges: boolean;
+  directionArrows: boolean;
+  ghostOriginal: boolean;
+  labels: boolean;
+}
+
+export interface OptimizationSummary {
+  beforeBridgeMm: number;
+  afterBridgeMm: number;
+  beforeTotalMm: number;
+  afterTotalMm: number;
+  beforeSharpCount: number;
+  afterSharpCount: number;
+  beforeCrossings: number;
+  afterCrossings: number;
+  totalParts: number;
+  elapsedMs: number;
+}
+
+export interface SampleSet {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  partCount: number;
+  holeCount?: number;
+  bedPreset: { width: number; height: number };
+  buildParts: (minCornerAngleDeg: number) => PartContour[];
+}
+
+export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
+  bedWidth: 1150,
+  bedHeight: 550,
+  clearanceMm: 6,
+  minCornerAngleDeg: 28,
+  rotationMode: 'free',
+  allowMirroring: false,
+  cutStrategy: 'single_corner',
+  startEdge: 'origin',
+  returnToStart: true,
+  respectPinnedCorners: true,
+  feedRateMmPerSec: 12,
+  gridSnapMm: 5,
+  snapEnabled: false,
+  includeBedBoundsInExport: true,
+  includeRefPartsInExport: false,
+};
+
+export const DEFAULT_LAYERS: LayerVisibility = {
+  parts: true,
+  corners: true,
+  bridges: true,
+  directionArrows: true,
+  ghostOriginal: true,
+  labels: true,
+};

@@ -1,0 +1,6 @@
+{
+  "name": "ThermoPath",
+  "description": "SVG and DXF corner-to-corner hot-wire toolpath optimizer for the Coner ThermoCut C1/60 plotter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
