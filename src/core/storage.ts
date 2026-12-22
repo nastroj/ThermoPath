@@ -17,6 +17,23 @@ export function loadMachineSettings(): MachineSettings {
       feedRateMmPerSec: Math.max(1, Math.min(120, Number(parsed.feedRateMmPerSec) || DEFAULT_MACHINE_SETTINGS.feedRateMmPerSec)),
       gridSnapMm: Math.max(1, Math.min(100, Number(parsed.gridSnapMm) || DEFAULT_MACHINE_SETTINGS.gridSnapMm)),
       allowMirroring: Boolean(parsed.allowMirroring),
+      balanceGravityRotation:
+        parsed.balanceGravityRotation !== undefined
+          ? Boolean(parsed.balanceGravityRotation)
+          : DEFAULT_MACHINE_SETTINGS.balanceGravityRotation,
+      cornerLoopMode:
+        parsed.cornerLoopMode && ['none', 'all', 'sharp', 'flat'].includes(parsed.cornerLoopMode)
+          ? parsed.cornerLoopMode
+          : DEFAULT_MACHINE_SETTINGS.cornerLoopMode,
+      cornerLoopSizeMm: Math.max(
+        0.5,
+        Math.min(
+          10,
+          Number.isFinite(parsed.cornerLoopSizeMm)
+            ? Number(parsed.cornerLoopSizeMm)
+            : DEFAULT_MACHINE_SETTINGS.cornerLoopSizeMm,
+        ),
+      ),
       startEdge: parsed.startEdge && [
         'top-left',
         'bottom-left',

@@ -21,6 +21,7 @@ const KIND_LABELS: Record<SegmentKind, { label: string; colorClass: string }> = 
   perimeter: { label: 'Contour cut', colorClass: 'text-blue-700' },
   bridge: { label: 'Corner bridge', colorClass: 'text-orange-700' },
   slit: { label: 'Hole slit', colorClass: 'text-amber-700' },
+  loop: { label: 'Corner loop', colorClass: 'text-teal-700' },
   return: { label: 'Return', colorClass: 'text-slate-600' },
 };
 

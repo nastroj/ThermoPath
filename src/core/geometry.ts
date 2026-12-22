@@ -49,6 +49,83 @@ export function signedPolygonArea(pts: Point2D[]): number {
   return area * 0.5;
 }
 
+/** Exact 2D area centroid (center of mass for uniform sheet thickness) via Green's theorem */
+export function getPolygonCentroid(pts: Point2D[]): Point2D {
+  const n = pts.length;
+  if (n === 0) return { x: 0, y: 0 };
+  if (n < 3) {
+    let sx = 0;
+    let sy = 0;
+    for (const p of pts) {
+      sx += p.x;
+      sy += p.y;
+    }
+    return { x: sx / n, y: sy / n };
+  }
+
+  let twiceArea = 0;
+  let cxAcc = 0;
+  let cyAcc = 0;
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const q = pts[(i + 1) % n];
+    const cross = p.x * q.y - q.x * p.y;
+    twiceArea += cross;
+    cxAcc += (p.x + q.x) * cross;
+    cyAcc += (p.y + q.y) * cross;
+  }
+
+  if (Math.abs(twiceArea) < 1e-6) {
+    let sx = 0;
+    let sy = 0;
+    for (const p of pts) {
+      sx += p.x;
+      sy += p.y;
+    }
+    return { x: sx / n, y: sy / n };
+  }
+
+  const inv3A = 1 / (3 * twiceArea);
+  return { x: cxAcc * inv3A, y: cyAcc * inv3A };
+}
+
+/** Center of Gravity of a part in world coordinates (subtracting any inner cutout holes) */
+export function getPartCenterOfGravity(
+  part: PartContour,
+  overrideTransform?: PartTransform,
+): Point2D {
+  const outer = getWorldPoints(part, overrideTransform);
+  const outerArea = Math.abs(signedPolygonArea(outer));
+  const outerCenter = getPolygonCentroid(outer);
+
+  const holes = getWorldHoles(part, overrideTransform);
+  if (holes.length === 0 || outerArea < 1e-6) {
+    return outerCenter;
+  }
+
+  let netArea = outerArea;
+  let momentX = outerArea * outerCenter.x;
+  let momentY = outerArea * outerCenter.y;
+
+  for (const hole of holes) {
+    const hArea = Math.abs(signedPolygonArea(hole));
+    if (hArea < 1e-6) continue;
+    const hCenter = getPolygonCentroid(hole);
+    netArea -= hArea;
+    momentX -= hArea * hCenter.x;
+    momentY -= hArea * hCenter.y;
+  }
+
+  if (netArea <= 1e-6) {
+    return outerCenter;
+  }
+
+  return {
+    x: momentX / netArea,
+    y: momentY / netArea,
+  };
+}
+
 export function polygonPerimeter(pts: Point2D[]): number {
   const n = pts.length;
   if (n < 2) return 0;

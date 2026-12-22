@@ -65,6 +65,7 @@ export interface PartContour {
 
 export type RotationMode = 'free' | 'step15' | 'step90' | 'locked';
 export type CutStrategy = 'single_corner' | 'split_pass';
+export type CornerLoopMode = 'none' | 'all' | 'sharp' | 'flat';
 export type StartEdge = 'top-left' | 'bottom-left' | 'top-right' | 'bottom-right' | 'origin' | 'left' | 'right' | 'top' | 'bottom';
 export type ImportUnit = 'auto' | 'mm' | 'cm' | 'in' | 'px96';
 export type CanvasTool = 'select' | 'corner' | 'route' | 'pan';
@@ -83,7 +84,10 @@ export interface MachineSettings {
   minCornerAngleDeg: number;
   rotationMode: RotationMode;
   allowMirroring: boolean;
+  balanceGravityRotation: boolean;
   cutStrategy: CutStrategy;
+  cornerLoopMode: CornerLoopMode;
+  cornerLoopSizeMm: number;
   startEdge: StartEdge;
   returnToStart: boolean;
   respectPinnedCorners: boolean;
@@ -94,7 +98,7 @@ export interface MachineSettings {
   includeRefPartsInExport: boolean;
 }
 
-export type SegmentKind = 'lead_in' | 'perimeter' | 'bridge' | 'slit' | 'return';
+export type SegmentKind = 'lead_in' | 'perimeter' | 'bridge' | 'slit' | 'loop' | 'return';
 
 export interface ToolpathSegment {
   kind: SegmentKind;
@@ -121,6 +125,7 @@ export interface PartPathReport {
   entryStatus: EntryCornerStatus;
   entryPoint: Point2D;
   exitPoint: Point2D;
+  centerOfGravity: Point2D;
   turnAngleDeg: number;
   perimeterMm: number;
 }
@@ -187,6 +192,7 @@ export interface LayerVisibility {
   directionArrows: boolean;
   ghostOriginal: boolean;
   labels: boolean;
+  centerOfGravity: boolean;
 }
 
 export interface OptimizationSummary {
@@ -220,7 +226,10 @@ export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   minCornerAngleDeg: 28,
   rotationMode: 'free',
   allowMirroring: false,
+  balanceGravityRotation: true,
   cutStrategy: 'single_corner',
+  cornerLoopMode: 'none',
+  cornerLoopSizeMm: 2.5,
   startEdge: 'top-left',
   returnToStart: true,
   respectPinnedCorners: true,
@@ -238,4 +247,5 @@ export const DEFAULT_LAYERS: LayerVisibility = {
   directionArrows: true,
   ghostOriginal: true,
   labels: true,
+  centerOfGravity: true,
 };

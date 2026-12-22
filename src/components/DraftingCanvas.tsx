@@ -28,6 +28,7 @@ import {
   getCandidateCorners,
   getOriginalWorldHoles,
   getOriginalWorldPoints,
+  getPartCenterOfGravity,
   getWorldHoles,
   getWorldPoints,
   isPointInPolygon,
@@ -477,6 +478,9 @@ export function DraftingCanvas({
           ctx.strokeStyle = '#b45309';
           ctx.lineWidth = 1.45;
           ctx.setLineDash([3, 3]);
+        } else if (seg.kind === 'loop') {
+          ctx.strokeStyle = '#0d9488';
+          ctx.lineWidth = 1.55;
         } else if (seg.kind === 'bridge') {
           ctx.strokeStyle = '#ea580c';
           ctx.lineWidth = 1.9;
@@ -671,6 +675,81 @@ export function DraftingCanvas({
             ctx.restore();
           }
         }
+      }
+    }
+
+    // 6.5. Center of Gravity (CoG) reticles + breakout plumb reference
+    if (layers.centerOfGravity) {
+      for (const part of parts) {
+        const report = reportByPart.get(part.id);
+        const cog = report?.centerOfGravity ?? getPartCenterOfGravity(part);
+        const sp = mmToScreen(cog);
+        const isSel = part.id === selectedPartId;
+
+        ctx.save();
+        // For selected part, show breakout finish plumb drop & horizontal lever arm
+        if (isSel && report) {
+          const finishSp = mmToScreen(report.entryPoint);
+          const plumbSp = mmToScreen({ x: report.entryPoint.x, y: cog.y });
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = 'rgba(124, 58, 237, 0.5)';
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(finishSp.x, finishSp.y);
+          ctx.lineTo(plumbSp.x, plumbSp.y);
+          ctx.lineTo(sp.x, sp.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // Standard CAD CoG symbol: alternating filled quadrants + extended crosshair
+        const r = isSel ? 6.5 : 5;
+        const tick = r + 3.5;
+
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(sp.x - tick, sp.y);
+        ctx.lineTo(sp.x + tick, sp.y);
+        ctx.moveTo(sp.x, sp.y - tick);
+        ctx.lineTo(sp.x, sp.y + tick);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#7c3aed';
+        ctx.beginPath();
+        ctx.moveTo(sp.x, sp.y);
+        ctx.arc(sp.x, sp.y, r, -Math.PI * 0.5, 0);
+        ctx.closePath();
+        ctx.moveTo(sp.x, sp.y);
+        ctx.arc(sp.x, sp.y, r, Math.PI * 0.5, Math.PI);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = '#5b21b6';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+        ctx.moveTo(sp.x - tick, sp.y);
+        ctx.lineTo(sp.x + tick, sp.y);
+        ctx.moveTo(sp.x, sp.y - tick);
+        ctx.lineTo(sp.x, sp.y + tick);
+        ctx.stroke();
+
+        if (isSel) {
+          ctx.font = '600 9px "IBM Plex Mono", monospace';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('CoG', sp.x + r + 4, sp.y + 3);
+          ctx.fillStyle = '#5b21b6';
+          ctx.fillText('CoG', sp.x + r + 3, sp.y + 2);
+        }
+        ctx.restore();
       }
     }
 
@@ -1092,6 +1171,7 @@ export function DraftingCanvas({
     { key: 'parts', label: 'Parts Geometry' },
     { key: 'bridges', label: 'Toolpath & Bridges' },
     { key: 'corners', label: 'Corner Markers' },
+    { key: 'centerOfGravity', label: 'Center of Gravity' },
     { key: 'directionArrows', label: 'Direction Arrows' },
     { key: 'ghostOriginal', label: 'Original Position' },
     { key: 'labels', label: 'Cut Order Index' },

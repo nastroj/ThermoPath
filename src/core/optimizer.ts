@@ -19,8 +19,10 @@ import {
   dist,
   getBoundingBox,
   getCandidateCorners,
+  getPartCenterOfGravity,
   getWorldHoles,
   getWorldPoints,
+  isPointInPolygon,
   isPolygonInBed,
   normalizeAngleDeg,
   normalizeVec,
@@ -31,6 +33,7 @@ import {
   segmentCrossesPolygonInterior,
   segmentsIntersect,
   transformDirection,
+  transformPoint,
   bboxesOverlap,
 } from './geometry';
 import { routeSafeBridge, type ObstaclePoly } from './router';
@@ -42,6 +45,8 @@ interface CutPathEdge {
   segment: ToolpathSegment;
   start: Point2D;
   end: Point2D;
+  arcStartMm: number;
+  arcEndMm: number;
 }
 
 function cutPathEdgeDistance(a: CutPathEdge, b: CutPathEdge): number {
@@ -127,16 +132,27 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
 
   for (let segmentIndex = 0; segmentIndex < toolpath.segments.length; segmentIndex++) {
     const segment = toolpath.segments[segmentIndex];
-    if (segment.kind !== 'perimeter' && segment.kind !== 'slit') continue;
+    if (segment.kind !== 'perimeter' && segment.kind !== 'slit' && segment.kind !== 'loop') continue;
 
+    let arcCursorMm = 0;
+    const segClosedLoop =
+      segment.kind === 'perimeter' &&
+      segment.points.length >= 3 &&
+      dist(segment.points[0], segment.points[segment.points.length - 1]) < 1e-2;
     for (let pointIndex = 0; pointIndex + 1 < segment.points.length; pointIndex++) {
       if (issues.size >= maxIssues) break;
+      const startPt = segment.points[pointIndex];
+      const endPt = segment.points[pointIndex + 1];
+      const edgeLen = dist(startPt, endPt);
       const edge: CutPathEdge = {
         segmentIndex,
         segment,
-        start: segment.points[pointIndex],
-        end: segment.points[pointIndex + 1],
+        start: startPt,
+        end: endPt,
+        arcStartMm: arcCursorMm,
+        arcEndMm: arcCursorMm + edgeLen,
       };
+      arcCursorMm += edgeLen;
       const candidateIds = new Set<number>();
 
       visitSamples(edge, (point) => {
@@ -154,12 +170,33 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
       for (const candidateId of candidateIds) {
         const previous = edges[candidateId];
         if (arePairedHoleSlits(edge, previous, toolpath.segments)) continue;
+        if (
+          (edge.segment.kind === 'loop' || previous.segment.kind === 'loop') &&
+          edge.segment.partId === previous.segment.partId &&
+          edge.segment.partId !== undefined
+        ) {
+          continue;
+        }
 
         const connectedAtSamePart =
           edge.segment.partId === previous.segment.partId &&
           edge.segment.partId !== undefined &&
           sharesEndpoint(edge, previous);
         if (connectedAtSamePart && !overlapsBeyondEndpoint(edge, previous)) continue;
+
+        // Skip acute-corner / narrow V-tip pairs that sit locally within 25 mm along the same non-overlapping perimeter
+        if (
+          edge.segment.kind === 'perimeter' &&
+          edge.segmentIndex === previous.segmentIndex &&
+          !overlapsBeyondEndpoint(edge, previous) &&
+          !segmentsIntersect(edge.start, edge.end, previous.start, previous.end, true)
+        ) {
+          const directGap = Math.max(0, edge.arcStartMm - previous.arcEndMm);
+          const wrapGap = segClosedLoop
+            ? Math.max(0, previous.arcStartMm + (segment.lengthMm - edge.arcEndMm))
+            : Infinity;
+          if (Math.min(directGap, wrapGap) <= 25) continue;
+        }
 
         const clearanceMm = cutPathEdgeDistance(edge, previous);
         if (clearanceMm >= MIN_CUT_PATH_CLEARANCE_MM - 1e-3) continue;
@@ -288,9 +325,9 @@ function chooseBestSingleCorner(
     const sharpTieBreak = c.isSharp ? 0 : 0.5;
     const concaveTieBreak = isConcave ? 0.5 : 0;
     const alignmentTieBreak = (1 - alignPrev) * 0.25 + (nextPt ? (1 - alignNext) * 0.1 : 0);
-    // Gravity rule: heavily reward higher Y coordinates so the wire starts at the highest corner/top edge
-    const heightBonus = (maxY - pt.y) * 0.45;
-    const score = dPrev + dNext * 0.15 + sharpTieBreak + concaveTieBreak + alignmentTieBreak - heightBonus;
+    // Gravity rule: penalize corners below maxY so the wire starts/finishes at the highest corner (top edge cut last)
+    const heightPenalty = (maxY - pt.y) * 2.5;
+    const score = dPrev + dNext * 0.15 + sharpTieBreak + concaveTieBreak + alignmentTieBreak + heightPenalty;
 
     if (score < bestScore) {
       bestScore = score;
@@ -496,7 +533,7 @@ function chooseBestHoleFirstEntry(
     // Gravity preference: reward entries at or above the hole (vertical slit from above) and highest part corner
     const verticalSlitBonus = c.pt.y >= hole[c.hv].y ? -2.0 : 2.0;
     const topHoleMatchBonus = c.hv === highestHoleV ? -1.5 : 0;
-    const topEdgeBonus = (maxY - c.pt.y) * 0.35;
+    const heightPenalty = (maxY - c.pt.y) * 0.35;
 
     const toPrev = normalizeVec({ x: prevPt.x - c.pt.x, y: prevPt.y - c.pt.y });
     const alignPrev = toPrev.x * c.outDir.x + toPrev.y * c.outDir.y;
@@ -508,8 +545,8 @@ function chooseBestHoleFirstEntry(
       dNext * 0.15 +
       sharpTieBreak +
       verticalSlitBonus +
-      topHoleMatchBonus -
-      topEdgeBonus +
+      topHoleMatchBonus +
+      heightPenalty +
       alignPenalty * 0.1 +
       (c.blocked ? 5000 : 0);
 
@@ -565,8 +602,8 @@ function chooseSplitCorners(
       const outDir = transformDirection(c.outwardNormal, part.transform);
       const toPrev = normalizeVec({ x: prevPt.x - pt.x, y: prevPt.y - pt.y });
       const align = toPrev.x * outDir.x + toPrev.y * outDir.y;
-      const heightBonus = (maxY - pt.y) * 0.45;
-      const score = dist(prevPt, pt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5) - heightBonus;
+      const heightPenalty = (maxY - pt.y) * 2.5;
+      const score = dist(prevPt, pt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5) + heightPenalty;
       if (score < bestIn) {
         bestIn = score;
         entryIdx = c.index;
@@ -586,8 +623,8 @@ function chooseSplitCorners(
       const outDir = transformDirection(c.outwardNormal, part.transform);
       const toNext = normalizeVec({ x: nextPt.x - pt.x, y: nextPt.y - pt.y });
       const align = toNext.x * outDir.x + toNext.y * outDir.y;
-      const heightBonus = (maxY - pt.y) * 0.45;
-      const score = dist(pt, nextPt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5) - heightBonus;
+      const heightPenalty = (maxY - pt.y) * 2.5;
+      const score = dist(pt, nextPt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5) + heightPenalty;
       if (score < bestOut) {
         bestOut = score;
         exitIdx = c.index;
@@ -764,6 +801,134 @@ function computeHoleAttachmentsForArc(
 }
 
 /**
+ * Build a smooth circular relief loop in the waste outside a convex corner so the hot wire
+ * catches up before changing direction. Returns null for concave corners, angles excluded
+ * by `settings.cornerLoopMode`, or loops that would encroach on the bed edge or nearby parts.
+ */
+function buildCornerLoopPoints(
+  prevPt: Point2D,
+  cornerPt: Point2D,
+  nextPt: Point2D,
+  outerPoly: Point2D[],
+  holes: Point2D[][],
+  partId: string,
+  obstacles: ObstaclePoly[],
+  settings: MachineSettings,
+): Point2D[] | null {
+  if (settings.cornerLoopMode === 'none') return null;
+
+  const lenIn = dist(prevPt, cornerPt);
+  const lenOut = dist(cornerPt, nextPt);
+  if (lenIn < 0.8 || lenOut < 0.8) return null;
+
+  const uIn = normalizeVec({ x: cornerPt.x - prevPt.x, y: cornerPt.y - prevPt.y });
+  const uOut = normalizeVec({ x: nextPt.x - cornerPt.x, y: nextPt.y - cornerPt.y });
+  const dot = Math.max(-1, Math.min(1, uIn.x * uOut.x + uIn.y * uOut.y));
+  const alphaRad = Math.acos(dot);
+  const turnDeg = (alphaRad * 180) / Math.PI;
+
+  const minTurn = settings.minCornerAngleDeg;
+  if (turnDeg < minTurn || turnDeg > 176) return null;
+
+  const isSharpAngle = turnDeg >= 89.5; // interior <= 90.5 deg (acute and right corners)
+  if (settings.cornerLoopMode === 'sharp' && !isSharpAngle) return null;
+  if (settings.cornerLoopMode === 'flat' && isSharpAngle) return null;
+
+  // Convex outer corner check: bisector pointing into waste must be outside outerPoly
+  const bisectorOut = normalizeVec({ x: uIn.x - uOut.x, y: uIn.y - uOut.y });
+  const probeDist = Math.min(0.25, lenIn * 0.25, lenOut * 0.25);
+  const probePt = {
+    x: cornerPt.x + bisectorOut.x * probeDist,
+    y: cornerPt.y + bisectorOut.y * probeDist,
+  };
+  if (isPointInPolygon(probePt, outerPoly)) return null;
+
+  const cross = uIn.x * uOut.y - uIn.y * uOut.x;
+  const s = cross >= 0 ? 1 : -1;
+  const nIn = { x: s * uIn.y, y: -s * uIn.x };
+  const halfTan = Math.tan(alphaRad * 0.5);
+  const baseSize = Math.max(0.5, Math.min(10, settings.cornerLoopSizeMm || 2.5));
+  const minClear = Math.max(1.2, Math.min(2.0, settings.clearanceMm * 0.3));
+
+  const trySize = (targetSize: number): Point2D[] | null => {
+    const r = Math.min(targetSize * 0.65, targetSize / (1 + halfTan));
+    const d = r * halfTan;
+    if (r < 0.25 || d < 0.1) return null;
+
+    const ptA = { x: cornerPt.x + uIn.x * d, y: cornerPt.y + uIn.y * d };
+    const ptB = { x: cornerPt.x - uOut.x * d, y: cornerPt.y - uOut.y * d };
+    const center = { x: ptA.x + nIn.x * r, y: ptA.y + nIn.y * r };
+    const startAng = Math.atan2(ptA.y - center.y, ptA.x - center.x);
+    const sweep = -s * (Math.PI * 2 - alphaRad);
+    const steps = Math.max(8, Math.min(16, Math.ceil(((Math.abs(sweep) * 180) / Math.PI) / 24)));
+
+    const pts: Point2D[] = [{ ...cornerPt }, ptA];
+    for (let i = 1; i < steps; i++) {
+      const ang = startAng + (sweep * i) / steps;
+      pts.push({
+        x: center.x + Math.cos(ang) * r,
+        y: center.y + Math.sin(ang) * r,
+      });
+    }
+    pts.push(ptB, { ...cornerPt });
+
+    for (let i = 1; i < pts.length - 1; i++) {
+      const p = pts[i];
+      if (p.x < 0.5 || p.y < 0.5 || p.x > settings.bedWidth - 0.5 || p.y > settings.bedHeight - 0.5) {
+        return null;
+      }
+      if (isPointInPolygon(p, outerPoly)) return null;
+      for (const h of holes) {
+        if (isPointInPolygon(p, h)) return null;
+      }
+    }
+
+    const loopBb = getBoundingBox(pts);
+    for (let j = 0; j < pts.length - 1; j++) {
+      const a = pts[j];
+      const b = pts[j + 1];
+      const isLeadEdge = j === 0 || j === pts.length - 2;
+      for (let e = 0; e < outerPoly.length; e++) {
+        const ea = outerPoly[e];
+        const eb = outerPoly[(e + 1) % outerPoly.length];
+        if (isLeadEdge && (dist(ea, cornerPt) < 1e-3 || dist(eb, cornerPt) < 1e-3)) {
+          continue;
+        }
+        if (segmentsIntersect(a, b, ea, eb, true)) return null;
+      }
+      for (const h of holes) {
+        for (let e = 0; e < h.length; e++) {
+          if (segmentsIntersect(a, b, h[e], h[(e + 1) % h.length], true)) return null;
+        }
+      }
+    }
+
+    for (const obs of obstacles) {
+      if (obs.id === partId) continue;
+      if (!bboxesOverlap(loopBb, obs.bb, minClear)) continue;
+      for (let i = 1; i < pts.length - 1; i++) {
+        const p = pts[i];
+        if (isPointInPolygon(p, obs.pts)) return null;
+        for (let e = 0; e < obs.pts.length; e++) {
+          if (pointToSegmentDist(p, obs.pts[e], obs.pts[(e + 1) % obs.pts.length]) < minClear) {
+            return null;
+          }
+        }
+      }
+      for (let j = 0; j < pts.length - 1; j++) {
+        if (segmentCrossesPolygonInterior(pts[j], pts[j + 1], obs.pts, obs.bb)) {
+          return null;
+        }
+      }
+    }
+
+    return pts;
+  };
+
+  return trySize(baseSize) ?? trySize(baseSize * 0.55);
+}
+
+/**
  * Emit an arc of the outer contour while branching into attached inner holes via
  * zero-width hot-wire slits (outerPt -> holePt -> full 360° hole -> outerPt).
  */
@@ -777,9 +942,11 @@ function emitArcWithHoleSlits(
     part?: PartContour,
     detoured?: boolean,
   ) => void,
+  emitOuterPerimeter: (pts: Point2D[], part: PartContour) => void = (pts, p) =>
+    pushSegment('perimeter', pts, p),
 ) {
   if (attachments.length === 0) {
-    pushSegment('perimeter', arcPts, part);
+    emitOuterPerimeter(arcPts, part);
     return;
   }
 
@@ -814,7 +981,7 @@ function emitArcWithHoleSlits(
     const here = byVertex.get(k);
     if (here && here.length > 0) {
       if (currentArc.length >= 2) {
-        pushSegment('perimeter', currentArc, part);
+        emitOuterPerimeter(currentArc, part);
       }
       for (const att of here) emitHole(pt, att);
       currentArc = [pt];
@@ -830,7 +997,7 @@ function emitArcWithHoleSlits(
         const mid = att.customOuterPt!;
         currentArc.push(mid);
         if (currentArc.length >= 2) {
-          pushSegment('perimeter', currentArc, part);
+          emitOuterPerimeter(currentArc, part);
         }
         emitHole(mid, att);
         currentArc = [mid];
@@ -839,7 +1006,7 @@ function emitArcWithHoleSlits(
     }
   }
   if (currentArc.length >= 2) {
-    pushSegment('perimeter', currentArc, part);
+    emitOuterPerimeter(currentArc, part);
   }
 }
 
@@ -890,6 +1057,7 @@ export function computeToolpath(
   const worldMap = new Map<string, Point2D[]>();
   const holesMap = new Map<string, Point2D[][]>();
   const centerMap = new Map<string, Point2D>();
+  const cogMap = new Map<string, Point2D>();
   const partMap = new Map(ordered.map((part) => [part.id, part]));
   const obstacles: ObstaclePoly[] = [];
   let holeCount = 0;
@@ -900,6 +1068,7 @@ export function computeToolpath(
     worldMap.set(p.id, wPts);
     holesMap.set(p.id, wHoles);
     centerMap.set(p.id, { x: p.transform.x, y: p.transform.y });
+    cogMap.set(p.id, getPartCenterOfGravity(p));
     obstacles.push({ id: p.id, pts: wPts, bb: getBoundingBox(wPts) });
   }
 
@@ -1003,6 +1172,43 @@ export function computeToolpath(
     return true;
   };
 
+  const emitOuterPerimeter = (
+    arcPts: Point2D[],
+    part: PartContour,
+    emitFn: typeof pushSegment = pushSegment,
+  ) => {
+    if (!allowDetours || settings.cornerLoopMode === 'none' || arcPts.length < 3) {
+      emitFn('perimeter', arcPts, part);
+      return;
+    }
+    const outerPoly = worldMap.get(part.id)!;
+    const wHoles = holesMap.get(part.id)!;
+    let currentRun: Point2D[] = [arcPts[0]];
+    for (let k = 1; k < arcPts.length - 1; k++) {
+      const prevPt = arcPts[k - 1];
+      const currPt = arcPts[k];
+      const nextPt = arcPts[k + 1];
+      const loopPts = buildCornerLoopPoints(
+        prevPt,
+        currPt,
+        nextPt,
+        outerPoly,
+        wHoles,
+        part.id,
+        obstacles,
+        settings,
+      );
+      currentRun.push(currPt);
+      if (loopPts) {
+        emitFn('perimeter', currentRun, part);
+        emitFn('loop', loopPts, part);
+        currentRun = [currPt];
+      }
+    }
+    currentRun.push(arcPts[arcPts.length - 1]);
+    emitFn('perimeter', currentRun, part);
+  };
+
   /** Emit a complete 1-point part (shortest-slit hole-first for 1 hole, single sharp corner otherwise) */
   const emitCompleteSinglePart = (
     part: PartContour,
@@ -1063,7 +1269,7 @@ export function computeToolpath(
           loop.push(wPts[(ch.entryIdx + k) % n]);
         }
       }
-      pushSegment('perimeter', loop, part);
+      emitOuterPerimeter(loop, part);
 
       const holePerimeter = polygonPerimeter(hole);
       partReports.push({
@@ -1075,6 +1281,7 @@ export function computeToolpath(
         entryStatus: ch.status,
         entryPoint: entryPt,
         exitPoint: entryPt,
+        centerOfGravity: cogMap.get(part.id)!,
         turnAngleDeg: ch.turnAngleDeg,
         perimeterMm: polygonPerimeter(wPts) + holePerimeter,
       });
@@ -1116,9 +1323,9 @@ export function computeToolpath(
         loopIndices,
         false,
       );
-      emitArcWithHoleSlits(loop, attachments, part, pushSegment);
+      emitArcWithHoleSlits(loop, attachments, part, pushSegment, emitOuterPerimeter);
     } else {
-      pushSegment('perimeter', loop, part);
+      emitOuterPerimeter(loop, part);
     }
 
     const holePerimeter = wHoles.reduce((s, h) => s + polygonPerimeter(h), 0);
@@ -1131,6 +1338,7 @@ export function computeToolpath(
       entryStatus: ch.status,
       entryPoint: entryPt,
       exitPoint: entryPt,
+      centerOfGravity: cogMap.get(part.id)!,
       turnAngleDeg: ch.turnAngleDeg,
       perimeterMm: polygonPerimeter(wPts) + holePerimeter,
     });
@@ -1287,26 +1495,28 @@ export function computeToolpath(
             }
             localEmit('perimeter', holeLoop, part);
             localEmit('slit', [holeEntry, entryPt], part);
-            localEmit('perimeter', fwdArc, part);
+            emitOuterPerimeter(fwdArc, part, localEmit);
             remainingHolesByPart.set(part.id, []);
           } else if (emitToOutput && withDetours && wHoles.length > 0) {
             const allHoles = wHoles.map((_, h) => h);
             const fwdAtt = computeHoleAttachmentsForArc(part, wPts, wHoles, allHoles, fwdArc, fwdIndices, true);
-            emitArcWithHoleSlits(fwdArc, fwdAtt, part, localEmit);
+            emitArcWithHoleSlits(fwdArc, fwdAtt, part, localEmit, (pts, p) => emitOuterPerimeter(pts, p, localEmit));
             remainingHolesByPart.set(part.id, []);
+          } else if (emitToOutput) {
+            emitOuterPerimeter(fwdArc, part, localEmit);
           } else {
             localEmit('perimeter', fwdArc, part);
           }
         } else {
-          // Pick the outer/right arc on vertical strips, or upper arc on horizontal rows
+          // Pick the outer/right arc on vertical strips, or lower arc on horizontal rows (so top edge is cut last on return)
           const idxFwd = sliceClosedArcIndices(wPts.length, ch.entryIdx, ch.exitIdx, true);
           const idxBwd = sliceClosedArcIndices(wPts.length, ch.entryIdx, ch.exitIdx, false);
           const arcFwd = idxFwd.map((idx) => wPts[idx]);
           const arcBwd = idxBwd.map((idx) => wPts[idx]);
           const metricFwd =
-            arcFwd.reduce((s, p) => s + (isVertical ? p.x : p.y), 0) / arcFwd.length;
+            arcFwd.reduce((s, p) => s + (isVertical ? p.x : -p.y), 0) / arcFwd.length;
           const metricBwd =
-            arcBwd.reduce((s, p) => s + (isVertical ? p.x : p.y), 0) / arcBwd.length;
+            arcBwd.reduce((s, p) => s + (isVertical ? p.x : -p.y), 0) / arcBwd.length;
           const takeFwd = metricFwd >= metricBwd;
           forwardDirs.push(takeFwd);
           const fwdIndices = takeFwd ? idxFwd : idxBwd;
@@ -1338,8 +1548,10 @@ export function computeToolpath(
             }
 
             const fwdAtt = computeHoleAttachmentsForArc(part, wPts, wHoles, fwdHoles, fwdArc, fwdIndices, true);
-            emitArcWithHoleSlits(fwdArc, fwdAtt, part, localEmit);
+            emitArcWithHoleSlits(fwdArc, fwdAtt, part, localEmit, (pts, p) => emitOuterPerimeter(pts, p, localEmit));
             remainingHolesByPart.set(part.id, retHoles);
+          } else if (emitToOutput) {
+            emitOuterPerimeter(fwdArc, part, localEmit);
           } else {
             localEmit('perimeter', fwdArc, part);
           }
@@ -1356,6 +1568,7 @@ export function computeToolpath(
             entryStatus: ch.status,
             entryPoint: wPts[ch.entryIdx],
             exitPoint: wPts[ch.exitIdx],
+            centerOfGravity: cogMap.get(part.id)!,
             turnAngleDeg: ch.turnAngleDeg,
             perimeterMm: polygonPerimeter(wPts) + holePerimeter,
           });
@@ -1446,7 +1659,9 @@ export function computeToolpath(
         const retHoles = remainingHolesByPart.get(part.id) ?? [];
         if (emitToOutput && withDetours && retHoles.length > 0) {
           const retAtt = computeHoleAttachmentsForArc(part, wPts, wHoles, retHoles, returnArc, retIndices, true);
-          emitArcWithHoleSlits(returnArc, retAtt, part, localEmit);
+          emitArcWithHoleSlits(returnArc, retAtt, part, localEmit, (pts, p) => emitOuterPerimeter(pts, p, localEmit));
+        } else if (emitToOutput) {
+          emitOuterPerimeter(returnArc, part, localEmit);
         } else {
           localEmit('perimeter', returnArc, part);
         }
@@ -1547,7 +1762,7 @@ export function computeToolpath(
   let leadInLengthMm = 0;
   let returnLengthMm = 0;
   for (const s of segments) {
-    if (s.kind === 'perimeter' || s.kind === 'slit') cutLengthMm += s.lengthMm;
+    if (s.kind === 'perimeter' || s.kind === 'slit' || s.kind === 'loop') cutLengthMm += s.lengthMm;
     else if (s.kind === 'bridge') bridgeLengthMm += s.lengthMm;
     else if (s.kind === 'lead_in') leadInLengthMm += s.lengthMm;
     else if (s.kind === 'return') returnLengthMm += s.lengthMm;
@@ -1698,9 +1913,26 @@ function countBridgeCrossingsFast(
   return count;
 }
 
-function toolpathRoutingCost(toolpath: ComputedToolpath): number {
+/**
+ * Estimates rotational tipping/cantilever torque around each part's final breakout point.
+ * Ideal angles hang the Center of Gravity vertically below the closing cut point (dx ≈ 0, cog.y < finish.y).
+ */
+function computeGravityBalancePenalty(toolpath: ComputedToolpath): number {
+  let penalty = 0;
+  for (const report of toolpath.partReports) {
+    const finishPt = report.entryPoint;
+    const cog = report.centerOfGravity;
+    const dx = Math.abs(cog.x - finishPt.x);
+    const overhangY = Math.max(0, cog.y - finishPt.y);
+    penalty += dx * 3.2 + overhangY * 5.0;
+  }
+  return penalty;
+}
+
+function toolpathRoutingCost(toolpath: ComputedToolpath, settings?: MachineSettings): number {
   return (
     toolpath.totalLengthMm +
+    (settings?.balanceGravityRotation ? computeGravityBalancePenalty(toolpath) : 0) +
     toolpath.unroutedTravelCount * 1_000_000_000
   );
 }
@@ -1911,6 +2143,8 @@ function packUnlockedParts(
         const zeroPts = getWorldPoints(p, zeroT);
         const zeroFastPts = simplifyLoop(zeroPts, 16);
         const zeroBb = getBoundingBox(zeroPts);
+        const zeroCoG = settings.balanceGravityRotation ? getPartCenterOfGravity(p, zeroT) : null;
+        const cogHeightBias = zeroCoG ? (zeroCoG.y - zeroBb.minY) * 0.35 : 0;
         const minCenterX = margin - zeroBb.minX;
         const maxCenterX = settings.bedWidth - margin - zeroBb.maxX;
         const minCenterY = margin - zeroBb.minY;
@@ -1974,7 +2208,7 @@ function packUnlockedParts(
           const newMaxY = Math.max(usedMaxY, bbMaxY);
           // Prioritize the remaining sheet width, then use as much of its height as possible.
           const flipMargin = flipX !== p.transform.flipX ? 0.5 : 0;
-          const tieBreak = bbMinY * 0.25 + bbMinX * 0.25 + flipMargin;
+          const tieBreak = bbMinY * 0.25 + bbMinX * 0.25 + flipMargin + cogHeightBias;
           if (hasBestCandidate) {
             const narrower = bbMaxX < bestRightmost - 0.1;
             const sameWidth = Math.abs(bbMaxX - bestRightmost) <= 0.1;
@@ -2210,7 +2444,7 @@ function optimizeSequenceOrder(
     const key = seq.map((part) => part.id).join('|');
     const cached = exactCostCache.get(key);
     if (cached !== undefined) return cached;
-    const cost = toolpathRoutingCost(computeToolpath(withOrder(seq), settings, true));
+    const cost = toolpathRoutingCost(computeToolpath(withOrder(seq), settings, true), settings);
     exactCostCache.set(key, cost);
     return cost;
   };
@@ -2250,11 +2484,13 @@ function refinePartRotationsForBridges(
       }
       slitCost += minD * 2.0;
     }
+    const gravityCost = settings.balanceGravityRotation ? computeGravityBalancePenalty(tp) : 0;
     return (
       tp.bridgeLengthMm +
       tp.leadInLengthMm +
       tp.returnLengthMm +
       slitCost +
+      gravityCost +
       crossCount * 140 +
       smoothPenalty +
       tp.unroutedTravelCount * 1_000_000_000
@@ -2275,11 +2511,15 @@ function refinePartRotationsForBridges(
         continue;
       }
 
+      const originalX = part.transform.x;
+      const originalY = part.transform.y;
       const originalAngle = part.transform.rotationDeg;
       const originalFlipX = part.transform.flipX;
       const baseAngles = getCandidateAngles(settings, originalAngle);
       const flipOptions = settings.allowMirroring ? [originalFlipX, !originalFlipX] : [originalFlipX];
 
+      let bestX = originalX;
+      let bestY = originalY;
       let bestAngle = originalAngle;
       let bestFlipX = originalFlipX;
       let bestCost = currentBestCost;
@@ -2293,22 +2533,23 @@ function refinePartRotationsForBridges(
 
       const prevPt =
         idx === 0
-          ? getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight, { x: part.transform.x, y: part.transform.y })
+          ? getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight, { x: originalX, y: originalY })
           : { x: working[idx - 1].transform.x, y: working[idx - 1].transform.y };
       const nextPt =
         idx < working.length - 1
           ? { x: working[idx + 1].transform.x, y: working[idx + 1].transform.y }
           : settings.returnToStart
-            ? getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight, { x: part.transform.x, y: part.transform.y })
+            ? getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight, { x: originalX, y: originalY })
             : null;
-      const dirPrev = normalizeVec({ x: prevPt.x - part.transform.x, y: prevPt.y - part.transform.y });
+      const dirPrev = normalizeVec({ x: prevPt.x - originalX, y: prevPt.y - originalY });
       const dirAvg = nextPt
         ? normalizeVec({
-            x: dirPrev.x + (nextPt.x - part.transform.x) / Math.max(1, dist(nextPt, { x: part.transform.x, y: part.transform.y })),
-            y: dirPrev.y + (nextPt.y - part.transform.y) / Math.max(1, dist(nextPt, { x: part.transform.x, y: part.transform.y })),
+            x: dirPrev.x + (nextPt.x - originalX) / Math.max(1, dist(nextPt, { x: originalX, y: originalY })),
+            y: dirPrev.y + (nextPt.y - originalY) / Math.max(1, dist(nextPt, { x: originalX, y: originalY })),
           })
         : dirPrev;
       const sharpCandidates = part.corners;
+      const bedMargin = 2;
 
       for (const flipX of flipOptions) {
         const candidateAngles = [...baseAngles];
@@ -2318,6 +2559,24 @@ function refinePartRotationsForBridges(
             candidateAngles.push(rotationForCornerFacing(flippedPart, c.outwardNormal, dirPrev));
             if (Math.hypot(dirAvg.x, dirAvg.y) > 0.1) {
               candidateAngles.push(rotationForCornerFacing(flippedPart, c.outwardNormal, dirAvg));
+            }
+          }
+          if (settings.balanceGravityRotation) {
+            const zeroT: PartTransform = {
+              x: 0,
+              y: 0,
+              rotationDeg: 0,
+              flipX,
+              flipY: part.transform.flipY,
+            };
+            const flippedCoG = getPartCenterOfGravity(part, zeroT);
+            for (const c of sharpCandidates.slice(0, 6)) {
+              const flippedCorner = transformPoint(part.localPoints[c.index], zeroT);
+              const ux = flippedCorner.x - flippedCoG.x;
+              const uy = flippedCorner.y - flippedCoG.y;
+              if (Math.hypot(ux, uy) > 1) {
+                candidateAngles.push(normalizeAngleDeg(90 - (Math.atan2(uy, ux) * 180) / Math.PI));
+              }
             }
           }
         }
@@ -2332,10 +2591,39 @@ function refinePartRotationsForBridges(
         }
 
         for (const ang of uniqueAngles) {
-          const testT: PartTransform = { ...part.transform, rotationDeg: ang, flipX };
-          const testPts = getWorldPoints(part, testT);
-          if (!isPolygonInBed(testPts, settings.bedWidth, settings.bedHeight, 2)) continue;
-          const testBb = getBoundingBox(testPts);
+          const normAng = normalizeAngleDeg(ang);
+          let testT: PartTransform = {
+            ...part.transform,
+            x: originalX,
+            y: originalY,
+            rotationDeg: normAng,
+            flipX,
+          };
+          let testPts = getWorldPoints(part, testT);
+          let testBb = getBoundingBox(testPts);
+
+          // If rotating near a bed edge clips outside bounds, nudge minimally inward
+          let shiftX = 0;
+          let shiftY = 0;
+          if (testBb.minX < bedMargin) shiftX = bedMargin - testBb.minX;
+          else if (testBb.maxX > settings.bedWidth - bedMargin) shiftX = settings.bedWidth - bedMargin - testBb.maxX;
+          if (testBb.minY < bedMargin) shiftY = bedMargin - testBb.minY;
+          else if (testBb.maxY > settings.bedHeight - bedMargin) shiftY = settings.bedHeight - bedMargin - testBb.maxY;
+
+          if (shiftX !== 0 || shiftY !== 0) {
+            testT = { ...testT, x: testT.x + shiftX, y: testT.y + shiftY };
+            testPts = testPts.map((pt) => ({ x: pt.x + shiftX, y: pt.y + shiftY }));
+            testBb = {
+              minX: testBb.minX + shiftX,
+              maxX: testBb.maxX + shiftX,
+              minY: testBb.minY + shiftY,
+              maxY: testBb.maxY + shiftY,
+              width: testBb.width,
+              height: testBb.height,
+            };
+          }
+
+          if (!isPolygonInBed(testPts, settings.bedWidth, settings.bedHeight, bedMargin)) continue;
           let collides = false;
           for (const o of others) {
             if (!bboxesOverlap(testBb, o.bb, gap)) continue;
@@ -2346,17 +2634,23 @@ function refinePartRotationsForBridges(
           }
           if (collides) continue;
 
-          part.transform.rotationDeg = normalizeAngleDeg(ang);
+          part.transform.x = testT.x;
+          part.transform.y = testT.y;
+          part.transform.rotationDeg = normAng;
           part.transform.flipX = flipX;
           const cost = evalGlobalCost(working, false);
           if (cost + 0.25 < bestCost) {
             bestCost = cost;
-            bestAngle = part.transform.rotationDeg;
+            bestX = testT.x;
+            bestY = testT.y;
+            bestAngle = normAng;
             bestFlipX = flipX;
           }
         }
       }
 
+      part.transform.x = bestX;
+      part.transform.y = bestY;
       part.transform.rotationDeg = bestAngle;
       part.transform.flipX = bestFlipX;
       currentBestCost = bestCost;
@@ -2421,7 +2715,7 @@ export function autoOptimizeParts(
     const rf = optimizeSequenceOrder(rotated, varSettings, true);
     const roTp = computeToolpath(ro, varSettings);
     const rfTp = computeToolpath(rf, varSettings);
-    return toolpathRoutingCost(roTp) + 1 < toolpathRoutingCost(rfTp) ? ro : rf;
+    return toolpathRoutingCost(roTp, varSettings) + 1 < toolpathRoutingCost(rfTp, varSettings) ? ro : rf;
   };
 
   let finalParts = optimizeVariant(settings);
@@ -2434,7 +2728,7 @@ export function autoOptimizeParts(
   ) {
     const orthoCandidate = optimizeVariant({ ...settings, rotationMode: 'step90' });
     const orthoTp = computeToolpath(orthoCandidate, settings);
-    if (toolpathRoutingCost(orthoTp) + 1 < toolpathRoutingCost(afterTp)) {
+    if (toolpathRoutingCost(orthoTp, settings) + 1 < toolpathRoutingCost(afterTp, settings)) {
       finalParts = orthoCandidate;
       afterTp = orthoTp;
     }
@@ -2444,7 +2738,7 @@ export function autoOptimizeParts(
   if (settings.allowMirroring && finalParts.some((p) => p.transform.flipX)) {
     const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false });
     const unmirroredTp = computeToolpath(unmirroredCandidate, settings);
-    if (toolpathRoutingCost(unmirroredTp) + 1 < toolpathRoutingCost(afterTp)) {
+    if (toolpathRoutingCost(unmirroredTp, settings) + 1 < toolpathRoutingCost(afterTp, settings)) {
       finalParts = unmirroredCandidate;
       afterTp = unmirroredTp;
     }

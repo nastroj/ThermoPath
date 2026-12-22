@@ -35,12 +35,13 @@ function buildOffsetWaypoints(
   }
   const windingSign = signedArea2 >= 0 ? 1 : -1;
 
-  // Reduce dense rounded curves so visibility-graph Dijkstra stays fast even on mobile
-  const maxNodes = 14;
-  const step = n > maxNodes ? Math.ceil(n / maxNodes) : 1;
+  // Keep high angular resolution around large curves so chords clear the obstacle surface
+  const maxNodes = 48;
+  const sampleCount = Math.min(n, maxNodes);
   const out: Point2D[] = [];
 
-  for (let i = 0; i < n; i += step) {
+  for (let k = 0; k < sampleCount; k++) {
+    const i = sampleCount === n ? k : Math.floor((k * n) / sampleCount);
     const prev = poly[(i - 1 + n) % n];
     const curr = poly[i];
     const next = poly[(i + 1) % n];
@@ -68,7 +69,7 @@ function buildOffsetWaypoints(
     const wy = curr.y + avg.y * miterLen;
 
     // Keep detour waypoints inside the bed instead of clamping them onto its edges.
-    if (wx >= 2 && wx <= bedWidth - 2 && wy >= 2 && wy <= bedHeight - 2) {
+    if (wx >= 1 && wx <= bedWidth - 1 && wy >= 1 && wy <= bedHeight - 1) {
       out.push({ x: wx, y: wy });
     }
   }

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import type {
   ComputedToolpath,
+  CornerLoopMode,
   CustomTravelRouteEdit,
   ImportUnit,
   MachineSettings,
@@ -32,6 +33,7 @@ import type {
 import {
   getBoundingBox,
   getCandidateCorners,
+  getPartCenterOfGravity,
   getWorldPoints,
   normalizeAngleDeg,
 } from '../core/geometry';
@@ -151,6 +153,10 @@ export function InspectorPanel({
   const importGroupKey = importedGroups.map((group) => group.id).join('\0');
   const selectedImportGroup = importedGroups.find((group) => group.id === resizeGroupId) ?? null;
   const reportByPart = new Map(toolpath.partReports.map((r) => [r.partId, r]));
+  const selectedPartReport = selectedPart ? reportByPart.get(selectedPart.id) ?? null : null;
+  const selectedPartCoG = selectedPart
+    ? selectedPartReport?.centerOfGravity ?? getPartCenterOfGravity(selectedPart)
+    : null;
 
   useEffect(() => {
     if (!selectedPartSize) return;
@@ -608,19 +614,35 @@ export function InspectorPanel({
         </label>
 
         {/* Allow mirroring during optimization */}
-        <div className="pt-0.5">
-          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={settings.allowMirroring}
-              onChange={(e) => onUpdateSettings({ allowMirroring: e.target.checked })}
-              className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-            />
-            Allow part mirroring
-          </label>
-          <p className="text-[10px] text-slate-500 leading-snug mt-0.5 pl-5">
-            For flat parts you can flip over. Keep off for letters or one-sided faces.
-          </p>
+        <div className="pt-0.5 space-y-1.5">
+          <div>
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.allowMirroring}
+                onChange={(e) => onUpdateSettings({ allowMirroring: e.target.checked })}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              Allow part mirroring
+            </label>
+            <p className="text-[10px] text-slate-500 leading-snug mt-0.5 pl-5">
+              For flat parts you can flip over. Keep off for letters or one-sided faces.
+            </p>
+          </div>
+          <div>
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.balanceGravityRotation}
+                onChange={(e) => onUpdateSettings({ balanceGravityRotation: e.target.checked })}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              Balance rotation for Center of Gravity
+            </label>
+            <p className="text-[10px] text-slate-500 leading-snug mt-0.5 pl-5">
+              Rotates unlocked parts so weight hangs cleanly under the final cut point.
+            </p>
+          </div>
         </div>
 
         <label className="block pt-0.5">
@@ -637,6 +659,51 @@ export function InspectorPanel({
           </select>
         </label>
 
+        <div className="space-y-1.5 pt-0.5">
+          <div className={settings.cornerLoopMode !== 'none' ? 'grid grid-cols-[1fr_76px] gap-2 items-end' : ''}>
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Corner loops</span>
+              <select
+                value={settings.cornerLoopMode}
+                onChange={(e) => onUpdateSettings({ cornerLoopMode: e.target.value as CornerLoopMode })}
+                className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+              >
+                <option value="none">Off (no loops)</option>
+                <option value="all">All angles</option>
+                <option value="sharp">Sharp angles only (≤ 90°)</option>
+                <option value="flat">Flat angles only (&gt; 90°)</option>
+              </select>
+            </label>
+            {settings.cornerLoopMode !== 'none' && (
+              <label className="block">
+                <span className="text-[11px] text-slate-500 block mb-1">Size (mm)</span>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={10}
+                  step={0.5}
+                  value={settings.cornerLoopSizeMm}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      cornerLoopSizeMm: Math.max(0.5, Math.min(10, Number(e.target.value) || 2.5)),
+                    })
+                  }
+                  className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                />
+              </label>
+            )}
+          </div>
+          {settings.cornerLoopMode !== 'none' && (
+            <p className="text-[10px] text-slate-500 leading-snug">
+              {settings.cornerLoopMode === 'all'
+                ? 'Adds waste relief loops at all convex corners so bowed wire catches up.'
+                : settings.cornerLoopMode === 'sharp'
+                  ? 'Adds waste loops only at right and acute corners (interior angle ≤ 90°).'
+                  : 'Adds waste loops only at wide obtuse corners (interior angle > 90°).'}
+            </p>
+          )}
+        </div>
+
         <div className="flex flex-col gap-1.5 pt-0.5">
           <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
             <input
@@ -645,7 +712,7 @@ export function InspectorPanel({
               onChange={(e) => onUpdateSettings({ returnToStart: e.target.checked })}
               className="accent-blue-700"
             />
-            <span>Return wire to bottom-left start</span>
+            <span>Return wire to start point</span>
           </label>
           <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
             <input
@@ -1004,6 +1071,20 @@ export function InspectorPanel({
               />
             </label>
           </div>
+
+          {selectedPartCoG && (
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 pt-0.5 tabular-nums">
+              <span className="text-slate-500">Center of gravity</span>
+              <span className="font-mono text-slate-800">
+                {selectedPartCoG.x.toFixed(1)}, {selectedPartCoG.y.toFixed(1)} mm
+                {selectedPartReport && (
+                  <span className="text-violet-700 ml-1.5">
+                    · ΔX {Math.abs(selectedPartCoG.x - selectedPartReport.entryPoint.x).toFixed(1)}
+                  </span>
+                )}
+              </span>
+            </div>
+          )}
 
           <div className="space-y-2 border-t border-slate-200 pt-3">
             <div className="text-[11px] font-medium text-slate-700">Part size (mm)</div>
