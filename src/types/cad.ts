@@ -65,7 +65,7 @@ export interface PartContour {
 
 export type RotationMode = 'free' | 'step15' | 'step90' | 'locked';
 export type CutStrategy = 'single_corner' | 'split_pass';
-export type StartEdge = 'left' | 'right' | 'bottom' | 'top' | 'origin';
+export type StartEdge = 'top-left' | 'bottom-left' | 'top-right' | 'bottom-right' | 'origin' | 'left' | 'right' | 'top' | 'bottom';
 export type ImportUnit = 'auto' | 'mm' | 'cm' | 'in' | 'px96';
 export type CanvasTool = 'select' | 'corner' | 'route' | 'pan';
 export type AppView = 'workspace' | 'export' | 'samples';
@@ -221,7 +221,7 @@ export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   rotationMode: 'free',
   allowMirroring: false,
   cutStrategy: 'single_corner',
-  startEdge: 'origin',
+  startEdge: 'top-left',
   returnToStart: true,
   respectPinnedCorners: true,
   feedRateMmPerSec: 12,

@@ -1,6 +1,6 @@
 import { DEFAULT_MACHINE_SETTINGS, type MachineSettings } from '../types/cad';
 
-const SETTINGS_KEY = 'thermopath_machine_settings_v1';
+const SETTINGS_KEY = 'thermopath_machine_settings_v2';
 
 export function loadMachineSettings(): MachineSettings {
   try {
@@ -17,7 +17,19 @@ export function loadMachineSettings(): MachineSettings {
       feedRateMmPerSec: Math.max(1, Math.min(120, Number(parsed.feedRateMmPerSec) || DEFAULT_MACHINE_SETTINGS.feedRateMmPerSec)),
       gridSnapMm: Math.max(1, Math.min(100, Number(parsed.gridSnapMm) || DEFAULT_MACHINE_SETTINGS.gridSnapMm)),
       allowMirroring: Boolean(parsed.allowMirroring),
-      startEdge: 'origin',
+      startEdge: parsed.startEdge && [
+        'top-left',
+        'bottom-left',
+        'top-right',
+        'bottom-right',
+        'origin',
+        'left',
+        'right',
+        'top',
+        'bottom',
+      ].includes(parsed.startEdge)
+        ? parsed.startEdge
+        : DEFAULT_MACHINE_SETTINGS.startEdge,
     };
   } catch {
     return { ...DEFAULT_MACHINE_SETTINGS };

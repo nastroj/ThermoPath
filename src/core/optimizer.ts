@@ -200,12 +200,27 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
 }
 
 export function getStartAnchor(
-  _edge: StartEdge,
-  _bedWidth: number,
-  _bedHeight: number,
+  edge: StartEdge,
+  bedWidth: number,
+  bedHeight: number,
   _target?: Point2D,
 ): Point2D {
-  return { x: 0, y: 0 };
+  switch (edge) {
+    case 'top-left':
+    case 'top':
+    case 'left':
+      return { x: 0, y: bedHeight };
+    case 'top-right':
+      return { x: bedWidth, y: bedHeight };
+    case 'bottom-right':
+    case 'right':
+      return { x: bedWidth, y: 0 };
+    case 'bottom-left':
+    case 'origin':
+    case 'bottom':
+    default:
+      return { x: 0, y: 0 };
+  }
 }
 
 interface CornerChoice {
@@ -233,6 +248,12 @@ function chooseBestSingleCorner(
       status: pinnedMeta ? 'pinned_sharp' : 'pinned_smooth',
       turnAngleDeg: pinnedMeta?.turnAngleDeg ?? 0,
     };
+  }
+
+  // Find max Y among candidates to reward highest corner (top edge cut last for gravity drop)
+  let maxY = -Infinity;
+  for (const c of candidates) {
+    if (worldPts[c.index].y > maxY) maxY = worldPts[c.index].y;
   }
 
   let bestIdx = candidates[0]?.index ?? 0;
@@ -267,7 +288,9 @@ function chooseBestSingleCorner(
     const sharpTieBreak = c.isSharp ? 0 : 0.5;
     const concaveTieBreak = isConcave ? 0.5 : 0;
     const alignmentTieBreak = (1 - alignPrev) * 0.25 + (nextPt ? (1 - alignNext) * 0.1 : 0);
-    const score = dPrev + dNext * 0.15 + sharpTieBreak + concaveTieBreak + alignmentTieBreak;
+    // Gravity rule: heavily reward higher Y coordinates so the wire starts at the highest corner/top edge
+    const heightBonus = (maxY - pt.y) * 0.45;
+    const score = dPrev + dNext * 0.15 + sharpTieBreak + concaveTieBreak + alignmentTieBreak - heightBonus;
 
     if (score < bestScore) {
       bestScore = score;
@@ -444,6 +467,21 @@ function chooseBestHoleFirstEntry(
     }
   }
 
+  // Find highest vertex of the hole and max outer Y
+  let highestHoleV = 0;
+  let maxHoleY = -Infinity;
+  for (let hv = 0; hv < hole.length; hv++) {
+    if (hole[hv].y > maxHoleY) {
+      maxHoleY = hole[hv].y;
+      highestHoleV = hv;
+    }
+  }
+
+  let maxY = -Infinity;
+  for (let i = 0; i < nOut; i++) {
+    if (worldPts[i].y > maxY) maxY = worldPts[i].y;
+  }
+
   let best = candidates[0];
   let bestScore = Infinity;
 
@@ -455,6 +493,11 @@ function chooseBestHoleFirstEntry(
     const slitLength = c.wallDist * 2;
     const sharpTieBreak = part.corners.length > 0 && c.isSharp ? -0.25 : 0;
 
+    // Gravity preference: reward entries at or above the hole (vertical slit from above) and highest part corner
+    const verticalSlitBonus = c.pt.y >= hole[c.hv].y ? -2.0 : 2.0;
+    const topHoleMatchBonus = c.hv === highestHoleV ? -1.5 : 0;
+    const topEdgeBonus = (maxY - c.pt.y) * 0.35;
+
     const toPrev = normalizeVec({ x: prevPt.x - c.pt.x, y: prevPt.y - c.pt.y });
     const alignPrev = toPrev.x * c.outDir.x + toPrev.y * c.outDir.y;
     const alignPenalty = (1 - alignPrev) * 16;
@@ -464,6 +507,9 @@ function chooseBestHoleFirstEntry(
       dPrev +
       dNext * 0.15 +
       sharpTieBreak +
+      verticalSlitBonus +
+      topHoleMatchBonus -
+      topEdgeBonus +
       alignPenalty * 0.1 +
       (c.blocked ? 5000 : 0);
 
@@ -501,6 +547,11 @@ function chooseSplitCorners(
   let entryIsSharp = false;
   let pinnedUsed = false;
 
+  let maxY = -Infinity;
+  for (const c of candidates) {
+    if (worldPts[c.index].y > maxY) maxY = worldPts[c.index].y;
+  }
+
   if (respectPinned && part.pinnedEntryCornerIndex !== null && part.pinnedEntryCornerIndex < worldPts.length) {
     entryIdx = part.pinnedEntryCornerIndex;
     const meta = part.corners.find((c) => c.index === entryIdx);
@@ -514,7 +565,8 @@ function chooseSplitCorners(
       const outDir = transformDirection(c.outwardNormal, part.transform);
       const toPrev = normalizeVec({ x: prevPt.x - pt.x, y: prevPt.y - pt.y });
       const align = toPrev.x * outDir.x + toPrev.y * outDir.y;
-      const score = dist(prevPt, pt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5);
+      const heightBonus = (maxY - pt.y) * 0.45;
+      const score = dist(prevPt, pt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5) - heightBonus;
       if (score < bestIn) {
         bestIn = score;
         entryIdx = c.index;
@@ -534,7 +586,8 @@ function chooseSplitCorners(
       const outDir = transformDirection(c.outwardNormal, part.transform);
       const toNext = normalizeVec({ x: nextPt.x - pt.x, y: nextPt.y - pt.y });
       const align = toNext.x * outDir.x + toNext.y * outDir.y;
-      const score = dist(pt, nextPt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5);
+      const heightBonus = (maxY - pt.y) * 0.45;
+      const score = dist(pt, nextPt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5) - heightBonus;
       if (score < bestOut) {
         bestOut = score;
         exitIdx = c.index;
@@ -2095,12 +2148,15 @@ function optimizeSequenceOrder(
   let currentPt = anchor;
   while (remaining.length > 0) {
     let bestIdx = 0;
-    let bestDist = Infinity;
+    let bestScore = Infinity;
     for (let i = 0; i < remaining.length; i++) {
       const entryPt = getEntryPoint(remaining[i], currentPt);
       const d = dist(currentPt, entryPt);
-      if (d < bestDist) {
-        bestDist = d;
+      const partBb = getBoundingBox(getWorldPoints(remaining[i]));
+      // Gravity precedence rule: favor parts higher up on the bed (larger maxY) so upper parts are cut first
+      const score = d - partBb.maxY * 0.15;
+      if (score < bestScore) {
+        bestScore = score;
         bestIdx = i;
       }
     }

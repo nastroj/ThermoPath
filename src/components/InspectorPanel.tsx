@@ -26,6 +26,7 @@ import type {
   OptimizationSummary,
   PartContour,
   RotationMode,
+  StartEdge,
   ValidationResult,
 } from '../types/cad';
 import {
@@ -622,10 +623,19 @@ export function InspectorPanel({
           </p>
         </div>
 
-        <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
-          <span>Wire start point</span>
-          <span className="font-mono text-slate-700">Bottom-left (0, 0)</span>
-        </div>
+        <label className="block pt-0.5">
+          <span className="text-[11px] text-slate-500 block mb-1">Wire start point</span>
+          <select
+            value={settings.startEdge}
+            onChange={(e) => onUpdateSettings({ startEdge: e.target.value as StartEdge })}
+            className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
+          >
+            <option value="top-left">Top-Left (0, Height)</option>
+            <option value="bottom-left">Bottom-Left (0, 0)</option>
+            <option value="top-right">Top-Right (Width, Height)</option>
+            <option value="bottom-right">Bottom-Right (Width, 0)</option>
+          </select>
+        </label>
 
         <div className="flex flex-col gap-1.5 pt-0.5">
           <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
