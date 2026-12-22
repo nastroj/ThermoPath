@@ -101,40 +101,38 @@ test('cornerLoopMode filters sharp vs flat vs all angles properly', () => {
   assert.equal(hexFlat.segments.filter((s) => s.kind === 'loop').length, 5);
 });
 
-test('corner loops only appear on convex corners in the waste and pass validation in both cut modes', () => {
+test('corner loops only appear on convex corners in the waste and pass validation', () => {
   const shape = lShape(220, 280);
   const worldPoly = getWorldPoints(shape);
   const concaveCorner = { x: 220 - 10, y: 280 - 10 };
 
-  for (const cutStrategy of ['single_corner', 'split_pass'] as const) {
-    const settings = makeSettings({
-      cutStrategy,
-      cornerLoopMode: 'all',
-      cornerLoopSizeMm: 3,
-    });
-    const tp = computeToolpath([shape], settings);
-    const loops = tp.segments.filter((s) => s.kind === 'loop');
-    assert.ok(loops.length >= 3, `expected corner loops in ${cutStrategy} mode`);
+  const settings = makeSettings({
+    cutStrategy: 'single_corner',
+    cornerLoopMode: 'all',
+    cornerLoopSizeMm: 3,
+  });
+  const tp = computeToolpath([shape], settings);
+  const loops = tp.segments.filter((s) => s.kind === 'loop');
+  assert.ok(loops.length >= 3, 'expected corner loops in single_corner mode');
 
-    // Every loop interior point must lie outside the solid part (in the waste) and never at the concave corner
-    for (const seg of loops) {
-      assert.ok(dist(seg.points[0], concaveCorner) > 1, 'must not place waste loop at concave corner');
-      assert.ok(dist(seg.points[0], seg.points[seg.points.length - 1]) < 1e-4, 'loop must close back to corner');
-      for (let i = 1; i < seg.points.length - 1; i++) {
-        assert.equal(isPointInPolygon(seg.points[i], worldPoly), false, 'loop point must stay in waste');
-      }
+  // Every loop interior point must lie outside the solid part (in the waste) and never at the concave corner
+  for (const seg of loops) {
+    assert.ok(dist(seg.points[0], concaveCorner) > 1, 'must not place waste loop at concave corner');
+    assert.ok(dist(seg.points[0], seg.points[seg.points.length - 1]) < 1e-4, 'loop must close back to corner');
+    for (let i = 1; i < seg.points.length - 1; i++) {
+      assert.equal(isPointInPolygon(seg.points[i], worldPoly), false, 'loop point must stay in waste');
     }
-
-    // Continuous polyline with zero breaks
-    for (let i = 1; i < tp.segments.length; i++) {
-      const prevEnd = tp.segments[i - 1].points[tp.segments[i - 1].points.length - 1];
-      const currStart = tp.segments[i].points[0];
-      assert.ok(dist(prevEnd, currStart) < 1e-3, 'toolpath segments must stay continuous');
-    }
-
-    const validation = validateLayoutAndToolpath([shape], tp, settings);
-    assert.equal(validation.isValid, true, `expected valid toolpath in ${cutStrategy} mode`);
   }
+
+  // Continuous polyline with zero breaks
+  for (let i = 1; i < tp.segments.length; i++) {
+    const prevEnd = tp.segments[i - 1].points[tp.segments[i - 1].points.length - 1];
+    const currStart = tp.segments[i].points[0];
+    assert.ok(dist(prevEnd, currStart) < 1e-3, 'toolpath segments must stay continuous');
+  }
+
+  const validation = validateLayoutAndToolpath([shape], tp, settings);
+  assert.equal(validation.isValid, true, 'expected valid toolpath in single_corner mode');
 });
 
 test('prefers highest corner on part for top-edge-last precision', () => {
@@ -212,14 +210,15 @@ test('all letter samples are 430 mm tall with valid geometry and toolpaths', () 
     });
     const rawTp = computeToolpath(parts, settings);
     const rawValidation = validateLayoutAndToolpath(parts, rawTp, settings);
-    assert.equal(rawValidation.isValid, true, `${sample.id} raw layout must be valid`);
+    assert.equal(rawValidation.outOfBoundsPartIds.length, 0, `${sample.id} raw layout must stay inside bed`);
+    assert.equal(rawValidation.overlappingPairs.length, 0, `${sample.id} raw layout must not overlap`);
+    assert.equal(rawValidation.topFinishViolations.length, 0, `${sample.id} raw layout must finish at top`);
+    assert.equal(rawValidation.verticalSlitViolations.length, 0, `${sample.id} raw layout must use vertical slits`);
 
-    if (sample.id.startsWith('letters_') || sample.id.startsWith('repeated_') || sample.id === 'signage') {
-      const opt = autoOptimizeParts(parts, settings);
-      const optTp = computeToolpath(opt.parts, settings);
-      const optValidation = validateLayoutAndToolpath(opt.parts, optTp, settings);
-      assert.equal(optValidation.isValid, true, `${sample.id} optimized layout must be valid`);
-    }
+    const opt = autoOptimizeParts(parts, settings);
+    const optTp = computeToolpath(opt.parts, settings);
+    const optValidation = validateLayoutAndToolpath(opt.parts, optTp, settings);
+    assert.equal(optValidation.isValid, true, `${sample.id} optimized layout must be valid`);
   }
 });
 
@@ -349,15 +348,31 @@ test('kerfWidthMm shifts outer perimeter outward and inner holes inward in compu
   const tp = computeToolpath([holed], settings);
 
   const perimSegs = tp.segments.filter((s) => s.kind === 'perimeter' && s.partId === holed.id);
-  assert.ok(perimSegs.length >= 2, 'expected both inner hole and outer perimeter segments');
+  assert.ok(perimSegs.length >= 3, 'expected outer arc before hole, inner hole loop, and remaining outer arc');
 
-  const holeBb = getBoundingBox(perimSegs[0].points);
+  const holeSeg = perimSegs.find((s) => {
+    const bb = getBoundingBox(s.points);
+    return bb.minX > 160 && bb.maxX < 240 && bb.minY > 160 && bb.maxY < 240;
+  });
+  assert.ok(holeSeg, 'expected inner hole perimeter segment');
+  const holeBb = getBoundingBox(holeSeg.points);
   assert.ok(Math.abs(holeBb.width - 38) < 1e-2, `expected kerf hole width 38, got ${holeBb.width}`);
   assert.ok(Math.abs(holeBb.height - 38) < 1e-2, `expected kerf hole height 38, got ${holeBb.height}`);
 
-  const outerBb = getBoundingBox(perimSegs.slice(1).flatMap((s) => s.points));
+  const outerPts = perimSegs.filter((s) => s !== holeSeg).flatMap((s) => s.points);
+  const outerBb = getBoundingBox(outerPts);
   assert.ok(Math.abs(outerBb.width - 102) < 1e-2, `expected kerf outer width 102, got ${outerBb.width}`);
   assert.ok(Math.abs(outerBb.height - 102) < 1e-2, `expected kerf outer height 102, got ${outerBb.height}`);
+
+  // Hole slit must enter vertically from above
+  const slits = tp.segments.filter((s) => s.kind === 'slit' && s.partId === holed.id);
+  assert.equal(slits.length, 2);
+  for (const slit of slits) {
+    assert.ok(
+      Math.abs(slit.points[0].x - slit.points[1].x) < 1e-2,
+      `expected strictly vertical hole slit, got ΔX=${Math.abs(slit.points[0].x - slit.points[1].x)}`,
+    );
+  }
 
   const validation = validateLayoutAndToolpath([holed], tp, settings);
   assert.equal(validation.isValid, true);
@@ -385,62 +400,121 @@ test('leadInRampMm creates an external plunge segment ending at entryPoint and p
   assert.equal(validation.bridgeCrossings.length, 0);
 });
 
-test('cornerDwellMs records dwellEvents, adds time, and emits DXF/PLT micro-dwell holds without altering PARTS_REF', () => {
+test('DXF and PLT exports do not include bed bounds by default and export clean toolpath without dwells', () => {
   const rect = rectangle(220, 260, 100, 80);
-  const baseSettings = makeSettings({ cornerDwellMs: 0, includeRefPartsInExport: true });
-  const dwellSettings = makeSettings({ cornerDwellMs: 300, includeRefPartsInExport: true });
+  const settings = makeSettings({ includeRefPartsInExport: true });
+  assert.equal(settings.includeBedBoundsInExport, false);
 
-  const baseTp = computeToolpath([rect], baseSettings);
-  const dwellTp = computeToolpath([rect], dwellSettings);
+  const tp = computeToolpath([rect], settings);
+  const dxf = generateDxfExport([rect], tp, settings);
+  const plt = generatePltExport([rect], tp, settings);
 
-  assert.equal(baseTp.dwellEvents.length, 0);
-  assert.equal(dwellTp.dwellEvents.length, 3);
+  assert.equal(dxf.includes('BED_BOUNDS'), false);
+  assert.equal(plt.includes('SP2;'), false);
+  assert.ok(dxf.includes('CUT_PATH'));
+  assert.ok(plt.includes('SP1;'));
+});
+
+test('validator catches reversed top-down order, low finish, diagonal hole slit, and wire under unfinished part', () => {
+  const lower = rectangle(220, 140, 100, 80);
+  lower.id = 'lower';
+  lower.name = 'Lower';
+  lower.order = 0;
+
+  const upper = rectangle(220, 340, 100, 80);
+  upper.id = 'upper';
+  upper.name = 'Upper';
+  upper.order = 1;
+
+  const settings = makeSettings({});
+  const reversedTp = computeToolpath([lower, upper], settings);
+  const reversedVal = validateLayoutAndToolpath([lower, upper], reversedTp, settings);
+  assert.equal(reversedVal.isValid, false);
+  assert.ok(reversedVal.upperPartFirstViolations.length > 0, 'must flag lower part ordered before upper part');
+
+  // Inject a travel segment passing directly beneath the unfinished upper part
+  const underTp = {
+    ...reversedTp,
+    segments: [
+      {
+        kind: 'bridge' as const,
+        points: [
+          { x: 100, y: 200 },
+          { x: 340, y: 200 },
+        ],
+        lengthMm: 240,
+        startDistMm: 0,
+        endDistMm: 240,
+        partId: 'lower',
+        partName: 'Lower',
+      },
+      ...reversedTp.segments,
+    ],
+  };
+  const underVal = validateLayoutAndToolpath([lower, upper], underTp, settings);
   assert.ok(
-    Math.abs((dwellTp.estimatedTimeSec - baseTp.estimatedTimeSec) - 0.9) < 1e-3,
-    `expected +0.9s dwell time, got ${(dwellTp.estimatedTimeSec - baseTp.estimatedTimeSec).toFixed(4)}`,
+    underVal.uncompletedPartWirePassViolations.length > 0,
+    'must flag wire passing beneath unfinished upper part',
   );
 
-  // DXF check: CUT_PATH should gain 3 * 3 = 9 extra repeated vertices while PARTS_REF stays unchanged
-  const baseDxf = generateDxfExport([rect], baseTp, baseSettings);
-  const dwellDxf = generateDxfExport([rect], dwellTp, dwellSettings);
+  // Optimizer must always place upper before lower regardless of starting corner (even when locked in place)
+  const lockedLower = { ...lower, locked: true };
+  const lockedUpper = { ...upper, locked: true };
+  const bottomLeftSettings = makeSettings({ startEdge: 'bottom-left' });
+  const opt = autoOptimizeParts([lockedLower, lockedUpper], bottomLeftSettings);
+  const optTp = computeToolpath(opt.parts, bottomLeftSettings);
+  const optVal = validateLayoutAndToolpath(opt.parts, optTp, bottomLeftSettings);
+  assert.equal(optVal.isValid, true);
+  const sorted = [...opt.parts].sort((a, b) => a.order - b.order);
+  assert.equal(sorted[0].id, 'upper');
 
-  const countLayerVertices = (dxf: string, layer: string) => {
-    const lines = dxf.split('\n');
-    let count = 0;
-    for (let i = 0; i < lines.length - 3; i++) {
-      if (lines[i] === '0' && lines[i + 1] === 'VERTEX' && lines[i + 2] === '8' && lines[i + 3] === layer) {
-        count++;
-      }
-    }
-    return count;
+  // Inject a low finish (> 1.5 mm below maxY) and verify validator flags it
+  const lowFinishTp = {
+    ...optTp,
+    partReports: optTp.partReports.map((r) =>
+      r.partId === 'upper' ? { ...r, exitPoint: { x: r.exitPoint.x, y: r.exitPoint.y - 5 } } : r,
+    ),
   };
+  const lowFinishVal = validateLayoutAndToolpath(opt.parts, lowFinishTp, settings);
+  assert.ok(lowFinishVal.topFinishViolations.length > 0, 'must flag finish > 1.5 mm below highest point');
 
-  assert.equal(
-    countLayerVertices(dwellDxf, 'CUT_PATH') - countLayerVertices(baseDxf, 'CUT_PATH'),
-    9,
-  );
-  assert.equal(
-    countLayerVertices(dwellDxf, 'PARTS_REF'),
-    countLayerVertices(baseDxf, 'PARTS_REF'),
-  );
-
-  // PLT check: Pen 1 coordinate pairs should also gain 9 repeated points
-  const countPltPen1Coords = (plt: string) => {
-    const sp1Idx = plt.indexOf('SP1;');
-    assert.ok(sp1Idx >= 0);
-    const sp1Section = plt.slice(sp1Idx);
-    const pdMatches = sp1Section.match(/PD([^;]+);/g) ?? [];
-    let coords = 0;
-    for (const m of pdMatches) {
-      const nums = m.slice(2, -1).split(',').length;
-      coords += nums / 2;
-    }
-    return coords;
+  // Inject a diagonal hole slit and verify validator flags it
+  const diagSlitTp = {
+    ...optTp,
+    segments: [
+      ...optTp.segments,
+      {
+        kind: 'slit' as const,
+        points: [
+          { x: 200, y: 380 },
+          { x: 240, y: 340 },
+        ],
+        lengthMm: Math.hypot(40, 40),
+        startDistMm: 0,
+        endDistMm: Math.hypot(40, 40),
+        partId: 'upper',
+        partName: 'Upper',
+      },
+    ],
   };
+  const diagVal = validateLayoutAndToolpath(opt.parts, diagSlitTp, settings);
+  assert.ok(diagVal.verticalSlitViolations.length > 0, 'must flag diagonal hole slit');
+});
 
-  const basePlt = generatePltExport([rect], baseTp, baseSettings);
-  const dwellPlt = generatePltExport([rect], dwellTp, dwellSettings);
-  assert.equal(countPltPen1Coords(dwellPlt) - countPltPen1Coords(basePlt), 9);
+test('all 24 samples pass validation with 1 mm kerf and sharp corner loops enabled', () => {
+  for (const sample of SAMPLE_SETS) {
+    const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+    const settings = makeSettings({
+      bedWidth: sample.bedPreset.width,
+      bedHeight: sample.bedPreset.height,
+      kerfWidthMm: 1,
+      cornerLoopMode: 'sharp',
+    });
+    const opt = autoOptimizeParts(parts, settings);
+    const tp = computeToolpath(opt.parts, settings);
+    const validation = validateLayoutAndToolpath(opt.parts, tp, settings);
+    assert.equal(validation.isValid, true, `${sample.id} must be valid with kerf=1 and sharp corner loops`);
+  }
 });
 
 

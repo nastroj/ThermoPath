@@ -46,7 +46,6 @@ interface DraftingCanvasProps {
   layers: LayerVisibility;
   simulationDistMm: number;
   isSimulating: boolean;
-  isDwelling?: boolean;
   isSidebarOpen: boolean;
   onToggleSidebar: () => void;
   onChangeTool: (tool: CanvasTool) => void;
@@ -114,7 +113,6 @@ export function DraftingCanvas({
   layers,
   simulationDistMm,
   isSimulating,
-  isDwelling = false,
   isSidebarOpen,
   onToggleSidebar,
   onChangeTool,
@@ -684,22 +682,6 @@ export function DraftingCanvas({
           }
         }
       }
-
-      // Corner dwell hold dots when cornerDwellMs > 0
-      if (settings.cornerDwellMs > 0 && toolpath.dwellEvents.length > 0) {
-        ctx.save();
-        ctx.fillStyle = 'rgba(217, 119, 6, 0.25)';
-        ctx.strokeStyle = '#d97706';
-        ctx.lineWidth = 1.1;
-        for (const ev of toolpath.dwellEvents) {
-          const sp = mmToScreen(ev.point);
-          ctx.beginPath();
-          ctx.arc(sp.x, sp.y, 2.7, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
     }
 
     // 6.5. Center of Gravity (CoG) reticles + breakout plumb reference
@@ -862,26 +844,13 @@ export function DraftingCanvas({
       ctx.lineTo(tipScreen.x, tipScreen.y);
       ctx.stroke();
 
-      // Hot-wire cursor glow ring (expanded amber thermal dwell halo when pausing at a corner)
-      if (isDwelling) {
-        ctx.strokeStyle = '#d97706';
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.arc(tipScreen.x, tipScreen.y, 17, 0, Math.PI * 2);
-        ctx.stroke();
+      // Hot-wire cursor glow ring
+      ctx.fillStyle = 'rgba(234, 88, 12, 0.22)';
+      ctx.beginPath();
+      ctx.arc(tipScreen.x, tipScreen.y, 12, 0, Math.PI * 2);
+      ctx.fill();
 
-        ctx.fillStyle = 'rgba(217, 119, 6, 0.26)';
-        ctx.beginPath();
-        ctx.arc(tipScreen.x, tipScreen.y, 15, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.fillStyle = 'rgba(234, 88, 12, 0.22)';
-        ctx.beginPath();
-        ctx.arc(tipScreen.x, tipScreen.y, 12, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      ctx.fillStyle = isDwelling ? '#d97706' : '#ea580c';
+      ctx.fillStyle = '#ea580c';
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -989,7 +958,6 @@ export function DraftingCanvas({
     routeEdit,
     simulationDistMm,
     isSimulating,
-    isDwelling,
     mmToScreen,
     screenToMm,
     getRotateHandleScreen,

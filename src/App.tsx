@@ -86,10 +86,8 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [progressDistMm, setProgressDistMm] = useState(0);
   const [speedMultiplier, setSpeedMultiplier] = useState(4);
-  const [activeDwellMs, setActiveDwellMs] = useState<number | null>(null);
   const lastFrameRef = useRef<number | null>(null);
   const progressDistRef = useRef(0);
-  const dwellTimerRef = useRef<{ remainingSec: number; distMm: number; dwellMs: number } | null>(null);
 
   const updateProgressDist = useCallback((distMm: number) => {
     progressDistRef.current = distMm;
@@ -116,17 +114,13 @@ export default function App() {
   useEffect(() => {
     if (progressDistRef.current > toolpath.totalLengthMm) {
       updateProgressDist(toolpath.totalLengthMm);
-      dwellTimerRef.current = null;
-      setActiveDwellMs((prev) => (prev === null ? null : null));
     }
   }, [toolpath.totalLengthMm, updateProgressDist]);
 
-  // Animated hot-wire playback loop (including corner dwell pauses)
+  // Animated hot-wire playback loop
   useEffect(() => {
     if (!isPlaying || toolpath.totalLengthMm <= 0.1) {
       lastFrameRef.current = null;
-      dwellTimerRef.current = null;
-      setActiveDwellMs((prev) => (prev === null ? null : null));
       return;
     }
 
@@ -147,35 +141,8 @@ export default function App() {
       const dtSec = Math.min(0.1, (now - lastFrameRef.current) / 1000);
       lastFrameRef.current = now;
 
-      if (dwellTimerRef.current) {
-        dwellTimerRef.current.remainingSec -= dtSec;
-        if (dwellTimerRef.current.remainingSec > 0) {
-          rafId = requestAnimationFrame(step);
-          return;
-        }
-        dwellTimerRef.current = null;
-        setActiveDwellMs(null);
-      }
-
       const prev = progressDistRef.current;
       const next = prev + settings.feedRateMmPerSec * speedMultiplier * dtSec * 3.2;
-
-      if (toolpath.dwellEvents.length > 0) {
-        const hit = toolpath.dwellEvents.find(
-          (ev) => ev.distMm > prev + 1e-4 && ev.distMm <= next,
-        );
-        if (hit) {
-          updateProgressDist(hit.distMm);
-          dwellTimerRef.current = {
-            remainingSec: (hit.dwellMs / 1000) / Math.max(0.5, Math.sqrt(speedMultiplier)),
-            distMm: hit.distMm,
-            dwellMs: hit.dwellMs,
-          };
-          setActiveDwellMs(hit.dwellMs);
-          rafId = requestAnimationFrame(step);
-          return;
-        }
-      }
 
       if (next >= toolpath.totalLengthMm) {
         updateProgressDist(toolpath.totalLengthMm);
@@ -192,7 +159,6 @@ export default function App() {
   }, [
     isPlaying,
     toolpath.totalLengthMm,
-    toolpath.dwellEvents,
     settings.feedRateMmPerSec,
     speedMultiplier,
     updateProgressDist,
@@ -342,10 +308,7 @@ export default function App() {
     const prevParts = cloneParts(parts);
     const activeSettings = settings;
     setOptimizingJob({
-      label:
-        activeSettings.cutStrategy === 'split_pass'
-          ? 'Shortest path mode'
-          : 'Part quality mode',
+      label: 'Top-down quality optimization',
       partCount: prevParts.length,
     });
     try {
@@ -884,8 +847,6 @@ export default function App() {
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((prev) => {
       if (!prev && progressDistRef.current >= toolpath.totalLengthMm - 0.5) {
-        dwellTimerRef.current = null;
-        setActiveDwellMs(null);
         updateProgressDist(0);
       }
       return !prev;
@@ -893,8 +854,6 @@ export default function App() {
   }, [toolpath.totalLengthMm, updateProgressDist]);
 
   const handleRestartSim = useCallback(() => {
-    dwellTimerRef.current = null;
-    setActiveDwellMs(null);
     setIsPlaying(false);
     updateProgressDist(0);
   }, [updateProgressDist]);
@@ -947,7 +906,6 @@ export default function App() {
               layers={layers}
               simulationDistMm={progressDistMm}
               isSimulating={isPlaying}
-              isDwelling={activeDwellMs !== null}
               isSidebarOpen={sidebarOpen}
               onToggleSidebar={() => setSidebarOpen((open) => !open)}
               onChangeTool={setActiveTool}
@@ -969,12 +927,9 @@ export default function App() {
               speedMultiplier={speedMultiplier}
               currentPoint={simSample.point}
               currentKind={simSample.kind}
-              activeDwellMs={activeDwellMs}
               onTogglePlay={handleTogglePlay}
               onRestart={handleRestartSim}
               onScrub={(d) => {
-                dwellTimerRef.current = null;
-                setActiveDwellMs(null);
                 setIsPlaying(false);
                 updateProgressDist(d);
               }}

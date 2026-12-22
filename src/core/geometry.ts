@@ -1,3 +1,4 @@
+import { inflatePathsD, JoinType, EndType } from 'clipper2-ts';
 import type {
   BoundingBox,
   CornerInfo,
@@ -185,186 +186,56 @@ export function offsetClosedContour(
     return { points: pts.map((p) => ({ x: p.x, y: p.y })), vertexIndexMap: identityMap };
   }
 
-  const origArea = signedPolygonArea(pts);
-  if (Math.abs(origArea) < 1e-6) {
-    return { points: pts.map((p) => ({ x: p.x, y: p.y })), vertexIndexMap: identityMap };
-  }
-  const areaSign = origArea >= 0 ? 1 : -1;
-
-  const edgeDir: Point2D[] = [];
-  const edgeNormalExt: Point2D[] = [];
-  for (let i = 0; i < n; i++) {
-    const a = pts[i];
-    const b = pts[(i + 1) % n];
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy);
-    if (len < 1e-6) {
-      edgeDir.push({ x: 1, y: 0 });
-      edgeNormalExt.push({ x: 0, y: 0 });
-    } else {
-      const ux = dx / len;
-      const uy = dy / len;
-      edgeDir.push({ x: ux, y: uy });
-      edgeNormalExt.push({ x: areaSign * uy, y: -areaSign * ux });
-    }
-  }
-
-  const rawOut: Point2D[] = [];
-  const rawTargets: Point2D[] = [];
-  const maxMiter = Math.abs(outwardOffsetMm) * miterLimitFactor;
-
-  for (let i = 0; i < n; i++) {
-    const prevIdx = (i - 1 + n) % n;
-    const p = pts[i];
-    const n1 = edgeNormalExt[prevIdx];
-    const n2 = edgeNormalExt[i];
-    const u1 = edgeDir[prevIdx];
-    const u2 = edgeDir[i];
-
-    const n1Valid = Math.hypot(n1.x, n1.y) > 0.5;
-    const n2Valid = Math.hypot(n2.x, n2.y) > 0.5;
-    if (!n1Valid && !n2Valid) {
-      rawOut.push({ x: p.x, y: p.y });
-      rawTargets.push({ x: p.x, y: p.y });
-      continue;
-    }
-    if (!n1Valid) {
-      const q = { x: p.x + outwardOffsetMm * n2.x, y: p.y + outwardOffsetMm * n2.y };
-      rawOut.push(q);
-      rawTargets.push(q);
-      continue;
-    }
-    if (!n2Valid) {
-      const q = { x: p.x + outwardOffsetMm * n1.x, y: p.y + outwardOffsetMm * n1.y };
-      rawOut.push(q);
-      rawTargets.push(q);
-      continue;
+  try {
+    const path = pts.map((p) => ({ x: p.x, y: p.y }));
+    const inflated = inflatePathsD(
+      [path],
+      outwardOffsetMm,
+      JoinType.Miter,
+      EndType.Polygon,
+      miterLimitFactor,
+      3,
+    );
+    if (!inflated || inflated.length === 0 || inflated[0].length < 3) {
+      return { points: pts.map((p) => ({ x: p.x, y: p.y })), vertexIndexMap: identityMap };
     }
 
-    const sumNx = n1.x + n2.x;
-    const sumNy = n1.y + n2.y;
-    const denom = 1 + n1.x * n2.x + n1.y * n2.y;
-    const bisLen = Math.hypot(sumNx, sumNy);
+    // Pick the largest polygon by area in case an extreme negative offset splits a pinched contour
+    let bestPath = inflated[0];
+    let bestAbsArea = Math.abs(signedPolygonArea(bestPath));
+    for (let i = 1; i < inflated.length; i++) {
+      if (inflated[i].length < 3) continue;
+      const a = Math.abs(signedPolygonArea(inflated[i]));
+      if (a > bestAbsArea) {
+        bestAbsArea = a;
+        bestPath = inflated[i];
+      }
+    }
 
-    if (denom > 1e-4) {
-      const mx = (outwardOffsetMm / denom) * sumNx;
-      const my = (outwardOffsetMm / denom) * sumNy;
-      const miterDist = Math.hypot(mx, my);
+    const rawOut: Point2D[] = bestPath.map((p) => ({ x: p.x, y: p.y }));
+    // Ensure orientation matches input orientation (CCW vs CW)
+    const origArea = signedPolygonArea(pts);
+    const newArea = signedPolygonArea(rawOut);
+    const finalPts = origArea * newArea < 0 ? rawOut.slice().reverse() : rawOut;
 
-      if (miterDist <= maxMiter || bisLen < 1e-6) {
-        const q = { x: p.x + mx, y: p.y + my };
-        rawOut.push(q);
-        rawTargets.push(q);
-      } else {
-        const bisX = sumNx / bisLen;
-        const bisY = sumNy / bisLen;
-        const u1DotBis = u1.x * bisX + u1.y * bisY;
-        const u2DotBis = u2.x * bisX + u2.y * bisY;
-        if (Math.abs(u1DotBis) > 1e-4 && Math.abs(u2DotBis) > 1e-4) {
-          const capSign = outwardOffsetMm >= 0 ? 1 : -1;
-          const capProj = capSign * maxMiter;
-          const t1 = (capProj - outwardOffsetMm * (n1.x * bisX + n1.y * bisY)) / u1DotBis;
-          const t2 = (capProj - outwardOffsetMm * (n2.x * bisX + n2.y * bisY)) / u2DotBis;
-          const b1 = {
-            x: p.x + outwardOffsetMm * n1.x + t1 * u1.x,
-            y: p.y + outwardOffsetMm * n1.y + t1 * u1.y,
-          };
-          const b2 = {
-            x: p.x + outwardOffsetMm * n2.x + t2 * u2.x,
-            y: p.y + outwardOffsetMm * n2.y + t2 * u2.y,
-          };
-          rawOut.push(b1, b2);
-          rawTargets.push({ x: (b1.x + b2.x) * 0.5, y: (b1.y + b2.y) * 0.5 });
-        } else {
-          const q = { x: p.x + bisX * maxMiter * Math.sign(outwardOffsetMm), y: p.y + bisY * maxMiter * Math.sign(outwardOffsetMm) };
-          rawOut.push(q);
-          rawTargets.push(q);
+    // Map each original vertex to the closest vertex on the offset contour
+    const vertexIndexMap = pts.map((origPt) => {
+      let bestIdx = 0;
+      let bestD = Infinity;
+      for (let j = 0; j < finalPts.length; j++) {
+        const d = distSq(origPt, finalPts[j]);
+        if (d < bestD) {
+          bestD = d;
+          bestIdx = j;
         }
       }
-    } else if (outwardOffsetMm > 0) {
-      const b1 = {
-        x: p.x + outwardOffsetMm * n1.x + maxMiter * u1.x,
-        y: p.y + outwardOffsetMm * n1.y + maxMiter * u1.y,
-      };
-      const b2 = {
-        x: p.x + outwardOffsetMm * n2.x - maxMiter * u2.x,
-        y: p.y + outwardOffsetMm * n2.y - maxMiter * u2.y,
-      };
-      rawOut.push(b1, b2);
-      rawTargets.push({ x: (b1.x + b2.x) * 0.5, y: (b1.y + b2.y) * 0.5 });
-    } else {
-      const q = { x: p.x + outwardOffsetMm * sumNx * 0.5, y: p.y + outwardOffsetMm * sumNy * 0.5 };
-      rawOut.push(q);
-      rawTargets.push(q);
-    }
-  }
+      return bestIdx;
+    });
 
-  // Prune inverted/pinched edges caused when tight concave steps or small holes pinch together
-  let cleaned = rawOut;
-  for (let pass = 0; pass < 3 && cleaned.length >= 4; pass++) {
-    const dedup: Point2D[] = [];
-    for (const q of cleaned) {
-      if (dedup.length === 0 || dist(dedup[dedup.length - 1], q) > 0.03) {
-        dedup.push(q);
-      }
-    }
-    if (dedup.length > 1 && dist(dedup[0], dedup[dedup.length - 1]) <= 0.03) {
-      dedup.pop();
-    }
-    if (dedup.length < 4) {
-      cleaned = dedup;
-      break;
-    }
-
-    let pruned = false;
-    const nextPoly: Point2D[] = [];
-    const m = dedup.length;
-    for (let i = 0; i < m; i++) {
-      const prev = dedup[(i - 1 + m) % m];
-      const curr = dedup[i];
-      const next = dedup[(i + 1) % m];
-      const d1 = dist(prev, curr);
-      const d2 = dist(curr, next);
-      if (d1 < 1e-6 || d2 < 1e-6) {
-        pruned = true;
-        continue;
-      }
-      const dot =
-        ((curr.x - prev.x) * (next.x - curr.x) + (curr.y - prev.y) * (next.y - curr.y)) / (d1 * d2);
-      if (dot < -0.96 && pointToSegmentDist(curr, prev, next) < 0.25) {
-        pruned = true;
-        continue;
-      }
-      nextPoly.push(curr);
-    }
-    cleaned = nextPoly;
-    if (!pruned) break;
-  }
-
-  if (cleaned.length < 3) {
+    return { points: finalPts, vertexIndexMap };
+  } catch {
     return { points: pts.map((p) => ({ x: p.x, y: p.y })), vertexIndexMap: identityMap };
   }
-
-  const newArea = signedPolygonArea(cleaned);
-  if (newArea * origArea <= 0 || Math.abs(newArea) < Math.abs(origArea) * 0.05) {
-    return { points: pts.map((p) => ({ x: p.x, y: p.y })), vertexIndexMap: identityMap };
-  }
-
-  const vertexIndexMap = rawTargets.map((target) => {
-    let bestIdx = 0;
-    let bestD = Infinity;
-    for (let j = 0; j < cleaned.length; j++) {
-      const d = distSq(target, cleaned[j]);
-      if (d < bestD) {
-        bestD = d;
-        bestIdx = j;
-      }
-    }
-    return bestIdx;
-  });
-
-  return { points: cleaned, vertexIndexMap };
 }
 
 /** Deduplicate near-coincident vertices and remove almost collinear mid-points along straight edges */

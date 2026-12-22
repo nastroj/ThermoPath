@@ -221,7 +221,11 @@ export function ExportView({
           <div className="flex items-center gap-2">
             {validation.bridgeCrossings.length === 0 &&
             validation.cutPathClearanceIssues.length === 0 &&
-            validation.unroutedTravelCount === 0 ? (
+            validation.unroutedTravelCount === 0 &&
+            validation.upperPartFirstViolations.length === 0 &&
+            validation.topFinishViolations.length === 0 &&
+            validation.verticalSlitViolations.length === 0 &&
+            validation.uncompletedPartWirePassViolations.length === 0 ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             ) : (
               <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
@@ -231,11 +235,19 @@ export function ExportView({
                 ? `${validation.cutPathClearanceIssues.length} cutting path pair(s) are too close`
                 : validation.unroutedTravelCount > 0
                 ? `${validation.unroutedTravelCount} transition(s) have no safe route`
-                : validation.bridgeCrossings.length === 0
-                ? toolpath.detourCount > 0
-                  ? `Zero crossings (${toolpath.detourCount} safe ${toolpath.detourCount === 1 ? 'detour' : 'detours'} routed around parts)`
-                  : 'No bridge cuts cross part faces'
-                : `${validation.bridgeCrossings.length} bridge(s) cross another part`}
+                : validation.bridgeCrossings.length > 0
+                ? `${validation.bridgeCrossings.length} bridge(s) cross another part`
+                : validation.upperPartFirstViolations.length > 0
+                ? `${validation.upperPartFirstViolations.length} upper-part-first violation(s)`
+                : validation.topFinishViolations.length > 0
+                ? `${validation.topFinishViolations.length} part(s) finish >1.5 mm below top`
+                : validation.verticalSlitViolations.length > 0
+                ? `${validation.verticalSlitViolations.length} non-vertical hole slit(s)`
+                : validation.uncompletedPartWirePassViolations.length > 0
+                ? `${validation.uncompletedPartWirePassViolations.length} wire pass(es) under unfinished part(s)`
+                : toolpath.detourCount > 0
+                ? `Valid top-down path (${toolpath.detourCount} safe ${toolpath.detourCount === 1 ? 'detour' : 'detours'})`
+                : 'Valid top-down path, zero crossings'}
             </span>
           </div>
         </div>
@@ -306,12 +318,6 @@ export function ExportView({
                 <>
                   <span className="mx-2 text-slate-300">·</span>
                   Lead-in {settings.leadInRampMm} mm
-                </>
-              )}
-              {toolpath.dwellEvents.length > 0 && (
-                <>
-                  <span className="mx-2 text-slate-300">·</span>
-                  {toolpath.dwellEvents.length} dwell {toolpath.dwellEvents.length === 1 ? 'hold' : 'holds'} ({settings.cornerDwellMs} ms)
                 </>
               )}
             </span>

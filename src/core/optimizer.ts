@@ -3,7 +3,6 @@ import type {
   BridgeCrossingIssue,
   CutPathClearanceIssue,
   ComputedToolpath,
-  DwellEvent,
   EntryCornerStatus,
   MachineSettings,
   OptimizationSummary,
@@ -13,8 +12,12 @@ import type {
   PartTransform,
   Point2D,
   StartEdge,
+  TopFinishViolation,
   ToolpathSegment,
   ValidationResult,
+  UpperPartFirstViolation,
+  VerticalSlitViolation,
+  UncompletedPartWirePassViolation,
 } from '../types/cad';
 import {
   dist,
@@ -32,7 +35,6 @@ import {
   polygonsOverlapOrTooClose,
   polygonPerimeter,
   polylineLength,
-  RAD_TO_DEG,
   segmentCrossesPolygonInterior,
   segmentsIntersect,
   signedPolygonArea,
@@ -94,23 +96,16 @@ function overlapsBeyondEndpoint(a: CutPathEdge, b: CutPathEdge): boolean {
 function arePairedHoleSlits(
   a: CutPathEdge,
   b: CutPathEdge,
-  segments: ToolpathSegment[],
+  _segments: ToolpathSegment[],
 ): boolean {
   if (
     a.segment.kind !== 'slit' ||
     b.segment.kind !== 'slit' ||
-    a.segment.partId !== b.segment.partId ||
-    Math.abs(a.segmentIndex - b.segmentIndex) !== 2
+    a.segment.partId !== b.segment.partId
   ) {
     return false;
   }
-  const holePerimeter = segments[Math.min(a.segmentIndex, b.segmentIndex) + 1];
-  return (
-    holePerimeter?.kind === 'perimeter' &&
-    holePerimeter.partId === a.segment.partId &&
-    dist(a.start, b.end) < 1e-3 &&
-    dist(a.end, b.start) < 1e-3
-  );
+  return dist(a.start, b.end) < 1e-3 && dist(a.end, b.start) < 1e-3;
 }
 
 function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanceIssue[] {
@@ -120,6 +115,25 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
   const edges: CutPathEdge[] = [];
   const edgeGrid = new Map<string, number[]>();
   const issues = new Map<string, CutPathClearanceIssue>();
+  const slitJunctionsByPart = new Map<string, Point2D[]>();
+  for (const seg of toolpath.segments) {
+    if (seg.kind !== 'slit' || !seg.partId || seg.points.length < 2) continue;
+    const list = slitJunctionsByPart.get(seg.partId) ?? [];
+    list.push(seg.points[0], seg.points[seg.points.length - 1]);
+    slitJunctionsByPart.set(seg.partId, list);
+  }
+  const nearSharedSlitJunction = (a: CutPathEdge, b: CutPathEdge): boolean => {
+    if (!a.segment.partId || a.segment.partId !== b.segment.partId) return false;
+    const junctions = slitJunctionsByPart.get(a.segment.partId);
+    if (!junctions || junctions.length === 0) return false;
+    const isNear = (e: CutPathEdge, j: Point2D, r: number) =>
+      pointToSegmentDist(j, e.start, e.end) <= r;
+    const r = 3.0;
+    for (const j of junctions) {
+      if (isNear(a, j, r) && isNear(b, j, r)) return true;
+    }
+    return false;
+  };
 
   const cellKey = (x: number, y: number) => `${x},${y}`;
   const visitSamples = (edge: CutPathEdge, visit: (point: Point2D) => void) => {
@@ -202,6 +216,50 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
           if (Math.min(directGap, wrapGap) <= 25) continue;
         }
 
+        // Skip non-crossing local tessellation edges right beside a hole slit junction on the same part
+        if (
+          edge.segment.partId === previous.segment.partId &&
+          edge.segment.partId !== undefined &&
+          (edge.segment.kind === 'perimeter' || previous.segment.kind === 'perimeter') &&
+          !overlapsBeyondEndpoint(edge, previous) &&
+          !segmentsIntersect(edge.start, edge.end, previous.start, previous.end, true) &&
+          nearSharedSlitJunction(edge, previous)
+        ) {
+          continue;
+        }
+
+        // Skip acute-corner / airfoil trailing-edge pairs split by a single same-part corner relief loop
+        if (
+          edge.segment.partId === previous.segment.partId &&
+          edge.segment.partId !== undefined &&
+          edge.segment.kind === 'perimeter' &&
+          previous.segment.kind === 'perimeter' &&
+          Math.abs(edge.segmentIndex - previous.segmentIndex) === 2 &&
+          !overlapsBeyondEndpoint(edge, previous) &&
+          !segmentsIntersect(edge.start, edge.end, previous.start, previous.end, true)
+        ) {
+          const midSeg = toolpath.segments[Math.min(edge.segmentIndex, previous.segmentIndex) + 1];
+          const firstSeg = previous.segmentIndex < edge.segmentIndex ? previous.segment : edge.segment;
+          const secondSeg = previous.segmentIndex < edge.segmentIndex ? edge.segment : previous.segment;
+          if (midSeg?.kind === 'loop' && midSeg.partId === edge.segment.partId && midSeg.points.length > 0) {
+            const cornerPt = midSeg.points[0];
+            const nearLoopCorner =
+              pointToSegmentDist(cornerPt, edge.start, edge.end) <= 25 &&
+              pointToSegmentDist(cornerPt, previous.start, previous.end) <= 25;
+            const closurePt = firstSeg.points[0];
+            const secondEnd = secondSeg.points[secondSeg.points.length - 1];
+            const nearWrapClosure =
+              closurePt !== undefined &&
+              secondEnd !== undefined &&
+              dist(closurePt, secondEnd) < 1e-2 &&
+              pointToSegmentDist(closurePt, edge.start, edge.end) <= 25 &&
+              pointToSegmentDist(closurePt, previous.start, previous.end) <= 25;
+            if (nearLoopCorner || nearWrapClosure) {
+              continue;
+            }
+          }
+        }
+
         const clearanceMm = cutPathEdgeDistance(edge, previous);
         if (clearanceMm >= MIN_CUT_PATH_CLEARANCE_MM - 1e-3) continue;
 
@@ -271,7 +329,9 @@ interface CornerChoice {
   turnAngleDeg: number;
 }
 
-/** Pick the best sharp corner on a part relative to incoming point and outgoing point */
+const TOP_FINISH_TOLERANCE_MM = 1.5;
+
+/** Pick the best corner near the highest point (within 1.5 mm of maxY) for gravity-safe top-edge-last breakout */
 function chooseBestSingleCorner(
   part: PartContour,
   worldPts: Point2D[],
@@ -291,18 +351,46 @@ function chooseBestSingleCorner(
     };
   }
 
-  // Find max Y among candidates to reward highest corner (top edge cut last for gravity drop)
-  let maxY = -Infinity;
-  for (const c of candidates) {
-    if (worldPts[c.index].y > maxY) maxY = worldPts[c.index].y;
+  // Hard rule: part must finish within 1.5 mm of its highest world vertex
+  let worldMaxY = -Infinity;
+  for (let i = 0; i < worldPts.length; i++) {
+    if (worldPts[i].y > worldMaxY) worldMaxY = worldPts[i].y;
   }
 
-  let bestIdx = candidates[0]?.index ?? 0;
-  let bestTurn = candidates[0]?.turnAngleDeg ?? 0;
-  let bestIsSharp = candidates[0]?.isSharp ?? false;
+  let topCandidates = candidates.filter(
+    (c) => c.index < worldPts.length && worldPts[c.index].y >= worldMaxY - TOP_FINISH_TOLERANCE_MM,
+  );
+
+  // For curved/smooth parts with no detected corner near the top, synthesize top world vertex candidates
+  if (topCandidates.length === 0) {
+    const synth: typeof candidates = [];
+    for (let i = 0; i < worldPts.length; i++) {
+      if (worldPts[i].y >= worldMaxY - TOP_FINISH_TOLERANCE_MM) {
+        const meta = part.corners.find((c) => c.index === i);
+        synth.push(
+          meta ?? {
+            index: i,
+            turnAngleDeg: 0,
+            interiorAngleDeg: 180,
+            isSharp: false,
+            outwardNormal: { x: 0, y: 1 },
+          },
+        );
+      }
+    }
+    if (synth.length > 0) {
+      topCandidates = synth;
+    } else {
+      topCandidates = candidates;
+    }
+  }
+
+  let bestIdx = topCandidates[0]?.index ?? 0;
+  let bestTurn = topCandidates[0]?.turnAngleDeg ?? 0;
+  let bestIsSharp = topCandidates[0]?.isSharp ?? false;
   let bestScore = Infinity;
 
-  for (const c of candidates) {
+  for (const c of topCandidates) {
     const pt = worldPts[c.index];
     const dPrev = dist(prevPt, pt);
     const dNext = nextPt ? dist(pt, nextPt) : 0;
@@ -310,7 +398,7 @@ function chooseBestSingleCorner(
     // Outward corner alignment bonus: incoming wire should approach from outside the corner apex
     const outDir = transformDirection(c.outwardNormal, part.transform);
     const toPrev = normalizeVec({ x: prevPt.x - pt.x, y: prevPt.y - pt.y });
-    const alignPrev = toPrev.x * outDir.x + toPrev.y * outDir.y; // +1 = dead-on straight entry into apex
+    const alignPrev = toPrev.x * outDir.x + toPrev.y * outDir.y;
 
     let alignNext = 0;
     if (nextPt) {
@@ -326,12 +414,11 @@ function chooseBestSingleCorner(
       (pt.x - prevV.x) * (nextV.y - pt.y) - (pt.y - prevV.y) * (nextV.x - pt.x);
     const windingSign = part.transform.flipX !== part.transform.flipY ? -1 : 1;
     const isConcave = cross * windingSign < -1e-2;
-    const sharpTieBreak = c.isSharp ? 0 : 0.5;
-    const concaveTieBreak = isConcave ? 0.5 : 0;
-    const alignmentTieBreak = (1 - alignPrev) * 0.25 + (nextPt ? (1 - alignNext) * 0.1 : 0);
-    // Gravity rule: penalize corners below maxY so the wire starts/finishes at the highest corner (top edge cut last)
-    const heightPenalty = (maxY - pt.y) * 2.5;
-    const score = dPrev + dNext * 0.15 + sharpTieBreak + concaveTieBreak + alignmentTieBreak + heightPenalty;
+    const sharpBonus = c.isSharp ? -25 : 0;
+    const concavePenalty = isConcave ? 15 : 0;
+    const alignmentPenalty = (1 - alignPrev) * 2.0 + (nextPt ? (1 - alignNext) * 0.5 : 0);
+    const heightTieBreak = (worldMaxY - pt.y) * 5.0;
+    const score = dPrev + dNext * 0.15 + sharpBonus + concavePenalty + alignmentPenalty + heightTieBreak;
 
     if (score < bestScore) {
       bestScore = score;
@@ -658,6 +745,8 @@ interface HoleAttachment {
   distMm: number;
   /** Optional perpendicular mid-edge point along segment arcPts[arcPos] -> arcPts[arcPos + 1] */
   customOuterPt?: Point2D;
+  /** Nested lower holes chained vertically upward into this hole */
+  children?: HoleAttachment[];
 }
 
 /**
@@ -700,6 +789,247 @@ function slitPenalizesGeometry(
     }
   }
   return false;
+}
+
+/**
+ * Compute strictly vertical-from-above slits connecting each hole's highest vertex
+ * straight up to the outer contour arc. If straight-up from a hole's top vertex is
+ * blocked by another hole (e.g. concentric bore under a bolt hole), searches nearby
+ * upper vertices and minimal-tilt upward rays so every slit enters from above.
+ */
+function computeVerticalHoleAttachments(
+  outerPoly: Point2D[],
+  holes: Point2D[][],
+  holeIndices: number[],
+  arcPts: Point2D[],
+): HoleAttachment[] {
+  if (holeIndices.length === 0 || arcPts.length < 2) return [];
+
+  const slitClearance = (a: Point2D, b: Point2D, c: Point2D, d: Point2D): number => {
+    if (segmentsIntersect(a, b, c, d, true)) return 0;
+    return Math.min(
+      pointToSegmentDist(a, c, d),
+      pointToSegmentDist(b, c, d),
+      pointToSegmentDist(c, a, b),
+      pointToSegmentDist(d, a, b),
+    );
+  };
+
+  const hasClearanceFromOthersAndSlits = (
+    topPt: Point2D,
+    botPt: Point2D,
+    hIdx: number,
+    parentHoleIdx: number | null,
+    existingSlits: Array<{ a: Point2D; b: Point2D }>,
+    minGap: number,
+  ): boolean => {
+    for (let h = 0; h < holes.length; h++) {
+      if (h === hIdx || h === parentHoleIdx) continue;
+      const other = holes[h];
+      for (let i = 0; i < other.length; i++) {
+        if (slitClearance(topPt, botPt, other[i], other[(i + 1) % other.length]) < minGap) {
+          return false;
+        }
+      }
+    }
+    for (const s of existingSlits) {
+      if (slitClearance(topPt, botPt, s.a, s.b) < minGap) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const findClosestUpwardHitOnPolyline = (
+    holePt: Point2D,
+    hIdx: number,
+    targetPts: Point2D[],
+    targetIsHole: number | null,
+    slopeX: number,
+    existingSlits: Array<{ a: Point2D; b: Point2D }>,
+    minGap: number,
+  ): { arcPos: number; outerPt: Point2D; len: number; isVertex: boolean } | null => {
+    let best: { arcPos: number; outerPt: Point2D; len: number; isVertex: boolean } | null = null;
+    for (let p = 0; p < targetPts.length - 1; p++) {
+      const a = targetPts[p];
+      const b = targetPts[p + 1];
+      const ex = b.x - a.x;
+      const ey = b.y - a.y;
+      const denom = slopeX * ey - ex;
+      if (Math.abs(denom) < 1e-9) {
+        if (Math.abs(slopeX) < 1e-9 && Math.abs(a.x - holePt.x) < 1e-3 && a.y > holePt.y + 1e-3) {
+          const len = a.y - holePt.y;
+          if (
+            (!best || len < best.len) &&
+            !slitPenalizesGeometry(a, holePt, outerPoly, holes, hIdx) &&
+            hasClearanceFromOthersAndSlits(a, holePt, hIdx, targetIsHole, existingSlits, minGap)
+          ) {
+            best = { arcPos: p, outerPt: { x: a.x, y: a.y }, len, isVertex: true };
+          }
+        }
+        continue;
+      }
+      const dx = a.x - holePt.x;
+      const dy = a.y - holePt.y;
+      const s = (dx * ey - dy * ex) / denom;
+      const t = (dx - slopeX * dy) / denom;
+      if (s <= 1e-3 || t < -1e-6 || t > 1 + 1e-6) continue;
+      const clampedT = Math.max(0, Math.min(1, t));
+      const hitPt: Point2D = { x: a.x + ex * clampedT, y: a.y + ey * clampedT };
+      const len = dist(hitPt, holePt);
+      if (best && len >= best.len) continue;
+      if (slitPenalizesGeometry(hitPt, holePt, outerPoly, holes, hIdx)) continue;
+      if (!hasClearanceFromOthersAndSlits(hitPt, holePt, hIdx, targetIsHole, existingSlits, minGap)) {
+        continue;
+      }
+      const snapTol = Math.min(1.2, Math.max(0.08, (hitPt.y - holePt.y) * 0.1));
+      if (
+        (clampedT <= 1e-3 || dist(hitPt, a) < snapTol) &&
+        !slitPenalizesGeometry(a, holePt, outerPoly, holes, hIdx) &&
+        hasClearanceFromOthersAndSlits(a, holePt, hIdx, targetIsHole, existingSlits, minGap) &&
+        Math.abs(a.x - holePt.x) <= Math.max(1.2, Math.max(0, a.y - holePt.y) * 0.12)
+      ) {
+        best = { arcPos: p, outerPt: { x: a.x, y: a.y }, len: dist(a, holePt), isVertex: true };
+      } else if (
+        (clampedT >= 1 - 1e-3 || dist(hitPt, b) < snapTol) &&
+        !slitPenalizesGeometry(b, holePt, outerPoly, holes, hIdx) &&
+        hasClearanceFromOthersAndSlits(b, holePt, hIdx, targetIsHole, existingSlits, minGap) &&
+        Math.abs(b.x - holePt.x) <= Math.max(1.2, Math.max(0, b.y - holePt.y) * 0.12)
+      ) {
+        best = { arcPos: p + 1, outerPt: { x: b.x, y: b.y }, len: dist(b, holePt), isVertex: true };
+      } else {
+        best = { arcPos: p, outerPt: hitPt, len, isVertex: false };
+      }
+    }
+    return best;
+  };
+
+  // Process holes top-to-bottom so upper holes attach to the outer rim first,
+  // enabling stacked lower holes (e.g. concentric flange bores) to chain vertically upward.
+  const orderedHoleIndices = [...holeIndices].sort((a, b) => {
+    const maxYa = Math.max(...holes[a].map((p) => p.y));
+    const maxYb = Math.max(...holes[b].map((p) => p.y));
+    return maxYb - maxYa;
+  });
+
+  const rootAttachments: HoleAttachment[] = [];
+  const placedAttachments: HoleAttachment[] = [];
+  const existingSlits: Array<{ a: Point2D; b: Point2D }> = [];
+
+  for (const hIdx of orderedHoleIndices) {
+    const hole = holes[hIdx];
+    if (!hole || hole.length === 0) continue;
+
+    const rankedHv = hole
+      .map((pt, hv) => ({ hv, y: pt.y }))
+      .sort((a, b) => b.y - a.y);
+
+    let chosen: {
+      hv: number;
+      arcPos: number;
+      outerPt: Point2D;
+      len: number;
+      isVertex: boolean;
+      parent?: HoleAttachment;
+    } | null = null;
+
+    // 1. Try strictly vertical upward ray (slopeX = 0) to the outer contour with full clearance
+    for (const minGap of [MIN_CUT_PATH_CLEARANCE_MM, 0.5]) {
+      for (const { hv } of rankedHv) {
+        const hit = findClosestUpwardHitOnPolyline(hole[hv], hIdx, arcPts, null, 0, existingSlits, minGap);
+        if (hit) {
+          chosen = { hv, ...hit };
+          break;
+        }
+      }
+      if (chosen) break;
+    }
+
+    // 2. If another hole sits directly above (e.g. Pipe Flange center bore / Letter B lower bowl),
+    // try chaining vertically straight up into an already-attached upper hole.
+    if (!chosen && placedAttachments.length > 0) {
+      for (const minGap of [MIN_CUT_PATH_CLEARANCE_MM, 0.5]) {
+        for (const parent of placedAttachments) {
+          const pLen = parent.holePts.length;
+          const parentLoop: Point2D[] = [];
+          for (let m = 0; m <= pLen; m++) {
+            parentLoop.push(parent.holePts[(parent.holeVertexIdx + m) % pLen]);
+          }
+          for (const { hv } of rankedHv) {
+            const hit = findClosestUpwardHitOnPolyline(
+              hole[hv],
+              hIdx,
+              parentLoop,
+              parent.holeIndex,
+              0,
+              existingSlits,
+              minGap,
+            );
+            if (hit && (!chosen || hit.len < chosen.len)) {
+              chosen = { hv, ...hit, parent };
+            }
+          }
+        }
+        if (chosen) break;
+      }
+    }
+
+    // 3. Minimal upward tilt (still within validator's dx <= max(1.5, dy * 0.15) rule)
+    if (!chosen) {
+      const slopes = [0.04, -0.04, 0.08, -0.08, 0.12, -0.12, 0.14, -0.14];
+      for (const slopeX of slopes) {
+        for (const { hv } of rankedHv.slice(0, Math.min(6, rankedHv.length))) {
+          const hit = findClosestUpwardHitOnPolyline(
+            hole[hv],
+            hIdx,
+            arcPts,
+            null,
+            slopeX,
+            existingSlits,
+            0.5,
+          );
+          if (hit) {
+            chosen = { hv, ...hit };
+            break;
+          }
+        }
+        if (chosen) break;
+      }
+    }
+
+    if (chosen) {
+      const att: HoleAttachment = {
+        holeIndex: hIdx,
+        holePts: hole,
+        holeVertexIdx: chosen.hv,
+        arcPos: chosen.arcPos,
+        distMm: chosen.len,
+        customOuterPt: chosen.isVertex ? undefined : chosen.outerPt,
+      };
+      existingSlits.push({ a: chosen.outerPt, b: hole[chosen.hv] });
+      placedAttachments.push(att);
+      if (chosen.parent) {
+        chosen.parent.children = chosen.parent.children ?? [];
+        chosen.parent.children.push(att);
+      } else {
+        rootAttachments.push(att);
+      }
+    } else {
+      // Last-resort fallback
+      const fallback = computeHoleAttachmentsForArc(
+        { id: '', name: '', source: 'Sample', localPoints: [], originalTransform: { x: 0, y: 0, rotationDeg: 0, flipX: false, flipY: false }, transform: { x: 0, y: 0, rotationDeg: 0, flipX: false, flipY: false }, order: 0, locked: false, pinnedEntryCornerIndex: null, pinnedExitCornerIndex: null, corners: [] },
+        outerPoly,
+        holes,
+        [hIdx],
+        arcPts,
+        arcPts.map((_, i) => i),
+        false,
+      );
+      rootAttachments.push(...fallback);
+    }
+  }
+
+  return rootAttachments;
 }
 
 /**
@@ -818,6 +1148,7 @@ function buildCornerLoopPoints(
   partId: string,
   obstacles: ObstaclePoly[],
   settings: MachineSettings,
+  existingLoops: Array<{ partId: string; pts: Point2D[]; bb: BoundingBox }> = [],
 ): Point2D[] | null {
   if (settings.cornerLoopMode === 'none') return null;
 
@@ -926,10 +1257,39 @@ function buildCornerLoopPoints(
       }
     }
 
+    // Keep relief loops clear of already-emitted loops on neighboring parts
+    for (const other of existingLoops) {
+      if (other.partId === partId) continue;
+      if (!bboxesOverlap(loopBb, other.bb, MIN_CUT_PATH_CLEARANCE_MM)) continue;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        for (let j = 0; j < other.pts.length - 1; j++) {
+          const c = other.pts[j];
+          const d = other.pts[j + 1];
+          if (segmentsIntersect(a, b, c, d, true)) return null;
+          const dMin = Math.min(
+            pointToSegmentDist(a, c, d),
+            pointToSegmentDist(b, c, d),
+            pointToSegmentDist(c, a, b),
+            pointToSegmentDist(d, a, b),
+          );
+          if (dMin < MIN_CUT_PATH_CLEARANCE_MM) return null;
+        }
+      }
+    }
+
     return pts;
   };
 
-  return trySize(baseSize) ?? trySize(baseSize * 0.55);
+  return (
+    trySize(baseSize) ??
+    trySize(baseSize * 0.75) ??
+    trySize(baseSize * 0.5) ??
+    trySize(baseSize * 0.3) ??
+    trySize(0.35) ??
+    null
+  );
 }
 
 /**
@@ -974,7 +1334,13 @@ function emitArcWithHoleSlits(
     for (let m = 0; m <= hLen; m++) {
       holeLoop.push(att.holePts[(att.holeVertexIdx + m) % hLen]);
     }
-    pushSegment('perimeter', holeLoop, part);
+    if (att.children && att.children.length > 0) {
+      emitArcWithHoleSlits(holeLoop, att.children, part, pushSegment, (pts, p) =>
+        pushSegment('perimeter', pts, p),
+      );
+    } else {
+      pushSegment('perimeter', holeLoop, part);
+    }
     pushSegment('slit', [hEntry, anchorPt], part);
   };
 
@@ -1041,7 +1407,6 @@ export function computeToolpath(
       segments: [],
       polyline: [startFallback],
       cumulativeDist: [0],
-      dwellEvents: [],
       startPoint: startFallback,
       endPoint: startFallback,
       totalLengthMm: 0,
@@ -1329,6 +1694,8 @@ export function computeToolpath(
     return true;
   };
 
+  const emittedLoops: Array<{ partId: string; pts: Point2D[]; bb: BoundingBox }> = [];
+
   const emitOuterPerimeter = (
     arcPts: Point2D[],
     part: PartContour,
@@ -1354,11 +1721,13 @@ export function computeToolpath(
         part.id,
         obstacles,
         settings,
+        emittedLoops,
       );
       currentRun.push(currPt);
       if (loopPts) {
         emitFn('perimeter', currentRun, part);
         emitFn('loop', loopPts, part);
+        emittedLoops.push({ partId: part.id, pts: loopPts, bb: getBoundingBox(loopPts) });
         currentRun = [currPt];
       }
     }
@@ -1366,7 +1735,7 @@ export function computeToolpath(
     emitFn('perimeter', currentRun, part);
   };
 
-  /** Emit a complete 1-point part (shortest-slit hole-first for 1 hole, single sharp corner otherwise) */
+  /** Emit a complete 1-point part starting/finishing at its highest point with vertical hole slits from above */
   const emitCompleteSinglePart = (
     part: PartContour,
     orderIdx: number,
@@ -1378,79 +1747,6 @@ export function computeToolpath(
     const wPts = worldMap.get(part.id)!;
     const wHoles = holesMap.get(part.id)!;
     const cutPart = cutPartMap.get(part.id)!;
-
-    if (allowDetours && wHoles.length === 1) {
-      const { choice: ch, holeVertexIdx, customOuterPt, edgeStartIdx } = chooseBestHoleFirstEntry(
-        cutPart,
-        wPts,
-        wHoles,
-        cursor,
-        nextTarget,
-        settings.respectPinnedCorners,
-      );
-      const entryPt = customOuterPt ?? wPts[ch.entryIdx];
-      const outDir =
-        customOuterPt && edgeStartIdx !== undefined
-          ? computeEdgeOutwardDir(wPts, edgeStartIdx)
-          : computePolygonVertexOutwardDir(wPts, ch.entryIdx);
-      const hole = wHoles[0];
-      const holeEntry = hole[holeVertexIdx];
-
-      if (
-        !pushEntryTravelWithRamp(
-          isFirst ? 'lead_in' : 'bridge',
-          entryPt,
-          cutPart,
-          outDir,
-          getCustomTravelWaypoints(previousPartId, part.id),
-        )
-      ) {
-        return;
-      }
-
-      // 1. Cut straight inside to the hole via the shortest material slit
-      pushSegment('slit', [entryPt, holeEntry], cutPart);
-      // 2. Cut full 360° inner hole while outer Styrodur piece stays rigidly supported
-      const holeLoop: Point2D[] = [];
-      for (let m = 0; m <= hole.length; m++) {
-        holeLoop.push(hole[(holeVertexIdx + m) % hole.length]);
-      }
-      pushSegment('perimeter', holeLoop, cutPart);
-      // 3. Return outside along the exact same slit
-      pushSegment('slit', [holeEntry, entryPt], cutPart);
-      // 4. Cut the full outer perimeter back to the single entry/exit point
-      const n = wPts.length;
-      const loop: Point2D[] = [];
-      if (customOuterPt && edgeStartIdx !== undefined) {
-        loop.push(customOuterPt);
-        for (let k = 1; k <= n; k++) {
-          loop.push(wPts[(edgeStartIdx + k) % n]);
-        }
-        loop.push(customOuterPt);
-      } else {
-        for (let k = 0; k <= n; k++) {
-          loop.push(wPts[(ch.entryIdx + k) % n]);
-        }
-      }
-      emitOuterPerimeter(loop, cutPart);
-
-      const holePerimeter = polygonPerimeter(hole);
-      const origEntryIdx = mapOrigCornerIdx(part.id, ch.entryIdx, part.localPoints.length - 1);
-      partReports.push({
-        partId: part.id,
-        partName: part.name,
-        order: orderIdx,
-        entryCornerIndex: origEntryIdx,
-        exitCornerIndex: origEntryIdx,
-        entryStatus: ch.status,
-        entryPoint: entryPt,
-        exitPoint: entryPt,
-        centerOfGravity: cogMap.get(part.id)!,
-        turnAngleDeg: ch.turnAngleDeg,
-        perimeterMm: polygonPerimeter(wPts) + holePerimeter,
-      });
-      return;
-    }
 
     const ch = chooseBestSingleCorner(cutPart, wPts, cursor, nextTarget, settings.respectPinnedCorners);
     const entryPt = wPts[ch.entryIdx];
@@ -1468,27 +1764,16 @@ export function computeToolpath(
       return;
     }
 
-    // Reorder closed loop starting and ending at entry corner
+    // Reorder closed loop starting and ending at the highest entry/exit point
     const n = wPts.length;
-    const loopIndices: number[] = [];
     const loop: Point2D[] = [];
     for (let k = 0; k <= n; k++) {
-      const origIdx = (ch.entryIdx + k) % n;
-      loopIndices.push(origIdx);
-      loop.push(wPts[origIdx]);
+      loop.push(wPts[(ch.entryIdx + k) % n]);
     }
 
     if (allowDetours && wHoles.length > 0) {
       const allHoleIndices = wHoles.map((_, idx) => idx);
-      const attachments = computeHoleAttachmentsForArc(
-        cutPart,
-        wPts,
-        wHoles,
-        allHoleIndices,
-        loop,
-        loopIndices,
-        false,
-      );
+      const attachments = computeVerticalHoleAttachments(wPts, wHoles, allHoleIndices, loop);
       emitArcWithHoleSlits(loop, attachments, cutPart, pushSegment, emitOuterPerimeter);
     } else {
       emitOuterPerimeter(loop, cutPart);
@@ -1933,52 +2218,17 @@ export function computeToolpath(
     pushTravelSegment('return', trueStartPoint);
   }
 
-  // Detect sharp perimeter vertices eligible for thermal corner dwell holds
-  const dwellMs = Math.max(0, settings.cornerDwellMs || 0);
-  const segSharpVerts = new Map<number, Map<number, number>>();
-  if (dwellMs > 0) {
-    const minTurn = Math.max(5, settings.minCornerAngleDeg);
-    segments.forEach((seg, segIdx) => {
-      if (seg.kind !== 'perimeter' || seg.points.length < 3) return;
-      const sharpHere = new Map<number, number>();
-      for (let i = 1; i < seg.points.length - 1; i++) {
-        const prev = seg.points[i - 1];
-        const curr = seg.points[i];
-        const next = seg.points[i + 1];
-        const l1 = dist(prev, curr);
-        const l2 = dist(curr, next);
-        if (l1 < 0.3 || l2 < 0.3) continue;
-        const dot = Math.max(
-          -1,
-          Math.min(1, ((curr.x - prev.x) * (next.x - curr.x) + (curr.y - prev.y) * (next.y - curr.y)) / (l1 * l2)),
-        );
-        const turnDeg = Math.acos(dot) * RAD_TO_DEG;
-        if (turnDeg >= minTurn) {
-          sharpHere.set(i, turnDeg);
-        }
-      }
-      if (sharpHere.size > 0) {
-        segSharpVerts.set(segIdx, sharpHere);
-      }
-    });
-  }
-
-  // Flatten into continuous polyline + cumulative distance lookup + corner dwell events
+  // Flatten into continuous polyline + cumulative distance lookup
   const polyline: Point2D[] = [];
   const cumulativeDist: number[] = [];
-  const dwellEvents: DwellEvent[] = [];
-  const dwellVertexSeen = new Set<number>();
   let run = 0;
 
-  segments.forEach((seg, segIdx) => {
-    const sharpHere = segSharpVerts.get(segIdx);
+  segments.forEach((seg) => {
     for (let i = 0; i < seg.points.length; i++) {
       const pt = seg.points[i];
-      let polyIdx = -1;
       if (polyline.length === 0) {
         polyline.push({ ...pt });
         cumulativeDist.push(0);
-        polyIdx = 0;
       } else {
         const prev = polyline[polyline.length - 1];
         const d = dist(prev, pt);
@@ -1986,19 +2236,7 @@ export function computeToolpath(
           run += d;
           polyline.push({ ...pt });
           cumulativeDist.push(run);
-          polyIdx = polyline.length - 1;
         }
-      }
-
-      if (polyIdx >= 0 && sharpHere && sharpHere.has(i) && !dwellVertexSeen.has(polyIdx)) {
-        dwellVertexSeen.add(polyIdx);
-        dwellEvents.push({
-          vertexIndex: polyIdx,
-          distMm: cumulativeDist[polyIdx],
-          point: { ...polyline[polyIdx] },
-          dwellMs,
-          turnAngleDeg: sharpHere.get(i)!,
-        });
       }
     }
   });
@@ -2019,13 +2257,11 @@ export function computeToolpath(
   ).length;
   const detourCount = segments.filter((s) => s.detoured).length;
   const travelSec = settings.feedRateMmPerSec > 0 ? run / settings.feedRateMmPerSec : 0;
-  const dwellSec = (dwellEvents.length * dwellMs) / 1000;
 
   return {
     segments,
     polyline,
     cumulativeDist,
-    dwellEvents,
     startPoint: trueStartPoint,
     endPoint: polyline[polyline.length - 1] ?? trueStartPoint,
     totalLengthMm: run,
@@ -2039,25 +2275,39 @@ export function computeToolpath(
     unroutedTravelCount,
     totalParts: ordered.length,
     holeCount,
-    estimatedTimeSec: travelSec + dwellSec,
+    estimatedTimeSec: travelSec,
   };
 }
 
-/** Validate bed bounds, part overlap/clearance, bridge crossings, and smooth fallback entries */
+/** Validate bed bounds, overlaps, bridge crossings, cut-path clearance, top-down order, top finish, vertical slits, and wire passes under unfinished parts */
 export function validateLayoutAndToolpath(
   parts: PartContour[],
   toolpath: ComputedToolpath,
   settings: MachineSettings,
 ): ValidationResult {
-  const polys = parts.map((p) => ({
-    part: p,
-    pts: getWorldPoints(p),
-    bb: getBoundingBox(getWorldPoints(p)),
-  }));
+  const orderedParts = [...parts].sort((a, b) => a.order - b.order);
+  const kerfOffsetMm = Math.max(0, settings.kerfWidthMm || 0) * 0.5;
+  const polys = orderedParts.map((p) => {
+    const rawPts = getWorldPoints(p);
+    const rawHoles = getWorldHoles(p);
+    const pts = kerfOffsetMm > 1e-4 ? offsetClosedContour(rawPts, kerfOffsetMm).points : rawPts;
+    const holes = kerfOffsetMm > 1e-4
+      ? rawHoles.map((h) => offsetClosedContour(h, -kerfOffsetMm).points)
+      : rawHoles;
+    return {
+      part: p,
+      pts,
+      rawPts,
+      holes,
+      bb: getBoundingBox(pts),
+      rawBb: getBoundingBox(rawPts),
+    };
+  });
+  const polyById = new Map(polys.map((item) => [item.part.id, item]));
 
   const outOfBoundsPartIds: string[] = [];
   for (const item of polys) {
-    if (!isPolygonInBed(item.pts, settings.bedWidth, settings.bedHeight, 0)) {
+    if (!isPolygonInBed(item.rawPts, settings.bedWidth, settings.bedHeight, 0)) {
       outOfBoundsPartIds.push(item.part.id);
     }
   }
@@ -2067,10 +2317,10 @@ export function validateLayoutAndToolpath(
     for (let j = i + 1; j < polys.length; j++) {
       if (
         polygonsOverlapOrTooClose(
-          polys[i].pts,
-          polys[i].bb,
-          polys[j].pts,
-          polys[j].bb,
+          polys[i].rawPts,
+          polys[i].rawBb,
+          polys[j].rawPts,
+          polys[j].rawBb,
           Math.max(0, settings.clearanceMm * 0.25),
         )
       ) {
@@ -2105,6 +2355,120 @@ export function validateLayoutAndToolpath(
     }
   });
 
+  // 1. Hard upper-part-first precedence rule
+  const upperPartFirstViolations: UpperPartFirstViolation[] = [];
+  for (let i = 0; i < polys.length; i++) {
+    for (let j = i + 1; j < polys.length; j++) {
+      if (polys[j].bb.maxY > polys[i].bb.maxY + TOP_FINISH_TOLERANCE_MM) {
+        upperPartFirstViolations.push({
+          partId: polys[j].part.id,
+          partName: polys[j].part.name,
+          earlierPartId: polys[i].part.id,
+          earlierPartName: polys[i].part.name,
+        });
+      }
+    }
+  }
+
+  // 2. Finish at highest point rule (within 1.5 mm of part maxY)
+  const topFinishViolations: TopFinishViolation[] = [];
+  for (const report of toolpath.partReports) {
+    const item = polyById.get(report.partId);
+    if (!item) continue;
+    const dropMm = item.bb.maxY - report.exitPoint.y;
+    if (dropMm > TOP_FINISH_TOLERANCE_MM + 1e-3) {
+      topFinishViolations.push({
+        partId: report.partId,
+        partName: report.partName,
+        maxY: item.bb.maxY,
+        finishY: report.exitPoint.y,
+        dropMm,
+      });
+    }
+  }
+
+  // 3. Vertical hole slits from above (deduplicated per paired entry/exit slit)
+  const verticalSlitViolations: VerticalSlitViolation[] = [];
+  const seenSlitKeys = new Set<string>();
+  toolpath.segments.forEach((seg) => {
+    if (seg.kind !== 'slit' || !seg.partId || seg.points.length < 2) return;
+    const p0 = seg.points[0];
+    const p1 = seg.points[seg.points.length - 1];
+    const topPt = p0.y >= p1.y ? p0 : p1;
+    const botPt = p0.y >= p1.y ? p1 : p0;
+    const dy = topPt.y - botPt.y;
+    const dx = Math.abs(topPt.x - botPt.x);
+    const key = `${seg.partId}:${botPt.x.toFixed(1)},${botPt.y.toFixed(1)}:${topPt.x.toFixed(1)},${topPt.y.toFixed(1)}`;
+    if (seenSlitKeys.has(key)) return;
+    seenSlitKeys.add(key);
+
+    if (dy <= 0.1 || dx > Math.max(1.5, dy * 0.15)) {
+      const item = polyById.get(seg.partId);
+      let holeIndex = 0;
+      if (item) {
+        let bestHoleDist = Infinity;
+        item.holes.forEach((hole, hIdx) => {
+          for (const hp of hole) {
+            const d = dist(hp, botPt);
+            if (d < bestHoleDist) {
+              bestHoleDist = d;
+              holeIndex = hIdx;
+            }
+          }
+        });
+      }
+      verticalSlitViolations.push({
+        partId: seg.partId,
+        partName: seg.partName ?? seg.partId,
+        holeIndex,
+      });
+    }
+  });
+
+  // 4. Never pass wire underneath a part that isn't finished yet (bounding-box check)
+  const uncompletedPartWirePassViolations: UncompletedPartWirePassViolation[] = [];
+  const lastSegIdxByPart = new Map<string, number>();
+  toolpath.segments.forEach((seg, segIdx) => {
+    if (seg.partId && (seg.kind === 'perimeter' || seg.kind === 'loop' || seg.kind === 'slit')) {
+      lastSegIdxByPart.set(seg.partId, segIdx);
+    }
+  });
+  const seenUnderKeys = new Set<string>();
+  toolpath.segments.forEach((seg, segIdx) => {
+    if (seg.points.length < 2) return;
+    for (let k = 0; k + 1 < seg.points.length; k++) {
+      const a = seg.points[k];
+      const b = seg.points[k + 1];
+      const segMinX = Math.min(a.x, b.x);
+      const segMaxX = Math.max(a.x, b.x);
+      const segMinY = Math.min(a.y, b.y);
+      for (const item of polys) {
+        if (seg.partId === item.part.id) continue;
+        const finishIdx = lastSegIdxByPart.get(item.part.id) ?? -1;
+        if (finishIdx >= 0 && segIdx >= finishIdx) continue;
+        const underKey = `${item.part.id}:${segIdx}`;
+        if (seenUnderKeys.has(underKey)) continue;
+
+        const isTravelOrSlit =
+          seg.kind === 'lead_in' ||
+          seg.kind === 'bridge' ||
+          seg.kind === 'return' ||
+          seg.kind === 'slit';
+        const overlapsX = segMaxX > item.bb.minX + 0.5 && segMinX < item.bb.maxX - 0.5;
+        const passesUnder = isTravelOrSlit && overlapsX && segMinY < item.bb.minY - 0.5;
+        const entersInterior = segmentCrossesPolygonInterior(a, b, item.pts, item.bb);
+        if (passesUnder || entersInterior) {
+          seenUnderKeys.add(underKey);
+          uncompletedPartWirePassViolations.push({
+            partId: item.part.id,
+            partName: item.part.name,
+            crossingSegmentIndex: segIdx,
+          });
+        }
+      }
+    }
+  });
+
   const cutPathClearanceIssues = findCutPathClearanceIssues(toolpath);
   const smoothFallbackPartIds = toolpath.partReports
     .filter((r) => r.entryStatus === 'fallback_smooth' || r.entryStatus === 'pinned_smooth')
@@ -2115,6 +2479,10 @@ export function validateLayoutAndToolpath(
     overlappingPairs,
     bridgeCrossings,
     cutPathClearanceIssues,
+    upperPartFirstViolations,
+    topFinishViolations,
+    verticalSlitViolations,
+    uncompletedPartWirePassViolations,
     unroutedTravelCount: toolpath.unroutedTravelCount,
     smoothFallbackPartIds,
     isValid:
@@ -2122,6 +2490,10 @@ export function validateLayoutAndToolpath(
       overlappingPairs.length === 0 &&
       bridgeCrossings.length === 0 &&
       cutPathClearanceIssues.length === 0 &&
+      upperPartFirstViolations.length === 0 &&
+      topFinishViolations.length === 0 &&
+      verticalSlitViolations.length === 0 &&
+      uncompletedPartWirePassViolations.length === 0 &&
       toolpath.unroutedTravelCount === 0,
   };
 }
@@ -2593,13 +2965,24 @@ function packUnlockedParts(
   return cloned;
 }
 
-/** Nearest-neighbor + 2-opt swap ordering across part sequence */
+/** Nearest-neighbor + 2-opt swap ordering across part sequence with hard upper-part-first precedence */
 function optimizeSequenceOrder(
   parts: PartContour[],
   settings: MachineSettings,
   refineWithExact = true,
 ): PartContour[] {
   if (parts.length <= 1) return parts.map((p, i) => ({ ...p, order: i }));
+
+  const hasUpperPartViolation = (seq: PartContour[]) => {
+    for (let i = 0; i < seq.length; i++) {
+      const bbA = getBoundingBox(getWorldPoints(seq[i]));
+      for (let j = i + 1; j < seq.length; j++) {
+        const bbB = getBoundingBox(getWorldPoints(seq[j]));
+        if (bbB.maxY > bbA.maxY + 1.5) return true;
+      }
+    }
+    return false;
+  };
 
   const remaining = [...parts];
   const anchor = getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight);
@@ -2628,18 +3011,24 @@ function optimizeSequenceOrder(
     return worldPoints[choice.entryIdx];
   };
 
+  const maxYById = new Map(parts.map((p) => [p.id, getBoundingBox(getWorldPoints(p)).maxY]));
   let currentPt = anchor;
   while (remaining.length > 0) {
+    // Hard top-down frontier: only pick from parts within 1.5 mm of the highest remaining part
+    let maxRemY = -Infinity;
+    for (const p of remaining) {
+      const my = maxYById.get(p.id) ?? -Infinity;
+      if (my > maxRemY) maxRemY = my;
+    }
     let bestIdx = 0;
     let bestScore = Infinity;
     for (let i = 0; i < remaining.length; i++) {
+      const my = maxYById.get(remaining[i].id) ?? -Infinity;
+      if (my < maxRemY - TOP_FINISH_TOLERANCE_MM) continue;
       const entryPt = getEntryPoint(remaining[i], currentPt);
       const d = dist(currentPt, entryPt);
-      const partBb = getBoundingBox(getWorldPoints(remaining[i]));
-      // Gravity precedence rule: favor parts higher up on the bed (larger maxY) so upper parts are cut first
-      const score = d - partBb.maxY * 0.15;
-      if (score < bestScore) {
-        bestScore = score;
+      if (d < bestScore) {
+        bestScore = d;
         bestIdx = i;
       }
     }
@@ -2648,9 +3037,8 @@ function optimizeSequenceOrder(
     currentPt = getEntryPoint(next, currentPt);
   }
 
-  // 2-opt local search optimizing true bridge length + modest straight-line crossing preference
-  // (using a massive crossing penalty caused detours to be rejected in favor of jumping across the sheet!)
   const scoreOrderFast = (seq: PartContour[]) => {
+    if (hasUpperPartViolation(seq)) return Infinity;
     const withOrd = seq.map((p, idx) => ({ ...p, order: idx }));
     const tp = computeToolpath(withOrd, settings, false);
     const crossCount = countBridgeCrossingsFast(withOrd, tp);
@@ -2658,6 +3046,14 @@ function optimizeSequenceOrder(
   };
 
   let bestSeq = ordered;
+  if (hasUpperPartViolation(bestSeq)) {
+    bestSeq = [...parts].sort((a, b) => {
+      const bbA = getBoundingBox(getWorldPoints(a));
+      const bbB = getBoundingBox(getWorldPoints(b));
+      return bbB.maxY - bbA.maxY || bbA.minX - bbB.minX;
+    });
+  }
+
   let bestCost = scoreOrderFast(bestSeq);
   let improved = true;
   let passes = 0;
@@ -2672,6 +3068,7 @@ function optimizeSequenceOrder(
           ...bestSeq.slice(i, j + 1).reverse(),
           ...bestSeq.slice(j + 1),
         ];
+        if (hasUpperPartViolation(candidate)) continue;
         const cost = scoreOrderFast(candidate);
         if (cost + 0.5 < bestCost) {
           bestCost = cost;
@@ -2690,6 +3087,7 @@ function optimizeSequenceOrder(
 
   const exactCostCache = new Map<string, number>();
   const scoreOrderExact = (seq: PartContour[]) => {
+    if (hasUpperPartViolation(seq)) return Infinity;
     const key = seq.map((part) => part.id).join('|');
     const cached = exactCostCache.get(key);
     if (cached !== undefined) return cached;

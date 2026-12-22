@@ -21,6 +21,7 @@ export function loadMachineSettings(): MachineSettings {
         parsed.balanceGravityRotation !== undefined
           ? Boolean(parsed.balanceGravityRotation)
           : DEFAULT_MACHINE_SETTINGS.balanceGravityRotation,
+      cutStrategy: 'single_corner',
       cornerLoopMode:
         parsed.cornerLoopMode && ['none', 'all', 'sharp', 'flat'].includes(parsed.cornerLoopMode)
           ? parsed.cornerLoopMode
@@ -63,15 +64,6 @@ export function loadMachineSettings(): MachineSettings {
           Number.isFinite(parsed.leadInRampMm)
             ? Number(parsed.leadInRampMm)
             : DEFAULT_MACHINE_SETTINGS.leadInRampMm,
-        ),
-      ),
-      cornerDwellMs: Math.max(
-        0,
-        Math.min(
-          2000,
-          Number.isFinite(parsed.cornerDwellMs)
-            ? Number(parsed.cornerDwellMs)
-            : DEFAULT_MACHINE_SETTINGS.cornerDwellMs,
         ),
       ),
     };

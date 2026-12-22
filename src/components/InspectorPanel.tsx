@@ -464,37 +464,11 @@ export function InspectorPanel({
           />
         </div>
 
-        {/* Cut priority switch (quality vs shortest path) */}
-        <div className="space-y-1.5">
-          <span className="text-[11px] text-slate-500 block">Cut priority</span>
-          <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-slate-200/75 rounded-md">
-            <button
-              type="button"
-              onClick={() => onUpdateSettings({ cutStrategy: 'single_corner' })}
-              className={`py-1.5 px-2 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                settings.cutStrategy === 'single_corner'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Part quality
-            </button>
-            <button
-              type="button"
-              onClick={() => onUpdateSettings({ cutStrategy: 'split_pass' })}
-              className={`py-1.5 px-2 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                settings.cutStrategy === 'split_pass'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Shortest path
-            </button>
-          </div>
-          <p className="text-[10px] text-slate-500 leading-snug">
-            {settings.cutStrategy === 'single_corner'
-              ? 'Cuts each part completely in one pass for cleanest edges.'
-              : 'Splits each part: outer side going out, left side returning home.'}
+        {/* Single-part top-down cutting rule */}
+        <div className="space-y-1">
+          <span className="text-[11px] text-slate-500 block">Cut order</span>
+          <p className="text-[11px] text-slate-600 leading-snug">
+            Upper parts first, each completed at its highest point with vertical hole slits from above.
           </p>
         </div>
 
@@ -604,10 +578,10 @@ export function InspectorPanel({
           )}
         </div>
 
-        {/* Precision cutting: Kerf compensation, Lead-in ramp & Corner dwell */}
+        {/* Precision cutting: Kerf compensation & Lead-in ramp */}
         <div className="space-y-1.5 pt-0.5">
           <span className="text-[11px] font-medium text-slate-700 block">Cut precision</span>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Kerf (mm)</span>
               <input
@@ -642,33 +616,12 @@ export function InspectorPanel({
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
-            <label className="block">
-              <span className="text-[11px] text-slate-500 block mb-1">Dwell (ms)</span>
-              <input
-                type="number"
-                min={0}
-                max={2000}
-                step={50}
-                value={settings.cornerDwellMs}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  onUpdateSettings({
-                    cornerDwellMs: Math.max(0, Math.min(2000, Number.isFinite(val) ? val : 0)),
-                  });
-                }}
-                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-              />
-            </label>
           </div>
-          {(settings.kerfWidthMm > 0 || settings.leadInRampMm > 0 || settings.cornerDwellMs > 0) && (
+          {(settings.kerfWidthMm > 0 || settings.leadInRampMm > 0) && (
             <p className="text-[10px] text-slate-500 leading-snug tabular-nums">
               {settings.kerfWidthMm > 0 ? `+${(settings.kerfWidthMm * 0.5).toFixed(2)} mm/side` : 'No kerf'}
               {' · '}
               {settings.leadInRampMm > 0 ? `${settings.leadInRampMm} mm approach` : 'Direct entry'}
-              {' · '}
-              {settings.cornerDwellMs > 0
-                ? `${toolpath.dwellEvents.length} corner ${toolpath.dwellEvents.length === 1 ? 'hold' : 'holds'}`
-                : 'No dwell'}
             </p>
           )}
         </div>
@@ -758,16 +711,13 @@ export function InspectorPanel({
             </div>
           );
         })()}
-        {parts.length > 0 &&
-          validation.bridgeCrossings.length === 0 &&
-          validation.cutPathClearanceIssues.length === 0 &&
-          validation.unroutedTravelCount === 0 && (
+        {parts.length > 0 && validation.isValid && (
           <p className="text-[11px] flex items-center gap-1.5 text-emerald-700 leading-snug">
             <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
             <span>
               {toolpath.detourCount > 0
-                ? `Zero crossings · ${toolpath.detourCount} safe ${toolpath.detourCount === 1 ? 'detour' : 'detours'} around Styrodur`
-                : 'Zero crossings · straight corner-to-corner path'}
+                ? `Valid top-down path · ${toolpath.detourCount} safe ${toolpath.detourCount === 1 ? 'detour' : 'detours'}`
+                : 'Valid top-down path · zero crossings'}
             </span>
           </p>
         )}
@@ -797,6 +747,30 @@ export function InspectorPanel({
               <p className="flex items-center gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 {validation.cutPathClearanceIssues.length} cut-path pair(s) are closer than 2 mm
+              </p>
+            )}
+            {validation.upperPartFirstViolations.length > 0 && (
+              <p className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {validation.upperPartFirstViolations.length} upper-part-first order violation(s)
+              </p>
+            )}
+            {validation.topFinishViolations.length > 0 && (
+              <p className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {validation.topFinishViolations.length} part(s) finish &gt;1.5 mm below top
+              </p>
+            )}
+            {validation.verticalSlitViolations.length > 0 && (
+              <p className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {validation.verticalSlitViolations.length} non-vertical hole slit(s)
+              </p>
+            )}
+            {validation.uncompletedPartWirePassViolations.length > 0 && (
+              <p className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {validation.uncompletedPartWirePassViolations.length} wire pass(es) under unfinished part(s)
               </p>
             )}
             {validation.unroutedTravelCount > 0 && (

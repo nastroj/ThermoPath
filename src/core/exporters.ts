@@ -3,31 +3,7 @@ import { getWorldHoles, getWorldPoints } from './geometry';
 
 const fmt = (n: number) => n.toFixed(3);
 
-function expandPolylineWithDwells(
-  toolpath: ComputedToolpath,
-  settings: MachineSettings,
-): Point2D[] {
-  if (settings.cornerDwellMs <= 0 || toolpath.dwellEvents.length === 0) {
-    return toolpath.polyline;
-  }
-  const dwellByVertex = new Map<number, number>();
-  for (const ev of toolpath.dwellEvents) {
-    const repeats = Math.max(1, Math.min(10, Math.round(ev.dwellMs / 100)));
-    dwellByVertex.set(ev.vertexIndex, Math.max(dwellByVertex.get(ev.vertexIndex) ?? 0, repeats));
-  }
-  if (dwellByVertex.size === 0) return toolpath.polyline;
 
-  const out: Point2D[] = [];
-  for (let i = 0; i < toolpath.polyline.length; i++) {
-    const pt = toolpath.polyline[i];
-    out.push(pt);
-    const repeats = dwellByVertex.get(i) ?? 0;
-    for (let r = 0; r < repeats; r++) {
-      out.push(pt);
-    }
-  }
-  return out;
-}
 
 /**
  * Generates an AutoCAD R12 (AC1009) ASCII DXF with millimeters ($INSUNITS = 4)
@@ -130,9 +106,9 @@ export function generateDxfExport(
     }
   }
 
-  // Primary continuous hot-wire cut path (with micro-dwell holds when configured)
+  // Primary continuous hot-wire cut path
   if (toolpath.polyline.length >= 2) {
-    writePolyline(expandPolylineWithDwells(toolpath, settings), 'CUT_PATH', false);
+    writePolyline(toolpath.polyline, 'CUT_PATH', false);
   }
 
   push(0, 'ENDSEC');
@@ -179,9 +155,9 @@ export function generatePltExport(
     }
   }
 
-  // Primary continuous cut path on Pen 1 (with micro-dwell coordinate holds when configured)
+  // Primary continuous cut path on Pen 1
   if (toolpath.polyline.length >= 2) {
-    const cutPts = expandPolylineWithDwells(toolpath, settings);
+    const cutPts = toolpath.polyline;
     cmds.push('SP1;');
     const first = cutPts[0];
     cmds.push(`PU${toUnits(first.x)},${toUnits(first.y)};`);

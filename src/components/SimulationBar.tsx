@@ -8,7 +8,6 @@ interface SimulationBarProps {
   speedMultiplier: number;
   currentPoint: Point2D;
   currentKind: SegmentKind | null;
-  activeDwellMs?: number | null;
   onTogglePlay: () => void;
   onRestart: () => void;
   onScrub: (distMm: number) => void;
@@ -41,7 +40,6 @@ export function SimulationBar({
   speedMultiplier,
   currentPoint,
   currentKind,
-  activeDwellMs = null,
   onTogglePlay,
   onRestart,
   onScrub,
@@ -122,16 +120,10 @@ export function SimulationBar({
           <span className="text-slate-400 ml-0.5">mm</span>
         </div>
 
-        {activeDwellMs !== null && activeDwellMs > 0 ? (
-          <span className="hidden sm:inline font-medium whitespace-nowrap text-amber-700">
-            Dwell · {activeDwellMs} ms
+        {kindMeta && (
+          <span className={`hidden sm:inline font-medium whitespace-nowrap ${kindMeta.colorClass}`}>
+            {kindMeta.label}
           </span>
-        ) : (
-          kindMeta && (
-            <span className={`hidden sm:inline font-medium whitespace-nowrap ${kindMeta.colorClass}`}>
-              {kindMeta.label}
-            </span>
-          )
         )}
 
         <div className="text-slate-500 font-mono tabular-nums whitespace-nowrap">
@@ -155,12 +147,6 @@ export function SimulationBar({
         {toolpath.holeCount > 0 && (
           <span className="hidden sm:inline font-mono tabular-nums text-slate-600 whitespace-nowrap">
             {toolpath.holeCount} {toolpath.holeCount === 1 ? 'hole' : 'holes'}
-          </span>
-        )}
-
-        {toolpath.dwellEvents.length > 0 && (
-          <span className="hidden md:inline font-mono tabular-nums text-amber-700 whitespace-nowrap">
-            {toolpath.dwellEvents.length} dwell
           </span>
         )}
 
