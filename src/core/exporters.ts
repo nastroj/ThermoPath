@@ -3,6 +3,32 @@ import { getWorldHoles, getWorldPoints } from './geometry';
 
 const fmt = (n: number) => n.toFixed(3);
 
+function expandPolylineWithDwells(
+  toolpath: ComputedToolpath,
+  settings: MachineSettings,
+): Point2D[] {
+  if (settings.cornerDwellMs <= 0 || toolpath.dwellEvents.length === 0) {
+    return toolpath.polyline;
+  }
+  const dwellByVertex = new Map<number, number>();
+  for (const ev of toolpath.dwellEvents) {
+    const repeats = Math.max(1, Math.min(10, Math.round(ev.dwellMs / 100)));
+    dwellByVertex.set(ev.vertexIndex, Math.max(dwellByVertex.get(ev.vertexIndex) ?? 0, repeats));
+  }
+  if (dwellByVertex.size === 0) return toolpath.polyline;
+
+  const out: Point2D[] = [];
+  for (let i = 0; i < toolpath.polyline.length; i++) {
+    const pt = toolpath.polyline[i];
+    out.push(pt);
+    const repeats = dwellByVertex.get(i) ?? 0;
+    for (let r = 0; r < repeats; r++) {
+      out.push(pt);
+    }
+  }
+  return out;
+}
+
 /**
  * Generates an AutoCAD R12 (AC1009) ASCII DXF with millimeters ($INSUNITS = 4)
  * containing the single continuous hot-wire cut path as a POLYLINE on layer CUT_PATH,
@@ -104,9 +130,9 @@ export function generateDxfExport(
     }
   }
 
-  // Primary continuous hot-wire cut path
+  // Primary continuous hot-wire cut path (with micro-dwell holds when configured)
   if (toolpath.polyline.length >= 2) {
-    writePolyline(toolpath.polyline, 'CUT_PATH', false);
+    writePolyline(expandPolylineWithDwells(toolpath, settings), 'CUT_PATH', false);
   }
 
   push(0, 'ENDSEC');
@@ -153,15 +179,16 @@ export function generatePltExport(
     }
   }
 
-  // Primary continuous cut path on Pen 1
+  // Primary continuous cut path on Pen 1 (with micro-dwell coordinate holds when configured)
   if (toolpath.polyline.length >= 2) {
+    const cutPts = expandPolylineWithDwells(toolpath, settings);
     cmds.push('SP1;');
-    const first = toolpath.polyline[0];
+    const first = cutPts[0];
     cmds.push(`PU${toUnits(first.x)},${toUnits(first.y)};`);
 
     // Keep PD commands short for compatibility with plotters that limit command length.
     const CHUNK = 40;
-    const rest = toolpath.polyline.slice(1);
+    const rest = cutPts.slice(1);
     for (let i = 0; i < rest.length; i += CHUNK) {
       const slice = rest.slice(i, i + CHUNK);
       const pairs = slice.map((p) => `${toUnits(p.x)},${toUnits(p.y)}`).join(',');

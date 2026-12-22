@@ -46,6 +46,7 @@ interface DraftingCanvasProps {
   layers: LayerVisibility;
   simulationDistMm: number;
   isSimulating: boolean;
+  isDwelling?: boolean;
   isSidebarOpen: boolean;
   onToggleSidebar: () => void;
   onChangeTool: (tool: CanvasTool) => void;
@@ -57,6 +58,8 @@ interface DraftingCanvasProps {
   onPinCorner: (partId: string, cornerIndex: number, asExit: boolean) => void;
   routeEdit: CustomTravelRouteEdit | null;
   onAddRouteWaypoint: (point: Point2D) => boolean;
+  onRemoveLastRouteWaypoint: () => void;
+  onFinishTravelRoute: (action: 'save' | 'clear' | 'cancel') => void;
 }
 
 interface ViewState {
@@ -111,6 +114,7 @@ export function DraftingCanvas({
   layers,
   simulationDistMm,
   isSimulating,
+  isDwelling = false,
   isSidebarOpen,
   onToggleSidebar,
   onChangeTool,
@@ -122,6 +126,8 @@ export function DraftingCanvas({
   onPinCorner,
   routeEdit,
   onAddRouteWaypoint,
+  onRemoveLastRouteWaypoint,
+  onFinishTravelRoute,
 }: DraftingCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -178,7 +184,9 @@ export function DraftingCanvas({
     const update = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width > 50 && rect.height > 50) {
-        setSize({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+        const nextW = Math.floor(rect.width);
+        const nextH = Math.floor(rect.height);
+        setSize((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
       }
     };
     update();
@@ -190,8 +198,8 @@ export function DraftingCanvas({
   // Auto-fit once container size settles
   useEffect(() => {
     if (!hasAutoFittedRef.current && size.width > 200 && size.height > 200) {
-      fitBedToView();
       hasAutoFittedRef.current = true;
+      fitBedToView();
     }
   }, [size.width, size.height, fitBedToView]);
 
@@ -676,6 +684,22 @@ export function DraftingCanvas({
           }
         }
       }
+
+      // Corner dwell hold dots when cornerDwellMs > 0
+      if (settings.cornerDwellMs > 0 && toolpath.dwellEvents.length > 0) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(217, 119, 6, 0.25)';
+        ctx.strokeStyle = '#d97706';
+        ctx.lineWidth = 1.1;
+        for (const ev of toolpath.dwellEvents) {
+          const sp = mmToScreen(ev.point);
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 2.7, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
     }
 
     // 6.5. Center of Gravity (CoG) reticles + breakout plumb reference
@@ -838,13 +862,26 @@ export function DraftingCanvas({
       ctx.lineTo(tipScreen.x, tipScreen.y);
       ctx.stroke();
 
-      // Hot-wire cursor glow ring
-      ctx.fillStyle = 'rgba(234, 88, 12, 0.22)';
-      ctx.beginPath();
-      ctx.arc(tipScreen.x, tipScreen.y, 12, 0, Math.PI * 2);
-      ctx.fill();
+      // Hot-wire cursor glow ring (expanded amber thermal dwell halo when pausing at a corner)
+      if (isDwelling) {
+        ctx.strokeStyle = '#d97706';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(tipScreen.x, tipScreen.y, 17, 0, Math.PI * 2);
+        ctx.stroke();
 
-      ctx.fillStyle = '#ea580c';
+        ctx.fillStyle = 'rgba(217, 119, 6, 0.26)';
+        ctx.beginPath();
+        ctx.arc(tipScreen.x, tipScreen.y, 15, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = 'rgba(234, 88, 12, 0.22)';
+        ctx.beginPath();
+        ctx.arc(tipScreen.x, tipScreen.y, 12, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = isDwelling ? '#d97706' : '#ea580c';
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -952,6 +989,7 @@ export function DraftingCanvas({
     routeEdit,
     simulationDistMm,
     isSimulating,
+    isDwelling,
     mmToScreen,
     screenToMm,
     getRotateHandleScreen,
@@ -1400,11 +1438,47 @@ export function DraftingCanvas({
         </div>
       )}
       {activeTool === 'route' && (
-        <div className="absolute bottom-12 md:bottom-3 left-8 sm:left-9 right-8 md:right-auto px-3 py-1.5 bg-slate-900/90 text-white text-[11px] sm:text-xs rounded-md pointer-events-none select-none">
-          {routeEdit
-            ? `Click open bed points for ${parts.find((part) => part.id === routeEdit.fromPartId)?.name ?? 'part'} → ${parts.find((part) => part.id === routeEdit.toPartId)?.name ?? 'part'} · ${routeEdit.waypoints.length} waypoint(s); save in Inspector`
-            : 'Choose a transition in Cut Sequence to edit its route.'}
-          {routeFeedback && <span className="text-amber-300"> · {routeFeedback}</span>}
+        <div className="absolute bottom-12 md:bottom-3 left-8 sm:left-9 right-8 md:right-auto max-w-md px-3 py-2 bg-slate-900/95 text-white text-[11px] sm:text-xs rounded-md shadow-md select-none space-y-2">
+          <div>
+            {routeEdit
+              ? `Click open bed points for ${parts.find((part) => part.id === routeEdit.fromPartId)?.name ?? 'part'} → ${parts.find((part) => part.id === routeEdit.toPartId)?.name ?? 'part'} (${routeEdit.waypoints.length} pts)`
+              : 'Choose a transition in the top Parts list to edit its custom route.'}
+            {routeFeedback && <span className="text-amber-300"> · {routeFeedback}</span>}
+          </div>
+          {routeEdit && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onRemoveLastRouteWaypoint}
+                disabled={routeEdit.waypoints.length === 0}
+                className="px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded text-white"
+              >
+                Undo point
+              </button>
+              <button
+                type="button"
+                onClick={() => onFinishTravelRoute('cancel')}
+                className="px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 rounded text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => onFinishTravelRoute('clear')}
+                className="px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 rounded text-amber-200"
+              >
+                Auto route
+              </button>
+              <button
+                type="button"
+                onClick={() => onFinishTravelRoute('save')}
+                disabled={routeEdit.waypoints.length === 0}
+                className="px-2.5 py-1 text-[11px] font-medium bg-orange-600 hover:bg-orange-700 disabled:opacity-40 rounded text-white"
+              >
+                Save route
+              </button>
+            </div>
+          )}
         </div>
       )}
 

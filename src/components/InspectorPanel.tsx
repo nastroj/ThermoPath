@@ -1,20 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
   CheckCircle2,
   Copy,
   FlipHorizontal2,
   FlipVertical2,
-  Lock,
-  Redo2,
-  Route,
   RotateCcw,
   RotateCw,
-  Trash2,
-  Undo2,
-  Unlock,
   Upload,
   X,
 } from 'lucide-react';
@@ -47,32 +39,20 @@ interface InspectorPanelProps {
   lastSummary: OptimizationSummary | null;
   importUnit: ImportUnit;
   importStatus: { kind: 'ok' | 'error'; message: string } | null;
-  canUndo: boolean;
-  canRedo: boolean;
   isOptimizing?: boolean;
   onChangeImportUnit: (unit: ImportUnit) => void;
   onImportFiles: (files: FileList | File[]) => void;
-  onClearAll: () => void;
   onUpdateSettings: (patch: Partial<MachineSettings>) => void;
   onOptimize: () => void;
-  onUndo: () => void;
-  onRedo: () => void;
-  onSelectPart: (partId: string) => void;
-  onMoveOrder: (partId: string, dir: -1 | 1) => void;
-  onToggleLock: (partId: string) => void;
-  onDuplicatePart: (partId: string) => void;
-  onDeletePart: (partId: string) => void;
   onUpdatePartTransform: (partId: string, patch: Partial<PartContour['transform']>, recordHistory?: boolean) => void;
   onResizePart: (partId: string, width: number, height: number) => void;
   onResizeImportGroup: (importGroupId: string, width: number, height: number) => void;
   onResetPartTransform: (partId: string) => void;
+  onDuplicatePart: (partId: string) => void;
   onClearPin: (partId: string) => void;
   onSetPinnedCorner: (partId: string, cornerIndex: number | null) => void;
   onSetPinnedExitCorner: (partId: string, cornerIndex: number | null) => void;
   routeEdit: CustomTravelRouteEdit | null;
-  onEditTravelRoute: (fromPartId: string, toPartId: string) => void;
-  onRemoveLastRouteWaypoint: () => void;
-  onFinishTravelRoute: (action: 'save' | 'clear' | 'cancel') => void;
   onClose?: () => void;
 }
 
@@ -85,32 +65,20 @@ export function InspectorPanel({
   lastSummary,
   importUnit,
   importStatus,
-  canUndo,
-  canRedo,
   isOptimizing = false,
   onChangeImportUnit,
   onImportFiles,
-  onClearAll,
   onUpdateSettings,
   onOptimize,
-  onUndo,
-  onRedo,
-  onSelectPart,
-  onMoveOrder,
-  onToggleLock,
-  onDuplicatePart,
-  onDeletePart,
   onUpdatePartTransform,
   onResizePart,
   onResizeImportGroup,
   onResetPartTransform,
+  onDuplicatePart,
   onClearPin,
   onSetPinnedCorner,
   onSetPinnedExitCorner,
   routeEdit,
-  onEditTravelRoute,
-  onRemoveLastRouteWaypoint,
-  onFinishTravelRoute,
   onClose,
 }: InspectorPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -122,19 +90,7 @@ export function InspectorPanel({
   const [groupTargetWidth, setGroupTargetWidth] = useState('');
   const [groupTargetHeight, setGroupTargetHeight] = useState('');
   const [keepGroupAspectRatio, setKeepGroupAspectRatio] = useState(true);
-  const [confirmingNewFile, setConfirmingNewFile] = useState(false);
 
-  useEffect(() => {
-    if (!confirmingNewFile) return;
-    const timer = window.setTimeout(() => setConfirmingNewFile(false), 5000);
-    return () => window.clearTimeout(timer);
-  }, [confirmingNewFile]);
-
-  useEffect(() => {
-    if (parts.length === 0) setConfirmingNewFile(false);
-  }, [parts.length]);
-
-  const orderedParts = [...parts].sort((a, b) => a.order - b.order);
   const selectedPart = parts.find((p) => p.id === selectedPartId) ?? null;
   const selectedPartSize = selectedPart ? getBoundingBox(selectedPart.localPoints) : null;
   const importedGroups = useMemo(() => {
@@ -160,22 +116,26 @@ export function InspectorPanel({
 
   useEffect(() => {
     if (!selectedPartSize) return;
-    setTargetWidth(selectedPartSize.width.toFixed(2));
-    setTargetHeight(selectedPartSize.height.toFixed(2));
-  }, [selectedPart?.id, selectedPart?.localPoints]);
+    const w = selectedPartSize.width.toFixed(2);
+    const h = selectedPartSize.height.toFixed(2);
+    setTargetWidth((prev) => (prev === w ? prev : w));
+    setTargetHeight((prev) => (prev === h ? prev : h));
+  }, [selectedPart?.id, selectedPartSize?.width, selectedPartSize?.height]);
 
   useEffect(() => {
     if (selectedPart?.importGroupId && importedGroups.some((group) => group.id === selectedPart.importGroupId)) {
       setResizeGroupId(selectedPart.importGroupId);
-    } else if (!importedGroups.some((group) => group.id === resizeGroupId)) {
-      setResizeGroupId(importedGroups[0]?.id ?? '');
+    } else {
+      setResizeGroupId((prev) => (importedGroups.some((group) => group.id === prev) ? prev : importedGroups[0]?.id ?? ''));
     }
   }, [selectedPart?.importGroupId, importGroupKey]);
 
   useEffect(() => {
     if (!selectedImportGroup) return;
-    setGroupTargetWidth(selectedImportGroup.bounds.width.toFixed(2));
-    setGroupTargetHeight(selectedImportGroup.bounds.height.toFixed(2));
+    const gw = selectedImportGroup.bounds.width.toFixed(2);
+    const gh = selectedImportGroup.bounds.height.toFixed(2);
+    setGroupTargetWidth((prev) => (prev === gw ? prev : gw));
+    setGroupTargetHeight((prev) => (prev === gh ? prev : gh));
   }, [
     selectedImportGroup?.id,
     selectedImportGroup?.bounds.width,
@@ -229,106 +189,46 @@ export function InspectorPanel({
           </button>
         </div>
       )}
-      {/* File actions */}
+      {/* File dropzone & import units */}
       <section className="order-1 p-4 border-b border-slate-200 bg-white space-y-2.5">
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={isOptimizing}
-            className="inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1"
-          >
-            <Upload className="w-4 h-4" />
-            Import file
-          </button>
-          {confirmingNewFile ? (
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  onClearAll();
-                  setConfirmingNewFile(false);
-                }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-2.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors shadow-xs"
-                title="Confirm clearing the bed and starting a new file"
-              >
-                <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                Clear bed?
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmingNewFile(false)}
-                className="px-2 py-2.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
-                title="Cancel"
-                aria-label="Cancel clear bed"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              disabled={parts.length === 0 || isOptimizing}
-              onClick={() => setConfirmingNewFile(true)}
-              className="inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:text-slate-400 disabled:border-slate-200 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-1"
-            >
-              <Trash2 className="w-4 h-4" />
-              New file
-            </button>
-          )}
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".svg,.dxf,image/svg+xml"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files && e.target.files.length > 0) {
-                onImportFiles(e.target.files);
-                e.target.value = '';
-              }
-            }}
-          />
-        </div>
-
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={onUndo}
-            disabled={!canUndo || isOptimizing}
-            title="Undo (Ctrl+Z)"
-            className="inline-flex items-center justify-center gap-1.5 px-2 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:text-slate-400 disabled:bg-slate-50 rounded-md transition-colors"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-            Undo
-          </button>
-          <button
-            type="button"
-            onClick={onRedo}
-            disabled={!canRedo || isOptimizing}
-            title="Redo (Ctrl+Shift+Z)"
-            className="inline-flex items-center justify-center gap-1.5 px-2 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:text-slate-400 disabled:bg-slate-50 rounded-md transition-colors"
-          >
-            <Redo2 className="w-3.5 h-3.5" />
-            Redo
-          </button>
-        </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".svg,.dxf,image/svg+xml"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              onImportFiles(e.target.files);
+              e.target.value = '';
+            }
+          }}
+        />
 
         <div
+          role="button"
+          tabIndex={0}
+          onClick={() => !isOptimizing && fileInputRef.current?.click()}
+          onKeyDown={(e) => {
+            if ((e.key === 'Enter' || e.key === ' ') && !isOptimizing) {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
           onDragOver={(e) => {
             e.preventDefault();
             setDragActive(true);
           }}
           onDragLeave={() => setDragActive(false)}
           onDrop={handleDrop}
-          className={`flex items-center justify-center gap-2 px-3 py-2 border border-dashed rounded-md text-[11px] transition-colors ${
+          className={`flex items-center justify-center gap-2 px-3 py-2.5 border border-dashed rounded-md text-[11px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
             dragActive
               ? 'border-blue-600 bg-blue-50 text-blue-800'
-              : 'border-slate-300 bg-slate-50 text-slate-500'
+              : 'border-slate-300 bg-slate-50 text-slate-500 hover:border-slate-400 hover:text-slate-700'
           }`}
         >
           <Upload className="w-3.5 h-3.5 shrink-0" />
-          <span>Or drop SVG / DXF files here</span>
+          <span>Drop or click SVG / DXF files here</span>
         </div>
 
         <div className="flex items-center justify-between gap-2">
@@ -704,6 +604,75 @@ export function InspectorPanel({
           )}
         </div>
 
+        {/* Precision cutting: Kerf compensation, Lead-in ramp & Corner dwell */}
+        <div className="space-y-1.5 pt-0.5">
+          <span className="text-[11px] font-medium text-slate-700 block">Cut precision</span>
+          <div className="grid grid-cols-3 gap-2">
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Kerf (mm)</span>
+              <input
+                type="number"
+                min={0}
+                max={6}
+                step={0.1}
+                value={settings.kerfWidthMm}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  onUpdateSettings({
+                    kerfWidthMm: Math.max(0, Math.min(6, Number.isFinite(val) ? val : 0)),
+                  });
+                }}
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Lead-in (mm)</span>
+              <input
+                type="number"
+                min={0}
+                max={40}
+                step={1}
+                value={settings.leadInRampMm}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  onUpdateSettings({
+                    leadInRampMm: Math.max(0, Math.min(40, Number.isFinite(val) ? val : 0)),
+                  });
+                }}
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Dwell (ms)</span>
+              <input
+                type="number"
+                min={0}
+                max={2000}
+                step={50}
+                value={settings.cornerDwellMs}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  onUpdateSettings({
+                    cornerDwellMs: Math.max(0, Math.min(2000, Number.isFinite(val) ? val : 0)),
+                  });
+                }}
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+            </label>
+          </div>
+          {(settings.kerfWidthMm > 0 || settings.leadInRampMm > 0 || settings.cornerDwellMs > 0) && (
+            <p className="text-[10px] text-slate-500 leading-snug tabular-nums">
+              {settings.kerfWidthMm > 0 ? `+${(settings.kerfWidthMm * 0.5).toFixed(2)} mm/side` : 'No kerf'}
+              {' · '}
+              {settings.leadInRampMm > 0 ? `${settings.leadInRampMm} mm approach` : 'Direct entry'}
+              {' · '}
+              {settings.cornerDwellMs > 0
+                ? `${toolpath.dwellEvents.length} corner ${toolpath.dwellEvents.length === 1 ? 'hold' : 'holds'}`
+                : 'No dwell'}
+            </p>
+          )}
+        </div>
+
         <div className="flex flex-col gap-1.5 pt-0.5">
           <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
             <input
@@ -836,184 +805,6 @@ export function InspectorPanel({
                 {validation.unroutedTravelCount} transition(s) have no safe route
               </p>
             )}
-          </div>
-        )}
-      </section>
-
-      {/* Cut sequence */}
-      <section className="order-4 p-4 border-b border-slate-200">
-        <div className="flex items-center justify-between mb-2">
-          <h2 className="text-xs font-semibold text-slate-900">
-            Cut Sequence <span className="text-slate-400 font-normal font-mono">({parts.length})</span>
-          </h2>
-        </div>
-
-        {orderedParts.length === 0 ? (
-          <p className="text-xs text-slate-400 py-2">No contours loaded yet.</p>
-        ) : (
-          <div className="divide-y divide-slate-200/80 border-t border-b border-slate-200/80">
-            {orderedParts.map((part, idx) => {
-              const isSelected = part.id === selectedPartId;
-              const nextPart = orderedParts[idx + 1];
-              const routeToNext = nextPart ? part.customTravelRoutes?.[nextPart.id] : undefined;
-              const isEditingRoute =
-                routeEdit?.fromPartId === part.id && routeEdit?.toPartId === nextPart?.id;
-              const report = reportByPart.get(part.id);
-              const statusText =
-                report?.entryStatus === 'pinned_sharp'
-                  ? 'Pinned'
-                  : report?.entryStatus === 'pinned_smooth'
-                    ? 'Pin smooth'
-                    : report?.entryStatus === 'fallback_smooth'
-                      ? 'Smooth'
-                      : 'Sharp';
-              const statusColor =
-                report?.entryStatus === 'fallback_smooth' || report?.entryStatus === 'pinned_smooth'
-                  ? 'text-amber-700'
-                  : 'text-emerald-700';
-
-              return (
-                <div
-                  key={part.id}
-                  onClick={() => onSelectPart(part.id)}
-                  className={`flex items-center gap-1.5 px-2 h-9 cursor-pointer transition-colors ${
-                    isSelected ? 'bg-blue-50/90' : 'hover:bg-slate-100/80'
-                  }`}
-                >
-                  <span className="w-4 font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
-                    {idx + 1}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs text-slate-800 truncate leading-tight">
-                      {part.name}
-                    </div>
-                    <div className="text-[10px] text-slate-500 leading-tight tabular-nums">
-                      <span className={statusColor}>{statusText}</span>
-                      <span className="mx-1 text-slate-300">·</span>
-                      <span className="font-mono">{part.transform.rotationDeg.toFixed(0)}°</span>
-                      {part.localHoles && part.localHoles.length > 0 && (
-                        <>
-                          <span className="mx-1 text-slate-300">·</span>
-                          <span className="text-amber-700">
-                            {part.localHoles.length} {part.localHoles.length === 1 ? 'hole' : 'holes'}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      onClick={() => onMoveOrder(part.id, -1)}
-                      disabled={idx === 0 || Boolean(routeEdit)}
-                      title="Cut earlier"
-                      className="p-1 text-slate-400 hover:text-slate-900 disabled:text-slate-200 rounded"
-                    >
-                      <ArrowUp className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onMoveOrder(part.id, 1)}
-                      disabled={idx === orderedParts.length - 1 || Boolean(routeEdit)}
-                      title="Cut later"
-                      className="p-1 text-slate-400 hover:text-slate-900 disabled:text-slate-200 rounded"
-                    >
-                      <ArrowDown className="w-3 h-3" />
-                    </button>
-                    {nextPart && (
-                      <button
-                        type="button"
-                        onClick={() => onEditTravelRoute(part.id, nextPart.id)}
-                        disabled={Boolean(routeEdit && !isEditingRoute)}
-                        aria-label={`Edit travel route from ${part.name} to ${nextPart.name}`}
-                        title={
-                          isEditingRoute
-                            ? 'Currently editing this travel route'
-                            : routeToNext?.length
-                              ? `Edit custom route to ${nextPart.name}`
-                              : `Set custom route to ${nextPart.name}`
-                        }
-                        className={`p-1 rounded disabled:text-slate-200 ${
-                          isEditingRoute || routeToNext?.length
-                            ? 'text-orange-700 bg-orange-50'
-                            : 'text-slate-400 hover:text-slate-900'
-                        }`}
-                      >
-                        <Route className="w-3 h-3" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onToggleLock(part.id)}
-                      title={part.locked ? 'Unlock transform' : 'Lock transform'}
-                      className={`p-1 rounded ${
-                        part.locked ? 'text-blue-700' : 'text-slate-400 hover:text-slate-900'
-                      }`}
-                    >
-                      {part.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeletePart(part.id)}
-                      title="Remove part"
-                      className="p-1 text-slate-400 hover:text-red-700 rounded"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-        {routeEdit && (
-          <div className="mt-3 p-2.5 bg-orange-50 border border-orange-200 rounded-md space-y-2">
-            <div className="text-[11px] font-semibold text-slate-800">
-              Custom travel route
-            </div>
-            <p className="text-[10px] text-slate-600 leading-snug">
-              {parts.find((part) => part.id === routeEdit.fromPartId)?.name} →{' '}
-              {parts.find((part) => part.id === routeEdit.toPartId)?.name}. Click open bed locations
-              in order; each leg is routed around parts.
-            </p>
-            <p className="text-[10px] text-slate-600">
-              {routeEdit.waypoints.length} waypoint{routeEdit.waypoints.length === 1 ? '' : 's'}
-            </p>
-            <p className="text-[10px] text-orange-800 leading-snug">
-              Custom routes keep the current part order and positions fixed during Optimize Path.
-            </p>
-            <div className="flex gap-1.5">
-              <button
-                type="button"
-                onClick={onRemoveLastRouteWaypoint}
-                disabled={routeEdit.waypoints.length === 0}
-                className="flex-1 py-1.5 text-[10px] font-medium bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100 disabled:text-slate-300"
-              >
-                Undo point
-              </button>
-              <button
-                type="button"
-                onClick={() => onFinishTravelRoute('cancel')}
-                className="flex-1 py-1.5 text-[10px] font-medium bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => onFinishTravelRoute('save')}
-                disabled={routeEdit.waypoints.length === 0}
-                className="flex-1 py-1.5 text-[10px] font-medium text-white bg-orange-600 rounded hover:bg-orange-700 disabled:bg-slate-300"
-              >
-                Save route
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => onFinishTravelRoute('clear')}
-              className="w-full py-1 text-[10px] font-medium text-orange-800 hover:underline"
-            >
-              Use automatic travel route
-            </button>
           </div>
         )}
       </section>

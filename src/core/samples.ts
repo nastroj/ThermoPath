@@ -1,5 +1,10 @@
-import type { PartContour, Point2D, SampleSet } from '../types/cad';
-import { createPartContour } from './geometry';
+import type { BoundingBox, PartContour, Point2D, SampleSet } from '../types/cad';
+import {
+  createPartContour,
+  getBoundingBox,
+  getWorldPoints,
+  polygonsOverlapOrTooClose,
+} from './geometry';
 import { getNotoLetterContours } from './notoFont';
 
 function starPoints(outerR: number, innerR: number, spikes = 5): Point2D[] {
@@ -181,6 +186,69 @@ function buildNotoRowSample(
       e.glyph.holes,
     );
   });
+}
+
+function buildNestedNotoSample(
+  prefix: string,
+  items: Array<{ ch: string; rot?: number } | string>,
+  minCornerAngleDeg: number,
+  gapMm = 10,
+  capHeightMm = 430,
+  sheetWidth = 1150,
+  centerY = 275,
+): PartContour[] {
+  const placed: { pts: Point2D[]; bb: BoundingBox }[] = [];
+  const built: PartContour[] = [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+
+  items.forEach((item, idx) => {
+    const ch = typeof item === 'string' ? item : item.ch;
+    const rot = typeof item === 'string' ? 0 : item.rot ?? 0;
+    const glyph = getNotoLetterContours(ch, capHeightMm);
+    const holeTag = glyph.holes.length > 0 ? ` (${glyph.holes.length}h)` : '';
+    const part = makePart(
+      `${prefix}_${ch.toLowerCase()}_${idx + 1}`,
+      `Letter ${ch}${holeTag}`,
+      glyph.outer,
+      0,
+      centerY,
+      rot,
+      idx,
+      minCornerAngleDeg,
+      glyph.holes,
+    );
+    const zeroT = { ...part.transform, x: 0, y: centerY };
+    const zeroPts = getWorldPoints(part, zeroT);
+    const zeroBb = getBoundingBox(zeroPts);
+
+    let cx = 10 - zeroBb.minX;
+    for (; cx < sheetWidth * 2; cx += 1) {
+      const candidateT = { ...zeroT, x: cx, y: centerY };
+      const pts = getWorldPoints(part, candidateT);
+      const bb = getBoundingBox(pts);
+      const overlaps = placed.some((other) =>
+        polygonsOverlapOrTooClose(pts, bb, other.pts, other.bb, gapMm),
+      );
+      if (!overlaps) {
+        part.transform = { ...candidateT };
+        part.originalTransform = { ...candidateT };
+        placed.push({ pts, bb });
+        if (bb.minX < minX) minX = bb.minX;
+        if (bb.maxX > maxX) maxX = bb.maxX;
+        break;
+      }
+    }
+    built.push(part);
+  });
+
+  const usedWidth = maxX - minX;
+  const shiftX = (sheetWidth - usedWidth) * 0.5 - minX;
+  for (const part of built) {
+    part.transform = { ...part.transform, x: part.transform.x + shiftX };
+    part.originalTransform = { ...part.transform };
+  }
+  return built;
 }
 
 function buildRepeatedASample(minCornerAngleDeg: number): PartContour[] {
@@ -417,6 +485,109 @@ export const SAMPLE_SETS: SampleSet[] = [
     holeCount: 0,
     bedPreset: { width: 1150, height: 550 },
     buildParts: buildRepeatedESample,
+  },
+  {
+    id: 'letters_nest_llllll',
+    title: 'Zero-Waste 6× L Pair Nest · Noto (430 mm)',
+    category: 'Low-Waste Nesting',
+    description:
+      'Six 430 mm Noto Bold Ls paired 0°/180° into solid rectangles — saves 476 mm of sheet length vs upright rows (67% material density).',
+    partCount: 6,
+    holeCount: 0,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: (deg) =>
+      buildNestedNotoSample(
+        'nest_6l',
+        ['L', { ch: 'L', rot: 180 }, 'L', { ch: 'L', rot: 180 }, 'L', { ch: 'L', rot: 180 }],
+        deg,
+        10,
+      ),
+  },
+  {
+    id: 'letters_nest_vayt',
+    title: 'Slope-Interlocked V, A, Y, T · Noto (430 mm)',
+    category: 'Low-Waste Nesting',
+    description:
+      'Diagonal-nested V, A, Y plus inverted T (180°) — saves 371 mm of foam sheet so four wide 430 mm letters fit in one pass.',
+    partCount: 4,
+    holeCount: 1,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: (deg) =>
+      buildNestedNotoSample('nest_vayt', ['V', 'A', 'Y', { ch: 'T', rot: 180 }], deg, 10),
+  },
+  {
+    id: 'letters_nest_yyyy',
+    title: 'Interlocked 4× Y Fork Nest · Noto (430 mm)',
+    category: 'Low-Waste Nesting',
+    description:
+      'Four 430 mm Noto Bold Ys alternating 0°/180° so stems tuck into neighboring Y-forks — saves 400 mm across one 1150 mm sheet.',
+    partCount: 4,
+    holeCount: 0,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: (deg) =>
+      buildNestedNotoSample(
+        'nest_4y',
+        ['Y', { ch: 'Y', rot: 180 }, 'Y', { ch: 'Y', rot: 180 }],
+        deg,
+        10,
+      ),
+  },
+  {
+    id: 'letters_nest_avll',
+    title: 'Nested A, V + L Pair · Noto (430 mm)',
+    category: 'Low-Waste Nesting',
+    description:
+      'Complementary A + V slopes paired with an inverted L (180°) block — saves 292 mm and leaves a clean right-hand remnant.',
+    partCount: 4,
+    holeCount: 1,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: (deg) =>
+      buildNestedNotoSample('nest_avll', ['A', 'V', 'L', { ch: 'L', rot: 180 }], deg, 10),
+  },
+  {
+    id: 'letters_nest_wav',
+    title: 'Tight Slope Trio: W, A, V · Noto (430 mm)',
+    category: 'Low-Waste Nesting',
+    description:
+      'Full-width 430 mm W, A, and V interlocked along matching ~72° diagonals — fits 1361 mm of upright letters onto one 1150 mm sheet.',
+    partCount: 3,
+    holeCount: 1,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: (deg) => buildNestedNotoSample('nest_wav', ['W', 'A', 'V'], deg, 10),
+  },
+  {
+    id: 'letters_nest_tttt',
+    title: 'Interlocked 4× T Comb · Noto (430 mm)',
+    category: 'Low-Waste Nesting',
+    description:
+      'Four 430 mm Noto Bold Ts alternating 0°/180° — saves 312 mm and preserves over 200 mm of full-height usable remnant.',
+    partCount: 4,
+    holeCount: 0,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: (deg) =>
+      buildNestedNotoSample(
+        'nest_4t',
+        ['T', { ch: 'T', rot: 180 }, 'T', { ch: 'T', rot: 180 }],
+        deg,
+        10,
+      ),
+  },
+  {
+    id: 'letters_nest_pppp',
+    title: 'High-Density 4× P (4h) · Noto (430 mm)',
+    category: 'Low-Waste Nesting',
+    description:
+      'Four 430 mm Noto Bold Ps alternating 0°/180° so bowls nest into open stem bays — 73% sheet utilization with inner holes.',
+    partCount: 4,
+    holeCount: 4,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: (deg) =>
+      buildNestedNotoSample(
+        'nest_4p',
+        ['P', { ch: 'P', rot: 180 }, 'P', { ch: 'P', rot: 180 }],
+        deg,
+        10,
+      ),
   },
   {
     id: 'letters_holes',

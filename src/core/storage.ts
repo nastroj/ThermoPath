@@ -47,6 +47,33 @@ export function loadMachineSettings(): MachineSettings {
       ].includes(parsed.startEdge)
         ? parsed.startEdge
         : DEFAULT_MACHINE_SETTINGS.startEdge,
+      kerfWidthMm: Math.max(
+        0,
+        Math.min(
+          6,
+          Number.isFinite(parsed.kerfWidthMm)
+            ? Number(parsed.kerfWidthMm)
+            : DEFAULT_MACHINE_SETTINGS.kerfWidthMm,
+        ),
+      ),
+      leadInRampMm: Math.max(
+        0,
+        Math.min(
+          40,
+          Number.isFinite(parsed.leadInRampMm)
+            ? Number(parsed.leadInRampMm)
+            : DEFAULT_MACHINE_SETTINGS.leadInRampMm,
+        ),
+      ),
+      cornerDwellMs: Math.max(
+        0,
+        Math.min(
+          2000,
+          Number.isFinite(parsed.cornerDwellMs)
+            ? Number(parsed.cornerDwellMs)
+            : DEFAULT_MACHINE_SETTINGS.cornerDwellMs,
+        ),
+      ),
     };
   } catch {
     return { ...DEFAULT_MACHINE_SETTINGS };

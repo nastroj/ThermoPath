@@ -96,6 +96,9 @@ export interface MachineSettings {
   snapEnabled: boolean;
   includeBedBoundsInExport: boolean;
   includeRefPartsInExport: boolean;
+  kerfWidthMm: number;
+  leadInRampMm: number;
+  cornerDwellMs: number;
 }
 
 export type SegmentKind = 'lead_in' | 'perimeter' | 'bridge' | 'slit' | 'loop' | 'return';
@@ -130,12 +133,23 @@ export interface PartPathReport {
   perimeterMm: number;
 }
 
+export interface DwellEvent {
+  /** Index of the vertex in toolpath.polyline where the wire pauses */
+  vertexIndex: number;
+  /** Cumulative distance along toolpath.polyline in mm */
+  distMm: number;
+  point: Point2D;
+  dwellMs: number;
+  turnAngleDeg: number;
+}
+
 export interface ComputedToolpath {
   segments: ToolpathSegment[];
   /** Flattened continuous polyline for export and fast canvas rendering */
   polyline: Point2D[];
   /** Cumulative distance at each vertex of polyline */
   cumulativeDist: number[];
+  dwellEvents: DwellEvent[];
   startPoint: Point2D;
   endPoint: Point2D;
   totalLengthMm: number;
@@ -238,6 +252,9 @@ export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   snapEnabled: false,
   includeBedBoundsInExport: true,
   includeRefPartsInExport: false,
+  kerfWidthMm: 0,
+  leadInRampMm: 0,
+  cornerDwellMs: 0,
 };
 
 export const DEFAULT_LAYERS: LayerVisibility = {

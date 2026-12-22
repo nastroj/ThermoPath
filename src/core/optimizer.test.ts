@@ -9,9 +9,11 @@ import {
   getWorldHoles,
   getWorldPoints,
   isPointInPolygon,
+  offsetClosedContour,
   segmentsIntersect,
   signedPolygonArea,
 } from './geometry';
+import { generateDxfExport, generatePltExport } from './exporters';
 import { autoOptimizeParts, computeToolpath, validateLayoutAndToolpath } from './optimizer';
 import { SAMPLE_SETS } from './samples';
 
@@ -291,5 +293,155 @@ test('autoOptimizeParts aligns CoG underneath the finish point when balanceGravi
   const lockedOpt = autoOptimizeParts([shape], lockedSettings);
   assert.equal(lockedOpt.parts[0].transform.rotationDeg, shape.transform.rotationDeg);
 });
+
+test('offsetClosedContour expands outer CCW contours outward and shrinks CW holes inward', () => {
+  const ccwSquare = [
+    { x: -50, y: -50 },
+    { x: 50, y: -50 },
+    { x: 50, y: 50 },
+    { x: -50, y: 50 },
+  ];
+  const expanded = offsetClosedContour(ccwSquare, 1);
+  const expBb = getBoundingBox(expanded.points);
+  assert.ok(signedPolygonArea(expanded.points) > 0, 'expanded outer square must remain CCW');
+  assert.ok(Math.abs(expBb.width - 102) < 1e-3, `expected width 102, got ${expBb.width}`);
+  assert.ok(Math.abs(expBb.height - 102) < 1e-3, `expected height 102, got ${expBb.height}`);
+
+  // CW inner hole [-20, 20] x [-20, 20] shrunk by -1 mm -> [-19, 19] x [-19, 19]
+  const cwHole = [
+    { x: -20, y: -20 },
+    { x: -20, y: 20 },
+    { x: 20, y: 20 },
+    { x: 20, y: -20 },
+  ];
+  const shrunk = offsetClosedContour(cwHole, -1);
+  const shrunkBb = getBoundingBox(shrunk.points);
+  assert.ok(signedPolygonArea(shrunk.points) < 0, 'shrunk CW hole must remain CW');
+  assert.ok(Math.abs(shrunkBb.minX - -19) < 1e-3);
+  assert.ok(Math.abs(shrunkBb.maxX - 19) < 1e-3);
+  assert.ok(Math.abs(shrunkBb.width - 38) < 1e-3, `expected hole width 38, got ${shrunkBb.width}`);
+});
+
+test('kerfWidthMm shifts outer perimeter outward and inner holes inward in computeToolpath', () => {
+  const holed = createPartContour({
+    id: 'holed-kerf',
+    name: 'HoledKerf',
+    source: 'Sample',
+    rawPoints: [
+      { x: 150, y: 150 },
+      { x: 250, y: 150 },
+      { x: 250, y: 250 },
+      { x: 150, y: 250 },
+    ],
+    rawHoles: [
+      [
+        { x: 180, y: 180 },
+        { x: 220, y: 180 },
+        { x: 220, y: 220 },
+        { x: 180, y: 220 },
+      ],
+    ],
+    order: 0,
+    minCornerAngleDeg: 28,
+  });
+
+  const settings = makeSettings({ kerfWidthMm: 2 });
+  const tp = computeToolpath([holed], settings);
+
+  const perimSegs = tp.segments.filter((s) => s.kind === 'perimeter' && s.partId === holed.id);
+  assert.ok(perimSegs.length >= 2, 'expected both inner hole and outer perimeter segments');
+
+  const holeBb = getBoundingBox(perimSegs[0].points);
+  assert.ok(Math.abs(holeBb.width - 38) < 1e-2, `expected kerf hole width 38, got ${holeBb.width}`);
+  assert.ok(Math.abs(holeBb.height - 38) < 1e-2, `expected kerf hole height 38, got ${holeBb.height}`);
+
+  const outerBb = getBoundingBox(perimSegs.slice(1).flatMap((s) => s.points));
+  assert.ok(Math.abs(outerBb.width - 102) < 1e-2, `expected kerf outer width 102, got ${outerBb.width}`);
+  assert.ok(Math.abs(outerBb.height - 102) < 1e-2, `expected kerf outer height 102, got ${outerBb.height}`);
+
+  const validation = validateLayoutAndToolpath([holed], tp, settings);
+  assert.equal(validation.isValid, true);
+});
+
+test('leadInRampMm creates an external plunge segment ending at entryPoint and passes validation', () => {
+  const rect = rectangle(240, 260, 120, 90);
+  const worldPoly = getWorldPoints(rect);
+  const settings = makeSettings({ leadInRampMm: 12 });
+  const tp = computeToolpath([rect], settings);
+
+  const leadInSegs = tp.segments.filter((s) => s.kind === 'lead_in');
+  assert.ok(leadInSegs.length >= 2, 'expected approach travel plus plunge lead_in segment when leadInRampMm > 0');
+  const plungeSeg = leadInSegs[leadInSegs.length - 1];
+  assert.equal(plungeSeg.points.length, 2);
+
+  const approach = plungeSeg.points[0];
+  const target = plungeSeg.points[1];
+  assert.ok(dist(target, tp.partReports[0].entryPoint) < 1e-3, 'lead_in plunge must end at entryPoint');
+  assert.ok(Math.abs(dist(approach, target) - 12) < 0.5, `expected ~12 mm ramp leg, got ${dist(approach, target)}`);
+  assert.equal(isPointInPolygon(approach, worldPoly), false, 'lead-in approach must start outside part');
+
+  const validation = validateLayoutAndToolpath([rect], tp, settings);
+  assert.equal(validation.isValid, true);
+  assert.equal(validation.bridgeCrossings.length, 0);
+});
+
+test('cornerDwellMs records dwellEvents, adds time, and emits DXF/PLT micro-dwell holds without altering PARTS_REF', () => {
+  const rect = rectangle(220, 260, 100, 80);
+  const baseSettings = makeSettings({ cornerDwellMs: 0, includeRefPartsInExport: true });
+  const dwellSettings = makeSettings({ cornerDwellMs: 300, includeRefPartsInExport: true });
+
+  const baseTp = computeToolpath([rect], baseSettings);
+  const dwellTp = computeToolpath([rect], dwellSettings);
+
+  assert.equal(baseTp.dwellEvents.length, 0);
+  assert.equal(dwellTp.dwellEvents.length, 3);
+  assert.ok(
+    Math.abs((dwellTp.estimatedTimeSec - baseTp.estimatedTimeSec) - 0.9) < 1e-3,
+    `expected +0.9s dwell time, got ${(dwellTp.estimatedTimeSec - baseTp.estimatedTimeSec).toFixed(4)}`,
+  );
+
+  // DXF check: CUT_PATH should gain 3 * 3 = 9 extra repeated vertices while PARTS_REF stays unchanged
+  const baseDxf = generateDxfExport([rect], baseTp, baseSettings);
+  const dwellDxf = generateDxfExport([rect], dwellTp, dwellSettings);
+
+  const countLayerVertices = (dxf: string, layer: string) => {
+    const lines = dxf.split('\n');
+    let count = 0;
+    for (let i = 0; i < lines.length - 3; i++) {
+      if (lines[i] === '0' && lines[i + 1] === 'VERTEX' && lines[i + 2] === '8' && lines[i + 3] === layer) {
+        count++;
+      }
+    }
+    return count;
+  };
+
+  assert.equal(
+    countLayerVertices(dwellDxf, 'CUT_PATH') - countLayerVertices(baseDxf, 'CUT_PATH'),
+    9,
+  );
+  assert.equal(
+    countLayerVertices(dwellDxf, 'PARTS_REF'),
+    countLayerVertices(baseDxf, 'PARTS_REF'),
+  );
+
+  // PLT check: Pen 1 coordinate pairs should also gain 9 repeated points
+  const countPltPen1Coords = (plt: string) => {
+    const sp1Idx = plt.indexOf('SP1;');
+    assert.ok(sp1Idx >= 0);
+    const sp1Section = plt.slice(sp1Idx);
+    const pdMatches = sp1Section.match(/PD([^;]+);/g) ?? [];
+    let coords = 0;
+    for (const m of pdMatches) {
+      const nums = m.slice(2, -1).split(',').length;
+      coords += nums / 2;
+    }
+    return coords;
+  };
+
+  const basePlt = generatePltExport([rect], baseTp, baseSettings);
+  const dwellPlt = generatePltExport([rect], dwellTp, dwellSettings);
+  assert.equal(countPltPen1Coords(dwellPlt) - countPltPen1Coords(basePlt), 9);
+});
+
 
 

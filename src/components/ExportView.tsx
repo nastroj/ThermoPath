@@ -296,6 +296,24 @@ export function ExportView({
               {(byteSize / 1024).toFixed(1)} KB
               <span className="mx-2 text-slate-300">·</span>
               {toolpath.polyline.length} vertices
+              {settings.kerfWidthMm > 0 && (
+                <>
+                  <span className="mx-2 text-slate-300">·</span>
+                  Kerf +{ (settings.kerfWidthMm * 0.5).toFixed(2) } mm/side
+                </>
+              )}
+              {settings.leadInRampMm > 0 && (
+                <>
+                  <span className="mx-2 text-slate-300">·</span>
+                  Lead-in {settings.leadInRampMm} mm
+                </>
+              )}
+              {toolpath.dwellEvents.length > 0 && (
+                <>
+                  <span className="mx-2 text-slate-300">·</span>
+                  {toolpath.dwellEvents.length} dwell {toolpath.dwellEvents.length === 1 ? 'hold' : 'holds'} ({settings.cornerDwellMs} ms)
+                </>
+              )}
             </span>
             <button
               type="button"

@@ -86,7 +86,15 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [progressDistMm, setProgressDistMm] = useState(0);
   const [speedMultiplier, setSpeedMultiplier] = useState(4);
+  const [activeDwellMs, setActiveDwellMs] = useState<number | null>(null);
   const lastFrameRef = useRef<number | null>(null);
+  const progressDistRef = useRef(0);
+  const dwellTimerRef = useRef<{ remainingSec: number; distMm: number; dwellMs: number } | null>(null);
+
+  const updateProgressDist = useCallback((distMm: number) => {
+    progressDistRef.current = distMm;
+    setProgressDistMm(distMm);
+  }, []);
 
   // Persist settings locally
   useEffect(() => {
@@ -106,15 +114,19 @@ export default function App() {
 
   // Keep simulation cursor clamped when path shortens
   useEffect(() => {
-    if (progressDistMm > toolpath.totalLengthMm) {
-      setProgressDistMm(toolpath.totalLengthMm);
+    if (progressDistRef.current > toolpath.totalLengthMm) {
+      updateProgressDist(toolpath.totalLengthMm);
+      dwellTimerRef.current = null;
+      setActiveDwellMs((prev) => (prev === null ? null : null));
     }
-  }, [toolpath.totalLengthMm, progressDistMm]);
+  }, [toolpath.totalLengthMm, updateProgressDist]);
 
-  // Animated hot-wire playback loop
+  // Animated hot-wire playback loop (including corner dwell pauses)
   useEffect(() => {
     if (!isPlaying || toolpath.totalLengthMm <= 0.1) {
       lastFrameRef.current = null;
+      dwellTimerRef.current = null;
+      setActiveDwellMs((prev) => (prev === null ? null : null));
       return;
     }
 
@@ -122,7 +134,7 @@ export default function App() {
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (prefersReduced) {
-      setProgressDistMm(toolpath.totalLengthMm);
+      updateProgressDist(toolpath.totalLengthMm);
       setIsPlaying(false);
       return;
     }
@@ -135,20 +147,56 @@ export default function App() {
       const dtSec = Math.min(0.1, (now - lastFrameRef.current) / 1000);
       lastFrameRef.current = now;
 
-      setProgressDistMm((prev) => {
-        const next = prev + settings.feedRateMmPerSec * speedMultiplier * dtSec * 3.2;
-        if (next >= toolpath.totalLengthMm) {
-          setIsPlaying(false);
-          return toolpath.totalLengthMm;
+      if (dwellTimerRef.current) {
+        dwellTimerRef.current.remainingSec -= dtSec;
+        if (dwellTimerRef.current.remainingSec > 0) {
+          rafId = requestAnimationFrame(step);
+          return;
         }
-        return next;
-      });
+        dwellTimerRef.current = null;
+        setActiveDwellMs(null);
+      }
+
+      const prev = progressDistRef.current;
+      const next = prev + settings.feedRateMmPerSec * speedMultiplier * dtSec * 3.2;
+
+      if (toolpath.dwellEvents.length > 0) {
+        const hit = toolpath.dwellEvents.find(
+          (ev) => ev.distMm > prev + 1e-4 && ev.distMm <= next,
+        );
+        if (hit) {
+          updateProgressDist(hit.distMm);
+          dwellTimerRef.current = {
+            remainingSec: (hit.dwellMs / 1000) / Math.max(0.5, Math.sqrt(speedMultiplier)),
+            distMm: hit.distMm,
+            dwellMs: hit.dwellMs,
+          };
+          setActiveDwellMs(hit.dwellMs);
+          rafId = requestAnimationFrame(step);
+          return;
+        }
+      }
+
+      if (next >= toolpath.totalLengthMm) {
+        updateProgressDist(toolpath.totalLengthMm);
+        setIsPlaying(false);
+        return;
+      }
+
+      updateProgressDist(next);
       rafId = requestAnimationFrame(step);
     };
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, toolpath.totalLengthMm, settings.feedRateMmPerSec, speedMultiplier]);
+  }, [
+    isPlaying,
+    toolpath.totalLengthMm,
+    toolpath.dwellEvents,
+    settings.feedRateMmPerSec,
+    speedMultiplier,
+    updateProgressDist,
+  ]);
 
   // Live interpolated simulation coordinate & segment kind
   const simSample = useMemo(() => {
@@ -169,22 +217,16 @@ export default function App() {
   }, [toolpath, progressDistMm]);
 
   const handleUpdateSettings = useCallback((patch: Partial<MachineSettings>) => {
-    setSettings((prev) => {
-      const next = { ...prev, ...patch };
-      if (
-        patch.minCornerAngleDeg !== undefined &&
-        patch.minCornerAngleDeg !== prev.minCornerAngleDeg
-      ) {
-        const angle = patch.minCornerAngleDeg;
-        setParts((currParts) =>
-          currParts.map((p) => ({
-            ...p,
-            corners: detectCorners(p.localPoints, angle),
-          })),
-        );
-      }
-      return next;
-    });
+    setSettings((prev) => ({ ...prev, ...patch }));
+    if (patch.minCornerAngleDeg !== undefined) {
+      const angle = patch.minCornerAngleDeg;
+      setParts((currParts) =>
+        currParts.map((p) => ({
+          ...p,
+          corners: detectCorners(p.localPoints, angle),
+        })),
+      );
+    }
   }, []);
 
   const handleToggleLayer = useCallback((key: keyof LayerVisibility) => {
@@ -841,24 +883,46 @@ export default function App() {
 
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((prev) => {
-      if (!prev && progressDistMm >= toolpath.totalLengthMm - 0.5) {
-        setProgressDistMm(0);
+      if (!prev && progressDistRef.current >= toolpath.totalLengthMm - 0.5) {
+        dwellTimerRef.current = null;
+        setActiveDwellMs(null);
+        updateProgressDist(0);
       }
       return !prev;
     });
-  }, [progressDistMm, toolpath.totalLengthMm]);
+  }, [toolpath.totalLengthMm, updateProgressDist]);
 
   const handleRestartSim = useCallback(() => {
+    dwellTimerRef.current = null;
+    setActiveDwellMs(null);
     setIsPlaying(false);
-    setProgressDistMm(0);
-  }, []);
+    updateProgressDist(0);
+  }, [updateProgressDist]);
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
       <TopBar
         activeView={activeView}
         onChangeView={setActiveView}
-        hasParts={parts.length > 0}
+        parts={parts}
+        selectedPartId={selectedPartId}
+        toolpath={toolpath}
+        routeEdit={routeEdit}
+        canUndo={undoStack.length > 0}
+        canRedo={redoStack.length > 0}
+        isOptimizing={optimizingJob !== null}
+        onNewFile={handleClearAll}
+        onImportFiles={(files) => {
+          void handleImportFiles(files);
+          setActiveView('workspace');
+        }}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onSelectPart={setSelectedPartId}
+        onMoveOrder={handleMoveOrder}
+        onEditTravelRoute={handleEditTravelRoute}
+        onToggleLock={handleToggleLock}
+        onDeletePart={handleDeletePart}
         onQuickExport={() => setActiveView('export')}
       />
 
@@ -883,6 +947,7 @@ export default function App() {
               layers={layers}
               simulationDistMm={progressDistMm}
               isSimulating={isPlaying}
+              isDwelling={activeDwellMs !== null}
               isSidebarOpen={sidebarOpen}
               onToggleSidebar={() => setSidebarOpen((open) => !open)}
               onChangeTool={setActiveTool}
@@ -894,6 +959,8 @@ export default function App() {
               onPinCorner={handlePinCorner}
               routeEdit={routeEdit}
               onAddRouteWaypoint={handleAddTravelWaypoint}
+              onRemoveLastRouteWaypoint={handleRemoveLastTravelWaypoint}
+              onFinishTravelRoute={handleFinishTravelRoute}
             />
             <SimulationBar
               toolpath={toolpath}
@@ -902,11 +969,14 @@ export default function App() {
               speedMultiplier={speedMultiplier}
               currentPoint={simSample.point}
               currentKind={simSample.kind}
+              activeDwellMs={activeDwellMs}
               onTogglePlay={handleTogglePlay}
               onRestart={handleRestartSim}
               onScrub={(d) => {
+                dwellTimerRef.current = null;
+                setActiveDwellMs(null);
                 setIsPlaying(false);
-                setProgressDistMm(d);
+                updateProgressDist(d);
               }}
               onChangeSpeed={setSpeedMultiplier}
             />
@@ -922,32 +992,20 @@ export default function App() {
               lastSummary={lastSummary}
               importUnit={importUnit}
               importStatus={importStatus}
-              canUndo={undoStack.length > 0}
-              canRedo={redoStack.length > 0}
               isOptimizing={optimizingJob !== null}
               onChangeImportUnit={setImportUnit}
               onImportFiles={handleImportFiles}
-              onClearAll={handleClearAll}
               onUpdateSettings={handleUpdateSettings}
               onOptimize={handleOptimize}
-              onUndo={handleUndo}
-              onRedo={handleRedo}
-              onSelectPart={setSelectedPartId}
-              onMoveOrder={handleMoveOrder}
-              onToggleLock={handleToggleLock}
-              onDuplicatePart={handleDuplicatePart}
-              onDeletePart={handleDeletePart}
               onUpdatePartTransform={handleUpdatePartTransform}
               onResizePart={handleResizePart}
               onResizeImportGroup={handleResizeImportGroup}
               onResetPartTransform={handleResetPartTransform}
+              onDuplicatePart={handleDuplicatePart}
               onClearPin={(id) => handleSetPinnedCorner(id, null)}
               onSetPinnedCorner={handleSetPinnedCorner}
               onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
               routeEdit={routeEdit}
-              onEditTravelRoute={handleEditTravelRoute}
-              onRemoveLastRouteWaypoint={handleRemoveLastTravelWaypoint}
-              onFinishTravelRoute={handleFinishTravelRoute}
               onClose={() => setSidebarOpen(false)}
             />
           )}
