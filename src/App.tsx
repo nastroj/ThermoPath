@@ -790,7 +790,7 @@ export default function App() {
     setLastSummary(null);
     setProgressDistMm(0);
     setIsPlaying(false);
-    setImportStatus(null);
+    setImportStatus({ kind: 'ok', message: 'Cleared bed for new file. Press Undo (Ctrl+Z) to restore.' });
   }, [parts, pushHistory]);
 
   const handleLoadSample = useCallback(

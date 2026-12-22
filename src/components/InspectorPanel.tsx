@@ -119,6 +119,17 @@ export function InspectorPanel({
   const [groupTargetWidth, setGroupTargetWidth] = useState('');
   const [groupTargetHeight, setGroupTargetHeight] = useState('');
   const [keepGroupAspectRatio, setKeepGroupAspectRatio] = useState(true);
+  const [confirmingNewFile, setConfirmingNewFile] = useState(false);
+
+  useEffect(() => {
+    if (!confirmingNewFile) return;
+    const timer = window.setTimeout(() => setConfirmingNewFile(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, [confirmingNewFile]);
+
+  useEffect(() => {
+    if (parts.length === 0) setConfirmingNewFile(false);
+  }, [parts.length]);
 
   const orderedParts = [...parts].sort((a, b) => a.order - b.order);
   const selectedPart = parts.find((p) => p.id === selectedPartId) ?? null;
@@ -223,19 +234,41 @@ export function InspectorPanel({
             <Upload className="w-4 h-4" />
             Import file
           </button>
-          <button
-            type="button"
-            disabled={parts.length === 0 || isOptimizing}
-            onClick={() => {
-              if (window.confirm('Start a new file and clear the bed? You can undo this action.')) {
-                onClearAll();
-              }
-            }}
-            className="inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:text-slate-400 disabled:border-slate-200 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-1"
-          >
-            <Trash2 className="w-4 h-4" />
-            New file
-          </button>
+          {confirmingNewFile ? (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  onClearAll();
+                  setConfirmingNewFile(false);
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-2.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors shadow-xs"
+                title="Confirm clearing the bed and starting a new file"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                Clear bed?
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingNewFile(false)}
+                className="px-2 py-2.5 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
+                title="Cancel"
+                aria-label="Cancel clear bed"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={parts.length === 0 || isOptimizing}
+              onClick={() => setConfirmingNewFile(true)}
+              className="inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:text-slate-400 disabled:border-slate-200 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-1"
+            >
+              <Trash2 className="w-4 h-4" />
+              New file
+            </button>
+          )}
           <input
             ref={fileInputRef}
             type="file"

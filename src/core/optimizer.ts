@@ -1441,7 +1441,7 @@ export function computeToolpath(
           ]),
         );
     for (const k of kCandidates) {
-      const travelLength = runSplitPassWithK(k, false, allowDetours);
+      const travelLength = runSplitPassWithK(k, false, false);
       if (travelLength < bestKScore) {
         bestKScore = travelLength;
         bestK = k;
@@ -1962,48 +1962,69 @@ function packUnlockedParts(
 
         if (placed.length < 12) {
           const alignedPositions = new Map<string, Point2D>();
-          const shifts: Point2D[] = [{ x: 0, y: 0 }];
-          const offsets = Array.from(new Set([Math.max(1, gap - 4), Math.max(1, gap - 2), gap, gap + 2]));
-          for (const offset of offsets) {
-            shifts.push(
-              { x: offset, y: 0 },
-              { x: -offset, y: 0 },
-              { x: 0, y: offset },
-              { x: 0, y: -offset },
-              { x: offset, y: offset },
-              { x: offset, y: -offset },
-              { x: -offset, y: offset },
-              { x: -offset, y: -offset },
-            );
-          }
+          const shifts: Point2D[] = [
+            { x: gap, y: 0 },
+            { x: -gap, y: 0 },
+            { x: 0, y: gap },
+            { x: 0, y: -gap },
+            { x: 0, y: 0 },
+          ];
+
+          // Sample prominent boundary vertices (extrema + sharp corners)
+          const pickFeatures = (pts: Point2D[], corners: { index: number }[] = []) => {
+            const feats: Point2D[] = [];
+            let iMinX = 0, iMaxX = 0, iMinY = 0, iMaxY = 0;
+            for (let i = 1; i < pts.length; i++) {
+              if (pts[i].x < pts[iMinX].x) iMinX = i;
+              if (pts[i].x > pts[iMaxX].x) iMaxX = i;
+              if (pts[i].y < pts[iMinY].y) iMinY = i;
+              if (pts[i].y > pts[iMaxY].y) iMaxY = i;
+            }
+            const idxs = new Set<number>([iMinX, iMaxX, iMinY, iMaxY]);
+            for (const c of corners) {
+              if (c.index < pts.length) idxs.add(c.index);
+            }
+            for (const idx of idxs) feats.push(pts[idx]);
+            return feats;
+          };
+
+          const candFeatures = pickFeatures(zeroFastPts, p.corners);
           for (const other of placed) {
-            for (const candidatePoint of zeroFastPts) {
-              for (const occupiedPoint of other.fastPts) {
+            const otherFeatures = pickFeatures(other.fastPts);
+            for (const candidatePoint of candFeatures) {
+              for (const occupiedPoint of otherFeatures) {
                 const baseX = occupiedPoint.x - candidatePoint.x;
                 const baseY = occupiedPoint.y - candidatePoint.y;
                 for (const shift of shifts) {
                   const x = baseX + shift.x;
                   const y = baseY + shift.y;
-                  const key = `${x.toFixed(1)},${y.toFixed(1)}`;
-                  alignedPositions.set(key, { x, y });
+                  if (x < minCenterX || x > maxCenterX || y < minCenterY || y > maxCenterY) continue;
+                  if (hasBestCandidate && zeroBb.maxX + x >= bestRightmost - 0.1) continue;
+                  const key = `${Math.round(x)},${Math.round(y)}`;
+                  if (!alignedPositions.has(key)) {
+                    alignedPositions.set(key, { x, y });
+                  }
                 }
               }
             }
           }
-          const sortedAlignedPositions = Array.from(alignedPositions.values()).sort((a, b) => {
-            const aRightmost = Math.max(usedMaxX, zeroBb.maxX + a.x);
-            const bRightmost = Math.max(usedMaxX, zeroBb.maxX + b.x);
-            const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a.y);
-            const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b.y);
-            return (
-              aRightmost - bRightmost ||
-              bTopmost - aTopmost ||
-              a.y - b.y ||
-              a.x - b.x
-            );
-          });
-          for (const candidate of sortedAlignedPositions) {
-            if (tryCandidate(candidate.x, candidate.y)) foundForAngle = true;
+
+          if (alignedPositions.size > 0) {
+            const sortedAlignedPositions = Array.from(alignedPositions.values()).sort((a, b) => {
+              const aRightmost = Math.max(usedMaxX, zeroBb.maxX + a.x);
+              const bRightmost = Math.max(usedMaxX, zeroBb.maxX + b.x);
+              const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a.y);
+              const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b.y);
+              return (
+                aRightmost - bRightmost ||
+                bTopmost - aTopmost ||
+                a.y - b.y ||
+                a.x - b.x
+              );
+            });
+            for (const candidate of sortedAlignedPositions) {
+              if (tryCandidate(candidate.x, candidate.y)) foundForAngle = true;
+            }
           }
         }
 
@@ -2037,7 +2058,11 @@ function packUnlockedParts(
 }
 
 /** Nearest-neighbor + 2-opt swap ordering across part sequence */
-function optimizeSequenceOrder(parts: PartContour[], settings: MachineSettings): PartContour[] {
+function optimizeSequenceOrder(
+  parts: PartContour[],
+  settings: MachineSettings,
+  refineWithExact = true,
+): PartContour[] {
   if (parts.length <= 1) return parts.map((p, i) => ({ ...p, order: i }));
 
   const remaining = [...parts];
@@ -2119,6 +2144,11 @@ function optimizeSequenceOrder(parts: PartContour[], settings: MachineSettings):
   }
 
   const withOrder = (seq: PartContour[]) => seq.map((part, index) => ({ ...part, order: index }));
+
+  if (!refineWithExact || bestSeq.every((part, idx) => part.id === ordered[idx].id)) {
+    return withOrder(bestSeq);
+  }
+
   const exactCostCache = new Map<string, number>();
   const scoreOrderExact = (seq: PartContour[]) => {
     const key = seq.map((part) => part.id).join('|');
@@ -2129,59 +2159,9 @@ function optimizeSequenceOrder(parts: PartContour[], settings: MachineSettings):
     return cost;
   };
 
-  let bestExactSeq = ordered;
-  let bestExactCost = scoreOrderExact(ordered);
-  const fastOptimizedCost = scoreOrderExact(bestSeq);
-  if (fastOptimizedCost + 0.5 < bestExactCost) {
-    bestExactSeq = bestSeq;
-    bestExactCost = fastOptimizedCost;
-  }
-
-  const refinePasses = 1;
-  const realRouteCandidates = parts.length <= 8 ? 3 : 2;
-  for (let pass = 0; pass < refinePasses; pass++) {
-    const candidateByOrder = new Map<string, { sequence: PartContour[]; fastCost: number }>();
-    const addCandidate = (sequence: PartContour[]) => {
-      const key = sequence.map((part) => part.id).join('|');
-      if (candidateByOrder.has(key)) return;
-      candidateByOrder.set(key, { sequence, fastCost: scoreOrderFast(sequence) });
-    };
-
-    for (let i = 0; i < bestExactSeq.length - 1; i++) {
-      for (let j = i + 1; j < bestExactSeq.length; j++) {
-        addCandidate([
-          ...bestExactSeq.slice(0, i),
-          ...bestExactSeq.slice(i, j + 1).reverse(),
-          ...bestExactSeq.slice(j + 1),
-        ]);
-      }
-    }
-    for (let from = 0; from < bestExactSeq.length; from++) {
-      const withoutPart = bestExactSeq.filter((_, index) => index !== from);
-      for (let to = 0; to < bestExactSeq.length; to++) {
-        if (to === from) continue;
-        const sequence = [...withoutPart];
-        sequence.splice(to, 0, bestExactSeq[from]);
-        addCandidate(sequence);
-      }
-    }
-    const candidates = [...candidateByOrder.values()].sort((a, b) => a.fastCost - b.fastCost);
-
-    let improvedExactCost = bestExactCost;
-    let improvedExactSeq = bestExactSeq;
-    for (const candidate of candidates.slice(0, realRouteCandidates)) {
-      const cost = scoreOrderExact(candidate.sequence);
-      if (cost + 0.5 < improvedExactCost) {
-        improvedExactCost = cost;
-        improvedExactSeq = candidate.sequence;
-      }
-    }
-    if (improvedExactSeq === bestExactSeq) break;
-    bestExactSeq = improvedExactSeq;
-    bestExactCost = improvedExactCost;
-  }
-
-  return withOrder(bestExactSeq);
+  const nnCost = scoreOrderExact(ordered);
+  const optCost = scoreOrderExact(bestSeq);
+  return optCost < nnCost ? withOrder(bestSeq) : withOrder(ordered);
 }
 
 /** Rotate unlocked parts in-place to align sharp entry corners straight toward incoming/outgoing bridge vectors */
@@ -2374,7 +2354,7 @@ export function autoOptimizeParts(
         .map((part, order) => ({ ...part, transform: { ...part.transform }, order }));
     }
     const p = packUnlockedParts(parts, varSettings);
-    const ro = optimizeSequenceOrder(p, varSettings);
+    const ro = optimizeSequenceOrder(p, varSettings, false);
     const rotated = refinePartRotationsForBridges(ro, varSettings);
     const changed = rotated.some(
       (part, i) =>
@@ -2382,7 +2362,7 @@ export function autoOptimizeParts(
         part.transform.flipX !== ro[i].transform.flipX,
     );
     if (!changed) return ro;
-    const rf = optimizeSequenceOrder(rotated, varSettings);
+    const rf = optimizeSequenceOrder(rotated, varSettings, true);
     const roTp = computeToolpath(ro, varSettings);
     const rfTp = computeToolpath(rf, varSettings);
     return toolpathRoutingCost(roTp) + 1 < toolpathRoutingCost(rfTp) ? ro : rf;
@@ -2411,17 +2391,6 @@ export function autoOptimizeParts(
     if (toolpathRoutingCost(unmirroredTp) + 1 < toolpathRoutingCost(afterTp)) {
       finalParts = unmirroredCandidate;
       afterTp = unmirroredTp;
-    }
-    if (
-      (settings.rotationMode === 'free' || settings.rotationMode === 'step15') &&
-      unmirroredCandidate.some((p) => !p.locked && Math.round(p.transform.rotationDeg) % 90 !== 0)
-    ) {
-      const orthoUnmirrored = optimizeVariant({ ...settings, rotationMode: 'step90', allowMirroring: false });
-      const orthoUnmirroredTp = computeToolpath(orthoUnmirrored, settings);
-      if (toolpathRoutingCost(orthoUnmirroredTp) + 1 < toolpathRoutingCost(afterTp)) {
-        finalParts = orthoUnmirrored;
-        afterTp = orthoUnmirroredTp;
-      }
     }
   }
 

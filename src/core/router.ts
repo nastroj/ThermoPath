@@ -36,7 +36,7 @@ function buildOffsetWaypoints(
   const windingSign = signedArea2 >= 0 ? 1 : -1;
 
   // Reduce dense rounded curves so visibility-graph Dijkstra stays fast even on mobile
-  const maxNodes = 48;
+  const maxNodes = 14;
   const step = n > maxNodes ? Math.ceil(n / maxNodes) : 1;
   const out: Point2D[] = [];
 
@@ -234,11 +234,10 @@ export function routeSafeBridge(
     return { points: [start, end], detoured: false };
   }
 
-  // Prefer the shortest route; increase the stand-off only when a tighter route fails.
+  // Prefer the standard safe clearance stand-off, with tighter fallback only if needed.
   const safePad = Math.max(3, Math.min(10, clearanceMm * 0.45));
 
-  // Collect obstacle-hugging candidate waypoints that sit cleanly outside all parts
-  for (const pad of [0.6, 1.5, safePad]) {
+  for (const pad of [safePad, 1.5]) {
     const nodes: Point2D[] = [
       start,
       end,
