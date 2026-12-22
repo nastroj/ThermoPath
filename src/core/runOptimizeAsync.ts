@@ -83,15 +83,15 @@ export async function runOptimizeAsync(
     return runOnMainThreadDeferred(parts, settings);
   }
 
-  try {
-    return await new Promise<OptimizeResult>((resolve, reject) => {
-      const id = nextJobId++;
-      pendingJobs.set(id, { resolve, reject });
-      const payload: OptimizeWorkerRequest = { id, parts, settings };
+  return new Promise<OptimizeResult>((resolve, reject) => {
+    const id = nextJobId++;
+    pendingJobs.set(id, { resolve, reject });
+    const payload: OptimizeWorkerRequest = { id, parts, settings };
+    try {
       worker.postMessage(payload);
-    });
-  } catch {
-    // Graceful fallback if the browser worker throws before executing
-    return runOnMainThreadDeferred(parts, settings);
-  }
+    } catch (err) {
+      pendingJobs.delete(id);
+      reject(err instanceof Error ? err : new Error('Could not start optimization worker.'));
+    }
+  });
 }

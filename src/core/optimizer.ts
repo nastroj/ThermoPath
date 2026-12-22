@@ -1,6 +1,7 @@
 import type {
   BoundingBox,
   BridgeCrossingIssue,
+  CutPathClearanceIssue,
   ComputedToolpath,
   EntryCornerStatus,
   MachineSettings,
@@ -23,6 +24,7 @@ import {
   isPolygonInBed,
   normalizeAngleDeg,
   normalizeVec,
+  pointToSegmentDist,
   polygonsOverlapOrTooClose,
   polygonPerimeter,
   polylineLength,
@@ -32,6 +34,170 @@ import {
   bboxesOverlap,
 } from './geometry';
 import { routeSafeBridge, type ObstaclePoly } from './router';
+
+const MIN_CUT_PATH_CLEARANCE_MM = 2;
+
+interface CutPathEdge {
+  segmentIndex: number;
+  segment: ToolpathSegment;
+  start: Point2D;
+  end: Point2D;
+}
+
+function cutPathEdgeDistance(a: CutPathEdge, b: CutPathEdge): number {
+  if (segmentsIntersect(a.start, a.end, b.start, b.end)) return 0;
+  return Math.min(
+    pointToSegmentDist(a.start, b.start, b.end),
+    pointToSegmentDist(a.end, b.start, b.end),
+    pointToSegmentDist(b.start, a.start, a.end),
+    pointToSegmentDist(b.end, a.start, a.end),
+  );
+}
+
+function sharesEndpoint(a: CutPathEdge, b: CutPathEdge): boolean {
+  const same = (p: Point2D, q: Point2D) => dist(p, q) < 1e-3;
+  return (
+    same(a.start, b.start) ||
+    same(a.start, b.end) ||
+    same(a.end, b.start) ||
+    same(a.end, b.end)
+  );
+}
+
+function overlapsBeyondEndpoint(a: CutPathEdge, b: CutPathEdge): boolean {
+  const aLength = dist(a.start, a.end);
+  const bLength = dist(b.start, b.end);
+  if (aLength < 1e-6 || bLength < 1e-6) return false;
+
+  const aDir = { x: (a.end.x - a.start.x) / aLength, y: (a.end.y - a.start.y) / aLength };
+  const bDir = { x: (b.end.x - b.start.x) / bLength, y: (b.end.y - b.start.y) / bLength };
+  if (Math.abs(aDir.x * bDir.y - aDir.y * bDir.x) > 1e-4) return false;
+
+  const offset = { x: b.start.x - a.start.x, y: b.start.y - a.start.y };
+  if (Math.abs(offset.x * aDir.y - offset.y * aDir.x) > 1e-3) return false;
+
+  const bStart = offset.x * aDir.x + offset.y * aDir.y;
+  const bEnd = bStart + (b.end.x - b.start.x) * aDir.x + (b.end.y - b.start.y) * aDir.y;
+  const overlap = Math.min(aLength, Math.max(bStart, bEnd)) - Math.max(0, Math.min(bStart, bEnd));
+  return overlap > 1e-3;
+}
+
+function arePairedHoleSlits(
+  a: CutPathEdge,
+  b: CutPathEdge,
+  segments: ToolpathSegment[],
+): boolean {
+  if (
+    a.segment.kind !== 'slit' ||
+    b.segment.kind !== 'slit' ||
+    a.segment.partId !== b.segment.partId ||
+    Math.abs(a.segmentIndex - b.segmentIndex) !== 2
+  ) {
+    return false;
+  }
+  const holePerimeter = segments[Math.min(a.segmentIndex, b.segmentIndex) + 1];
+  return (
+    holePerimeter?.kind === 'perimeter' &&
+    holePerimeter.partId === a.segment.partId &&
+    dist(a.start, b.end) < 1e-3 &&
+    dist(a.end, b.start) < 1e-3
+  );
+}
+
+function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanceIssue[] {
+  const gridCellMm = 8;
+  const sampleSpacingMm = 4;
+  const maxIssues = 100;
+  const edges: CutPathEdge[] = [];
+  const edgeGrid = new Map<string, number[]>();
+  const issues = new Map<string, CutPathClearanceIssue>();
+
+  const cellKey = (x: number, y: number) => `${x},${y}`;
+  const visitSamples = (edge: CutPathEdge, visit: (point: Point2D) => void) => {
+    const length = dist(edge.start, edge.end);
+    const steps = Math.max(1, Math.ceil(length / sampleSpacingMm));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      visit({
+        x: edge.start.x + (edge.end.x - edge.start.x) * t,
+        y: edge.start.y + (edge.end.y - edge.start.y) * t,
+      });
+    }
+  };
+
+  for (let segmentIndex = 0; segmentIndex < toolpath.segments.length; segmentIndex++) {
+    const segment = toolpath.segments[segmentIndex];
+    if (segment.kind !== 'perimeter' && segment.kind !== 'slit') continue;
+
+    for (let pointIndex = 0; pointIndex + 1 < segment.points.length; pointIndex++) {
+      if (issues.size >= maxIssues) break;
+      const edge: CutPathEdge = {
+        segmentIndex,
+        segment,
+        start: segment.points[pointIndex],
+        end: segment.points[pointIndex + 1],
+      };
+      const candidateIds = new Set<number>();
+
+      visitSamples(edge, (point) => {
+        const cellX = Math.floor(point.x / gridCellMm);
+        const cellY = Math.floor(point.y / gridCellMm);
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            for (const candidateId of edgeGrid.get(cellKey(cellX + dx, cellY + dy)) ?? []) {
+              candidateIds.add(candidateId);
+            }
+          }
+        }
+      });
+
+      for (const candidateId of candidateIds) {
+        const previous = edges[candidateId];
+        if (arePairedHoleSlits(edge, previous, toolpath.segments)) continue;
+
+        const connectedAtSamePart =
+          edge.segment.partId === previous.segment.partId &&
+          edge.segment.partId !== undefined &&
+          sharesEndpoint(edge, previous);
+        if (connectedAtSamePart && !overlapsBeyondEndpoint(edge, previous)) continue;
+
+        const clearanceMm = cutPathEdgeDistance(edge, previous);
+        if (clearanceMm >= MIN_CUT_PATH_CLEARANCE_MM - 1e-3) continue;
+
+        const key = `${previous.segmentIndex}:${segmentIndex}`;
+        const existingIssue = issues.get(key);
+        if (!existingIssue) {
+          issues.set(key, {
+            previousSegmentIndex: previous.segmentIndex,
+            segmentIndex,
+            previousPartName: previous.segment.partName,
+            partName: segment.partName,
+            clearanceMm,
+          });
+          if (issues.size >= maxIssues) break;
+        } else if (clearanceMm < existingIssue.clearanceMm) {
+          issues.set(key, { ...existingIssue, clearanceMm });
+        }
+      }
+
+      const edgeId = edges.push(edge) - 1;
+      const occupiedCells = new Set<string>();
+      visitSamples(edge, (point) => {
+        const cellX = Math.floor(point.x / gridCellMm);
+        const cellY = Math.floor(point.y / gridCellMm);
+        const key = cellKey(cellX, cellY);
+        if (occupiedCells.has(key)) return;
+        occupiedCells.add(key);
+        const cellEdges = edgeGrid.get(key) ?? [];
+        cellEdges.push(edgeId);
+        edgeGrid.set(key, cellEdges);
+      });
+    }
+    if (issues.size >= maxIssues) break;
+  }
+
+  return [...issues.values()];
+}
 
 export function getStartAnchor(
   _edge: StartEdge,
@@ -98,9 +264,10 @@ function chooseBestSingleCorner(
       (pt.x - prevV.x) * (nextV.y - pt.y) - (pt.y - prevV.y) * (nextV.x - pt.x);
     const windingSign = part.transform.flipX !== part.transform.flipY ? -1 : 1;
     const isConcave = cross * windingSign < -1e-2;
-    const sharpBonus = c.isSharp ? (isConcave ? 45 : -45) : 80;
-    const alignPenalty = (1 - alignPrev) * 35 + (nextPt ? (1 - alignNext) * 20 : 0);
-    const score = dPrev + dNext * 0.75 + sharpBonus + alignPenalty;
+    const sharpTieBreak = c.isSharp ? 0 : 0.5;
+    const concaveTieBreak = isConcave ? 0.5 : 0;
+    const alignmentTieBreak = (1 - alignPrev) * 0.25 + (nextPt ? (1 - alignNext) * 0.1 : 0);
+    const score = dPrev + dNext * 0.15 + sharpTieBreak + concaveTieBreak + alignmentTieBreak;
 
     if (score < bestScore) {
       bestScore = score;
@@ -277,14 +444,6 @@ function chooseBestHoleFirstEntry(
     }
   }
 
-  let minValidWallDist = Infinity;
-  for (const c of candidates) {
-    if (!c.blocked && c.wallDist < minValidWallDist) {
-      minValidWallDist = c.wallDist;
-    }
-  }
-  if (!Number.isFinite(minValidWallDist)) minValidWallDist = 0;
-
   let best = candidates[0];
   let bestScore = Infinity;
 
@@ -292,25 +451,20 @@ function chooseBestHoleFirstEntry(
     const dPrev = dist(prevPt, c.pt);
     const dNext = nextPt ? dist(c.pt, nextPt) : 0;
 
-    // Primary priority: shortest possible through-material slit into the hole!
-    // Excess slit beyond minValidWallDist is heavily penalized so we never slice across thick
-    // sections (like the top peak of Letter A) when a short inner-corner wall exists.
-    const excessWall = Math.max(0, c.wallDist - minValidWallDist);
-    const slitPenalty = excessWall * 18;
-
-    // Gentle sharp-corner tie-breaker (both convex and concave corners hide dwell marks)
-    const sharpTieBreak = part.corners.length > 0 && c.isSharp ? -14 : 0;
+    // Count the complete in-and-out slit together with travel to and from this entry.
+    const slitLength = c.wallDist * 2;
+    const sharpTieBreak = part.corners.length > 0 && c.isSharp ? -0.25 : 0;
 
     const toPrev = normalizeVec({ x: prevPt.x - c.pt.x, y: prevPt.y - c.pt.y });
     const alignPrev = toPrev.x * c.outDir.x + toPrev.y * c.outDir.y;
     const alignPenalty = (1 - alignPrev) * 16;
 
     const score =
-      slitPenalty +
+      slitLength +
       dPrev +
-      dNext * 0.65 +
+      dNext * 0.15 +
       sharpTieBreak +
-      alignPenalty +
+      alignPenalty * 0.1 +
       (c.blocked ? 5000 : 0);
 
     if (score < bestScore) {
@@ -360,7 +514,7 @@ function chooseSplitCorners(
       const outDir = transformDirection(c.outwardNormal, part.transform);
       const toPrev = normalizeVec({ x: prevPt.x - pt.x, y: prevPt.y - pt.y });
       const align = toPrev.x * outDir.x + toPrev.y * outDir.y;
-      const score = dist(prevPt, pt) + (1 - align) * 40 + (c.isSharp ? -40 : 60);
+      const score = dist(prevPt, pt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5);
       if (score < bestIn) {
         bestIn = score;
         entryIdx = c.index;
@@ -380,7 +534,7 @@ function chooseSplitCorners(
       const outDir = transformDirection(c.outwardNormal, part.transform);
       const toNext = normalizeVec({ x: nextPt.x - pt.x, y: nextPt.y - pt.y });
       const align = toNext.x * outDir.x + toNext.y * outDir.y;
-      const score = dist(pt, nextPt) + (1 - align) * 40 + (c.isSharp ? -35 : 50);
+      const score = dist(pt, nextPt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5);
       if (score < bestOut) {
         bestOut = score;
         exitIdx = c.index;
@@ -673,6 +827,7 @@ export function computeToolpath(
       partReports: [],
       sharpEntryCount: 0,
       detourCount: 0,
+      unroutedTravelCount: 0,
       totalParts: 0,
       holeCount: 0,
       estimatedTimeSec: 0,
@@ -682,6 +837,7 @@ export function computeToolpath(
   const worldMap = new Map<string, Point2D[]>();
   const holesMap = new Map<string, Point2D[][]>();
   const centerMap = new Map<string, Point2D>();
+  const partMap = new Map(ordered.map((part) => [part.id, part]));
   const obstacles: ObstaclePoly[] = [];
   let holeCount = 0;
   for (const p of ordered) {
@@ -696,6 +852,8 @@ export function computeToolpath(
 
   const segments: ToolpathSegment[] = [];
   const partReports: PartPathReport[] = [];
+  let unroutedTravelCount = 0;
+  let pathBlocked = false;
 
   let cursor = getStartAnchor(
     settings.startEdge,
@@ -712,7 +870,7 @@ export function computeToolpath(
     part?: PartContour,
     detoured = false,
   ) => {
-    if (pts.length < 2) return;
+    if (pathBlocked || pts.length < 2) return;
     const len = polylineLength(pts);
     if (len < 1e-4) return;
     segments.push({
@@ -729,7 +887,7 @@ export function computeToolpath(
     cursor = { ...pts[pts.length - 1] };
   };
 
-  const bridgeCache = new Map<string, { points: Point2D[]; detoured: boolean }>();
+  const bridgeCache = new Map<string, { points: Point2D[] | null; detoured: boolean }>();
   const getCachedBridge = (fromPt: Point2D, toPt: Point2D) => {
     const key = `${fromPt.x.toFixed(1)},${fromPt.y.toFixed(1)}->${toPt.x.toFixed(1)},${toPt.y.toFixed(1)}`;
     let hit = bridgeCache.get(key);
@@ -747,18 +905,49 @@ export function computeToolpath(
     return hit;
   };
 
+  const getCustomTravelWaypoints = (fromPartId: string | undefined, toPartId: string) =>
+    fromPartId ? partMap.get(fromPartId)?.customTravelRoutes?.[toPartId] ?? [] : [];
+
   const pushTravelSegment = (
     kind: 'lead_in' | 'bridge' | 'return',
     target: Point2D,
     part?: PartContour,
-  ) => {
-    if (dist(cursor, target) < 1e-4) return;
+    customWaypoints: Point2D[] = [],
+  ): boolean => {
+    if (pathBlocked) return false;
+    if (dist(cursor, target) < 1e-4 && customWaypoints.length === 0) return true;
     if (allowDetours) {
-      const routed = getCachedBridge(cursor, target);
-      pushSegment(kind, routed.points, part, routed.detoured);
+      const routePoints = [{ ...cursor }];
+      const destinations = [...customWaypoints, target];
+      let routeCursor = cursor;
+      let detoured = false;
+      for (const destination of destinations) {
+        if (dist(routeCursor, destination) < 1e-4) continue;
+        const routed = getCachedBridge(routeCursor, destination);
+        if (!routed.points) {
+          unroutedTravelCount++;
+          pathBlocked = true;
+          segments.push({
+            kind,
+            points: [],
+            lengthMm: 0,
+            startDistMm: totalDist,
+            endDistMm: totalDist,
+            partId: part?.id,
+            partName: part?.name,
+            blocked: true,
+          });
+          return false;
+        }
+        routePoints.push(...routed.points.slice(1));
+        routeCursor = destination;
+        detoured ||= routed.detoured;
+      }
+      pushSegment(kind, routePoints, part, detoured);
     } else {
-      pushSegment(kind, [cursor, target], part, false);
+      pushSegment(kind, [cursor, ...customWaypoints, target], part, false);
     }
+    return true;
   };
 
   /** Emit a complete 1-point part (shortest-slit hole-first for 1 hole, single sharp corner otherwise) */
@@ -767,7 +956,9 @@ export function computeToolpath(
     orderIdx: number,
     nextTarget: Point2D | null,
     isFirst: boolean,
+    previousPartId?: string,
   ) => {
+    if (pathBlocked) return;
     const wPts = worldMap.get(part.id)!;
     const wHoles = holesMap.get(part.id)!;
 
@@ -784,7 +975,16 @@ export function computeToolpath(
       const hole = wHoles[0];
       const holeEntry = hole[holeVertexIdx];
 
-      pushTravelSegment(isFirst ? 'lead_in' : 'bridge', entryPt, part);
+      if (
+        !pushTravelSegment(
+          isFirst ? 'lead_in' : 'bridge',
+          entryPt,
+          part,
+          getCustomTravelWaypoints(previousPartId, part.id),
+        )
+      ) {
+        return;
+      }
 
       // 1. Cut straight inside to the hole via the shortest material slit
       pushSegment('slit', [entryPt, holeEntry], part);
@@ -831,7 +1031,16 @@ export function computeToolpath(
     const ch = chooseBestSingleCorner(part, wPts, cursor, nextTarget, settings.respectPinnedCorners);
     const entryPt = wPts[ch.entryIdx];
 
-    pushTravelSegment(isFirst ? 'lead_in' : 'bridge', entryPt, part);
+    if (
+      !pushTravelSegment(
+        isFirst ? 'lead_in' : 'bridge',
+        entryPt,
+        part,
+        getCustomTravelWaypoints(previousPartId, part.id),
+      )
+    ) {
+      return;
+    }
 
     // Reorder closed loop starting and ending at entry corner
     const n = wPts.length;
@@ -876,8 +1085,8 @@ export function computeToolpath(
 
   if (settings.cutStrategy === 'split_pass' && ordered.length >= 1) {
     // Hybrid loop-aware Shortest Path pass:
-    // - Pick the optimal prefix length `k` (0..n-1) of "stem" parts to split using real
-    //   corner-to-corner travel (including detours & burn-mark preference on holed parts):
+    // - Pick the optimal prefix length `k` (0..n) of "stem" parts to split by routed
+    //   travel distance, including detours and the return-to-start leg:
     //   * Forward pass cuts the outer/right half (vertical strip) or top half (horizontal row)
     //     of each stem part `0..k-1`.
     //   * Remaining parts `k..n-1` are cut completely in ONE point (no extra burn marks on
@@ -904,12 +1113,14 @@ export function computeToolpath(
 
       let localTravel = 0;
       let localCursor = { ...trueStartPoint };
+      let localRouteFailed = false;
       const localEmit = (
         kind: ToolpathSegment['kind'],
         pts: Point2D[],
         part?: PartContour,
         detoured = false,
       ) => {
+        if (localRouteFailed || (emitToOutput && pathBlocked)) return;
         if (emitToOutput) {
           pushSegment(kind, pts, part, detoured);
           localCursor = cursor;
@@ -923,13 +1134,46 @@ export function computeToolpath(
         }
       };
 
-      const localTravelTo = (kind: 'lead_in' | 'bridge' | 'return', target: Point2D, part?: PartContour) => {
-        if (dist(localCursor, target) < 1e-4) return;
+      const localTravelTo = (
+        kind: 'lead_in' | 'bridge' | 'return',
+        target: Point2D,
+        part?: PartContour,
+        customWaypoints: Point2D[] = [],
+      ) => {
+        if (localRouteFailed || (dist(localCursor, target) < 1e-4 && customWaypoints.length === 0)) return;
         if (withDetours) {
-          const routed = getCachedBridge(localCursor, target);
-          localEmit(kind, routed.points, part, routed.detoured);
+          const routePoints = [{ ...localCursor }];
+          const destinations = [...customWaypoints, target];
+          let routeCursor = localCursor;
+          let detoured = false;
+          for (const destination of destinations) {
+            if (dist(routeCursor, destination) < 1e-4) continue;
+            const routed = getCachedBridge(routeCursor, destination);
+            if (!routed.points) {
+              localRouteFailed = true;
+              if (emitToOutput) {
+                unroutedTravelCount++;
+                pathBlocked = true;
+                segments.push({
+                  kind,
+                  points: [],
+                  lengthMm: 0,
+                  startDistMm: totalDist,
+                  endDistMm: totalDist,
+                  partId: part?.id,
+                  partName: part?.name,
+                  blocked: true,
+                });
+              }
+              return;
+            }
+            routePoints.push(...routed.points.slice(1));
+            routeCursor = destination;
+            detoured ||= routed.detoured;
+          }
+          localEmit(kind, routePoints, part, detoured);
         } else {
-          localEmit(kind, [localCursor, target], part, false);
+          localEmit(kind, [localCursor, ...customWaypoints, target], part, false);
         }
       };
 
@@ -955,7 +1199,13 @@ export function computeToolpath(
         choices.push(ch);
 
         const entryPt = wPts[ch.entryIdx];
-        localTravelTo(i === 0 ? 'lead_in' : 'bridge', entryPt, part);
+        localTravelTo(
+          i === 0 ? 'lead_in' : 'bridge',
+          entryPt,
+          part,
+          getCustomTravelWaypoints(i > 0 ? ordered[i - 1].id : undefined, part.id),
+        );
+        if (localRouteFailed) break;
 
         if (ch.entryIdx === ch.exitIdx) {
           const np = wPts.length;
@@ -1061,17 +1311,18 @@ export function computeToolpath(
 
       // 2. Complete 1-point loop for remaining parts (stemCount .. n - 1)
       for (let i = stemCount; i < n; i++) {
+        if (localRouteFailed) break;
         const part = ordered[i];
         const nextTarget =
           i < n - 1
             ? centerMap.get(ordered[i + 1].id)!
-            : stemCount > 0
+            : stemCount > 0 && choices[stemCount - 1]
               ? worldMap.get(ordered[stemCount - 1].id)![choices[stemCount - 1].exitIdx]
               : settings.returnToStart
                 ? trueStartPoint
                 : null;
         if (emitToOutput) {
-          emitCompleteSinglePart(part, i, nextTarget, i === 0);
+          emitCompleteSinglePart(part, i, nextTarget, i === 0, i > 0 ? ordered[i - 1].id : undefined);
           localCursor = cursor;
         } else {
           const wPts = worldMap.get(part.id)!;
@@ -1086,12 +1337,24 @@ export function computeToolpath(
               settings.respectPinnedCorners,
             );
             const pt = customOuterPt ?? wPts[ch.entryIdx];
-            localTravelTo(i === 0 ? 'lead_in' : 'bridge', pt, part);
+            localTravelTo(
+              i === 0 ? 'lead_in' : 'bridge',
+              pt,
+              part,
+              getCustomTravelWaypoints(i > 0 ? ordered[i - 1].id : undefined, part.id),
+            );
+            if (localRouteFailed) break;
             localCursor = { ...pt };
           } else {
             const ch = chooseBestSingleCorner(part, wPts, localCursor, nextTarget, settings.respectPinnedCorners);
             const pt = wPts[ch.entryIdx];
-            localTravelTo(i === 0 ? 'lead_in' : 'bridge', pt, part);
+            localTravelTo(
+              i === 0 ? 'lead_in' : 'bridge',
+              pt,
+              part,
+              getCustomTravelWaypoints(i > 0 ? ordered[i - 1].id : undefined, part.id),
+            );
+            if (localRouteFailed) break;
             localCursor = { ...pt };
           }
         }
@@ -1099,6 +1362,7 @@ export function computeToolpath(
 
       // 3. Return pass along the split stem parts (stemCount - 1 .. 0)
       for (let i = stemCount - 1; i >= 0; i--) {
+        if (localRouteFailed) break;
         const ch = choices[i];
         if (ch.entryIdx === ch.exitIdx) {
           continue;
@@ -1109,7 +1373,19 @@ export function computeToolpath(
         const takeFwd = forwardDirs[i];
         const exitPt = wPts[ch.exitIdx];
 
-        localTravelTo('bridge', exitPt, part);
+        const previousPartId =
+          i === stemCount - 1
+            ? stemCount < n
+              ? ordered[stemCount].id
+              : undefined
+            : ordered[i + 1].id;
+        localTravelTo(
+          'bridge',
+          exitPt,
+          part,
+          getCustomTravelWaypoints(previousPartId, part.id),
+        );
+        if (localRouteFailed) break;
 
         const retIndices = sliceClosedArcIndices(wPts.length, ch.exitIdx, ch.entryIdx, takeFwd);
         const returnArc = retIndices.map((idx) => wPts[idx]);
@@ -1135,28 +1411,39 @@ export function computeToolpath(
         cursor = savedCursor;
       }
 
-      return localTravel;
+      return localRouteFailed ? Infinity : localTravel;
     };
 
-    // Pick best stemCount k using real routed travel; during fast straight-line scoring
-    // (allowDetours=false inside 2-opt/rotation sweeps) sample key split depths to stay snappy.
-    let bestK = Math.max(0, n - 1);
+    // All split depths cut the same perimeter length, so compare their complete travel,
+    // including the return to the start. Sample key depths during fast optimization sweeps.
+    let minPinnedStemCount = 0;
+    if (settings.respectPinnedCorners) {
+      ordered.forEach((part, index) => {
+        if (
+          part.pinnedExitCornerIndex !== null &&
+          part.pinnedExitCornerIndex < worldMap.get(part.id)!.length
+        ) {
+          minPinnedStemCount = Math.max(minPinnedStemCount, index + 1);
+        }
+      });
+    }
+
+    let bestK = Math.max(minPinnedStemCount, n - 1);
     let bestKScore = Infinity;
-    const kCandidates: number[] =
-      allowDetours || n <= 2
-        ? Array.from({ length: n + 1 }, (_, k) => k)
-        : Array.from(new Set([0, Math.floor(n / 2), n - 1, n]));
+    const kCandidates: number[] = allowDetours || n <= 2
+      ? Array.from({ length: n - minPinnedStemCount + 1 }, (_, offset) => minPinnedStemCount + offset)
+      : Array.from(
+          new Set([
+            minPinnedStemCount,
+            Math.max(minPinnedStemCount, Math.floor(n / 2)),
+            Math.max(minPinnedStemCount, n - 1),
+            n,
+          ]),
+        );
     for (const k of kCandidates) {
-      const travel = runSplitPassWithK(k, false, allowDetours);
-      // Prefer 1-point entry/exit on holed parts whenever splitting doesn't save meaningful travel
-      let burnPenalty = 0;
-      for (let i = 0; i < k; i++) {
-        const hasHoles = (holesMap.get(ordered[i].id)?.length ?? 0) > 0;
-        burnPenalty += hasHoles ? 45 : 10;
-      }
-      const score = travel + burnPenalty;
-      if (score < bestKScore) {
-        bestKScore = score;
+      const travelLength = runSplitPassWithK(k, false, allowDetours);
+      if (travelLength < bestKScore) {
+        bestKScore = travelLength;
         bestK = k;
       }
     }
@@ -1172,7 +1459,7 @@ export function computeToolpath(
           : settings.returnToStart
             ? trueStartPoint
             : null;
-      emitCompleteSinglePart(ordered[i], i, nextCenter, i === 0);
+      emitCompleteSinglePart(ordered[i], i, nextCenter, i === 0, i > 0 ? ordered[i - 1].id : undefined);
     }
   }
 
@@ -1232,6 +1519,7 @@ export function computeToolpath(
     partReports,
     sharpEntryCount,
     detourCount,
+    unroutedTravelCount,
     totalParts: ordered.length,
     holeCount,
     estimatedTimeSec: settings.feedRateMmPerSec > 0 ? run / settings.feedRateMmPerSec : 0,
@@ -1300,6 +1588,7 @@ export function validateLayoutAndToolpath(
     }
   });
 
+  const cutPathClearanceIssues = findCutPathClearanceIssues(toolpath);
   const smoothFallbackPartIds = toolpath.partReports
     .filter((r) => r.entryStatus === 'fallback_smooth' || r.entryStatus === 'pinned_smooth')
     .map((r) => r.partId);
@@ -1308,11 +1597,15 @@ export function validateLayoutAndToolpath(
     outOfBoundsPartIds,
     overlappingPairs,
     bridgeCrossings,
+    cutPathClearanceIssues,
+    unroutedTravelCount: toolpath.unroutedTravelCount,
     smoothFallbackPartIds,
     isValid:
       outOfBoundsPartIds.length === 0 &&
       overlappingPairs.length === 0 &&
-      bridgeCrossings.length === 0,
+      bridgeCrossings.length === 0 &&
+      cutPathClearanceIssues.length === 0 &&
+      toolpath.unroutedTravelCount === 0,
   };
 }
 
@@ -1352,6 +1645,13 @@ function countBridgeCrossingsFast(
   return count;
 }
 
+function toolpathRoutingCost(toolpath: ComputedToolpath): number {
+  return (
+    toolpath.totalLengthMm +
+    toolpath.unroutedTravelCount * 1_000_000_000
+  );
+}
+
 function getCandidateAngles(settings: MachineSettings, currentDeg: number): number[] {
   if (settings.rotationMode === 'locked') return [currentDeg];
   if (settings.rotationMode === 'step90') return [0, 90, 180, 270];
@@ -1378,9 +1678,9 @@ function rotationForCornerFacing(
 }
 
 /**
- * Tight bottom-left polygon nester with multi-angle interlocking & slide-to-contact compaction.
+ * Width-first polygon nester that preserves vertical spread for a wide usable remnant.
  * Uses simplified proxy polygons + translated bounding boxes for fast mobile-friendly sweeps,
- * followed by exact full-resolution compaction so final clearances are exact.
+ * followed by exact horizontal compaction so final clearances are exact.
  */
 function packUnlockedParts(
   parts: PartContour[],
@@ -1454,14 +1754,11 @@ function packUnlockedParts(
     ) {
       return null;
     }
-    const minPad = gap + 0.5;
     let movedPts: Point2D[] | null = null;
     for (const other of placed) {
-      if (!bboxesOverlap(bb, other.bb, minPad)) continue;
-      if (!movedPts) {
-        movedPts = zeroFastPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
-      }
-      if (polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb, minPad)) {
+      if (!bboxesOverlap(bb, other.bb, gap)) continue;
+      if (!movedPts) movedPts = zeroFastPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
+      if (polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb)) {
         return null;
       }
     }
@@ -1510,7 +1807,7 @@ function packUnlockedParts(
     return Array.from(set);
   };
 
-  // Slide a placed part gently left & down until it rests at exact `gap` clearance
+  // Compact horizontally without undoing the vertical spread that preserves sheet width.
   const compactTowardOrigin = (part: PartContour) => {
     for (const step of [12, 4, 1]) {
       let moved = true;
@@ -1518,11 +1815,7 @@ function packUnlockedParts(
       while (moved && guard < 20) {
         moved = false;
         guard++;
-        const tries: [number, number][] = [
-          [-step, 0],
-          [-step, -step],
-          [0, -step],
-        ];
+        const tries: [number, number][] = [[-step, 0]];
         for (const [dx, dy] of tries) {
           const testT: PartTransform = {
             ...part.transform,
@@ -1554,7 +1847,10 @@ function packUnlockedParts(
     let bestFlipX = p.transform.flipX;
     let bestX = margin;
     let bestY = margin;
-    let bestScore = Infinity;
+    let hasBestCandidate = false;
+    let bestRightmost = Infinity;
+    let bestTopmost = -Infinity;
+    let bestTieBreak = Infinity;
 
     for (const flipX of flipOptions) {
       for (const ang of angles) {
@@ -1572,8 +1868,8 @@ function packUnlockedParts(
         const searchMaxX = Math.min(maxCenterX, Math.max(minCenterX + 40, usedMaxX - zeroBb.minX + gap + 40));
         const searchMaxY = maxCenterY;
 
-        const stepX = Math.max(16, Math.min(28, zeroBb.width * 0.2));
-        const stepY = Math.max(16, Math.min(28, zeroBb.height * 0.2));
+        const stepX = Math.max(8, Math.min(16, zeroBb.width * 0.12));
+        const stepY = Math.max(8, Math.min(16, zeroBb.height * 0.12));
 
         const candidateYs: number[] = [];
         for (let cy = minCenterY; cy <= searchMaxY; cy += stepY) candidateYs.push(cy);
@@ -1582,6 +1878,30 @@ function packUnlockedParts(
         const candidateXs: number[] = [];
         for (let cx = minCenterX; cx <= searchMaxX; cx += stepX) candidateXs.push(cx);
         if (candidateXs[candidateXs.length - 1] !== searchMaxX) candidateXs.push(searchMaxX);
+
+        const addCandidate = (values: number[], value: number, min: number, max: number) => {
+          if (value < min || value > max) return;
+          if (!values.some((existing) => Math.abs(existing - value) < 0.1)) values.push(value);
+        };
+        for (const other of placed) {
+          addCandidate(candidateXs, other.bb.maxX + gap - zeroBb.minX, minCenterX, maxCenterX);
+          addCandidate(candidateXs, other.bb.minX - gap - zeroBb.maxX, minCenterX, maxCenterX);
+          addCandidate(candidateXs, other.bb.minX - zeroBb.minX, minCenterX, maxCenterX);
+          addCandidate(candidateXs, other.bb.maxX - zeroBb.maxX, minCenterX, maxCenterX);
+        }
+
+        for (const other of placed) {
+          addCandidate(candidateYs, other.bb.maxY + gap - zeroBb.minY, minCenterY, maxCenterY);
+          addCandidate(candidateYs, other.bb.minY - gap - zeroBb.maxY, minCenterY, maxCenterY);
+          addCandidate(candidateYs, other.bb.minY - zeroBb.minY, minCenterY, maxCenterY);
+          addCandidate(candidateYs, other.bb.maxY - zeroBb.maxY, minCenterY, maxCenterY);
+        }
+        candidateXs.sort((a, b) => a - b);
+        candidateYs.sort((a, b) => {
+          const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a);
+          const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b);
+          return bTopmost - aTopmost || a - b;
+        });
 
         const bedPad = margin - 0.5;
         const tryCandidate = (cx: number, cy: number): boolean => {
@@ -1598,18 +1918,22 @@ function packUnlockedParts(
             return false;
           }
           const newMaxX = Math.max(usedMaxX, bbMaxX);
-          // Left-column strip objective: aggressively minimize rightmost X so the leftover
-          // Styrodur rectangle on the right is as wide and clean as possible!
-          const score =
-            newMaxX * 4.0 +
-            bbMaxX * 1.2 +
-            bbMinX * 0.75 +
-            bbMinY * 0.22 +
-            bbMaxY * 0.05;
-
-          // Branch-and-bound prune: require a meaningful improvement before mirroring flipX
+          const newMaxY = Math.max(usedMaxY, bbMaxY);
+          // Prioritize the remaining sheet width, then use as much of its height as possible.
           const flipMargin = flipX !== p.transform.flipX ? 0.5 : 0;
-          if (score + flipMargin >= bestScore) return false;
+          const tieBreak = bbMinY * 0.25 + bbMinX * 0.25 + flipMargin;
+          if (hasBestCandidate) {
+            const narrower = bbMaxX < bestRightmost - 0.1;
+            const sameWidth = Math.abs(bbMaxX - bestRightmost) <= 0.1;
+            const taller = bbMaxY > bestTopmost + 0.1;
+            const sameHeight = Math.abs(bbMaxY - bestTopmost) <= 0.1;
+            if (
+              !narrower &&
+              !(sameWidth && (taller || (sameHeight && tieBreak < bestTieBreak - 1e-6)))
+            ) {
+              return false;
+            }
+          }
 
           const fastBb = isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy);
           if (!fastBb) return false;
@@ -1618,7 +1942,10 @@ function packUnlockedParts(
           const exactPts = zeroPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
           if (!isFreeExact(exactPts, fastBb)) return false;
 
-          bestScore = score;
+          hasBestCandidate = true;
+          bestRightmost = bbMaxX;
+          bestTopmost = bbMaxY;
+          bestTieBreak = tieBreak;
           bestAngle = ang;
           bestFlipX = flipX;
           bestX = cx;
@@ -1629,14 +1956,59 @@ function packUnlockedParts(
         let foundForAngle = false;
         for (const cx of candidateXs) {
           for (const cy of candidateYs) {
-            if (tryCandidate(cx, cy)) {
-              foundForAngle = true;
-            }
+            if (tryCandidate(cx, cy)) foundForAngle = true;
           }
         }
 
-        if (!foundForAngle && bestScore === Infinity) {
-          const fbStep = 28;
+        if (placed.length < 12) {
+          const alignedPositions = new Map<string, Point2D>();
+          const shifts: Point2D[] = [{ x: 0, y: 0 }];
+          const offsets = Array.from(new Set([Math.max(1, gap - 4), Math.max(1, gap - 2), gap, gap + 2]));
+          for (const offset of offsets) {
+            shifts.push(
+              { x: offset, y: 0 },
+              { x: -offset, y: 0 },
+              { x: 0, y: offset },
+              { x: 0, y: -offset },
+              { x: offset, y: offset },
+              { x: offset, y: -offset },
+              { x: -offset, y: offset },
+              { x: -offset, y: -offset },
+            );
+          }
+          for (const other of placed) {
+            for (const candidatePoint of zeroFastPts) {
+              for (const occupiedPoint of other.fastPts) {
+                const baseX = occupiedPoint.x - candidatePoint.x;
+                const baseY = occupiedPoint.y - candidatePoint.y;
+                for (const shift of shifts) {
+                  const x = baseX + shift.x;
+                  const y = baseY + shift.y;
+                  const key = `${x.toFixed(1)},${y.toFixed(1)}`;
+                  alignedPositions.set(key, { x, y });
+                }
+              }
+            }
+          }
+          const sortedAlignedPositions = Array.from(alignedPositions.values()).sort((a, b) => {
+            const aRightmost = Math.max(usedMaxX, zeroBb.maxX + a.x);
+            const bRightmost = Math.max(usedMaxX, zeroBb.maxX + b.x);
+            const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a.y);
+            const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b.y);
+            return (
+              aRightmost - bRightmost ||
+              bTopmost - aTopmost ||
+              a.y - b.y ||
+              a.x - b.x
+            );
+          });
+          for (const candidate of sortedAlignedPositions) {
+            if (tryCandidate(candidate.x, candidate.y)) foundForAngle = true;
+          }
+        }
+
+        if (!foundForAngle && !hasBestCandidate) {
+          const fbStep = 12;
           for (let gx = minCenterX; gx <= maxCenterX; gx += fbStep) {
             for (let gy = minCenterY; gy <= maxCenterY; gy += fbStep) {
               tryCandidate(gx, gy);
@@ -1671,14 +2043,37 @@ function optimizeSequenceOrder(parts: PartContour[], settings: MachineSettings):
   const remaining = [...parts];
   const anchor = getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight);
   const ordered: PartContour[] = [];
+  const getEntryPoint = (part: PartContour, from: Point2D) => {
+    const worldPoints = getWorldPoints(part);
+    const holes = getWorldHoles(part);
+    if (holes.length === 1) {
+      const result = chooseBestHoleFirstEntry(
+        part,
+        worldPoints,
+        holes,
+        from,
+        null,
+        settings.respectPinnedCorners,
+      );
+      return result.customOuterPt ?? worldPoints[result.choice.entryIdx];
+    }
+    const choice = chooseBestSingleCorner(
+      part,
+      worldPoints,
+      from,
+      null,
+      settings.respectPinnedCorners,
+    );
+    return worldPoints[choice.entryIdx];
+  };
 
   let currentPt = anchor;
   while (remaining.length > 0) {
     let bestIdx = 0;
     let bestDist = Infinity;
     for (let i = 0; i < remaining.length; i++) {
-      const c = { x: remaining[i].transform.x, y: remaining[i].transform.y };
-      const d = dist(currentPt, c);
+      const entryPt = getEntryPoint(remaining[i], currentPt);
+      const d = dist(currentPt, entryPt);
       if (d < bestDist) {
         bestDist = d;
         bestIdx = i;
@@ -1686,7 +2081,7 @@ function optimizeSequenceOrder(parts: PartContour[], settings: MachineSettings):
     }
     const next = remaining.splice(bestIdx, 1)[0];
     ordered.push(next);
-    currentPt = { x: next.transform.x, y: next.transform.y };
+    currentPt = getEntryPoint(next, currentPt);
   }
 
   // 2-opt local search optimizing true bridge length + modest straight-line crossing preference
@@ -1702,7 +2097,8 @@ function optimizeSequenceOrder(parts: PartContour[], settings: MachineSettings):
   let bestCost = scoreOrderFast(bestSeq);
   let improved = true;
   let passes = 0;
-  while (improved && passes < 6) {
+  const maxOrderPasses = parts.length <= 8 ? 3 : 2;
+  while (improved && passes < maxOrderPasses) {
     improved = false;
     passes++;
     for (let i = 0; i < bestSeq.length - 1; i++) {
@@ -1722,20 +2118,70 @@ function optimizeSequenceOrder(parts: PartContour[], settings: MachineSettings):
     }
   }
 
-  const nnWithOrd = ordered.map((p, idx) => ({ ...p, order: idx }));
-  const optWithOrd = bestSeq.map((p, idx) => ({ ...p, order: idx }));
-  if (bestSeq.every((p, idx) => p.id === ordered[idx].id)) {
-    return optWithOrd;
+  const withOrder = (seq: PartContour[]) => seq.map((part, index) => ({ ...part, order: index }));
+  const exactCostCache = new Map<string, number>();
+  const scoreOrderExact = (seq: PartContour[]) => {
+    const key = seq.map((part) => part.id).join('|');
+    const cached = exactCostCache.get(key);
+    if (cached !== undefined) return cached;
+    const cost = toolpathRoutingCost(computeToolpath(withOrder(seq), settings, true));
+    exactCostCache.set(key, cost);
+    return cost;
+  };
+
+  let bestExactSeq = ordered;
+  let bestExactCost = scoreOrderExact(ordered);
+  const fastOptimizedCost = scoreOrderExact(bestSeq);
+  if (fastOptimizedCost + 0.5 < bestExactCost) {
+    bestExactSeq = bestSeq;
+    bestExactCost = fastOptimizedCost;
   }
 
-  // Compare the 2-opt winner against the pure bottom-left nearest-neighbor order using
-  // the real obstacle-avoiding bridge router, and keep whichever actually has shorter travel!
-  const nnTp = computeToolpath(nnWithOrd, settings, true);
-  const optTp = computeToolpath(optWithOrd, settings, true);
-  const nnTravel = nnTp.bridgeLengthMm + nnTp.leadInLengthMm + nnTp.returnLengthMm;
-  const optTravel = optTp.bridgeLengthMm + optTp.leadInLengthMm + optTp.returnLengthMm;
+  const refinePasses = 1;
+  const realRouteCandidates = parts.length <= 8 ? 3 : 2;
+  for (let pass = 0; pass < refinePasses; pass++) {
+    const candidateByOrder = new Map<string, { sequence: PartContour[]; fastCost: number }>();
+    const addCandidate = (sequence: PartContour[]) => {
+      const key = sequence.map((part) => part.id).join('|');
+      if (candidateByOrder.has(key)) return;
+      candidateByOrder.set(key, { sequence, fastCost: scoreOrderFast(sequence) });
+    };
 
-  return nnTravel + 1 < optTravel ? nnWithOrd : optWithOrd;
+    for (let i = 0; i < bestExactSeq.length - 1; i++) {
+      for (let j = i + 1; j < bestExactSeq.length; j++) {
+        addCandidate([
+          ...bestExactSeq.slice(0, i),
+          ...bestExactSeq.slice(i, j + 1).reverse(),
+          ...bestExactSeq.slice(j + 1),
+        ]);
+      }
+    }
+    for (let from = 0; from < bestExactSeq.length; from++) {
+      const withoutPart = bestExactSeq.filter((_, index) => index !== from);
+      for (let to = 0; to < bestExactSeq.length; to++) {
+        if (to === from) continue;
+        const sequence = [...withoutPart];
+        sequence.splice(to, 0, bestExactSeq[from]);
+        addCandidate(sequence);
+      }
+    }
+    const candidates = [...candidateByOrder.values()].sort((a, b) => a.fastCost - b.fastCost);
+
+    let improvedExactCost = bestExactCost;
+    let improvedExactSeq = bestExactSeq;
+    for (const candidate of candidates.slice(0, realRouteCandidates)) {
+      const cost = scoreOrderExact(candidate.sequence);
+      if (cost + 0.5 < improvedExactCost) {
+        improvedExactCost = cost;
+        improvedExactSeq = candidate.sequence;
+      }
+    }
+    if (improvedExactSeq === bestExactSeq) break;
+    bestExactSeq = improvedExactSeq;
+    bestExactCost = improvedExactCost;
+  }
+
+  return withOrder(bestExactSeq);
 }
 
 /** Rotate unlocked parts in-place to align sharp entry corners straight toward incoming/outgoing bridge vectors */
@@ -1771,10 +2217,11 @@ function refinePartRotationsForBridges(
     return (
       tp.bridgeLengthMm +
       tp.leadInLengthMm +
-      tp.returnLengthMm * (settings.cutStrategy === 'split_pass' ? 1.0 : 0.65) +
+      tp.returnLengthMm +
       slitCost +
       crossCount * 140 +
-      smoothPenalty
+      smoothPenalty +
+      tp.unroutedTravelCount * 1_000_000_000
     );
   };
 
@@ -1916,7 +2363,16 @@ export function autoOptimizeParts(
     };
   }
 
+  const preserveCustomRoutes = parts.some((part) =>
+    Object.values(part.customTravelRoutes ?? {}).some((waypoints) => waypoints.length > 0),
+  );
+
   const optimizeVariant = (varSettings: MachineSettings): PartContour[] => {
+    if (preserveCustomRoutes) {
+      return [...parts]
+        .sort((a, b) => a.order - b.order)
+        .map((part, order) => ({ ...part, transform: { ...part.transform }, order }));
+    }
     const p = packUnlockedParts(parts, varSettings);
     const ro = optimizeSequenceOrder(p, varSettings);
     const rotated = refinePartRotationsForBridges(ro, varSettings);
@@ -1929,7 +2385,7 @@ export function autoOptimizeParts(
     const rf = optimizeSequenceOrder(rotated, varSettings);
     const roTp = computeToolpath(ro, varSettings);
     const rfTp = computeToolpath(rf, varSettings);
-    return roTp.totalLengthMm + 1 < rfTp.totalLengthMm ? ro : rf;
+    return toolpathRoutingCost(roTp) + 1 < toolpathRoutingCost(rfTp) ? ro : rf;
   };
 
   let finalParts = optimizeVariant(settings);
@@ -1942,7 +2398,7 @@ export function autoOptimizeParts(
   ) {
     const orthoCandidate = optimizeVariant({ ...settings, rotationMode: 'step90' });
     const orthoTp = computeToolpath(orthoCandidate, settings);
-    if (orthoTp.totalLengthMm + 1 < afterTp.totalLengthMm) {
+    if (toolpathRoutingCost(orthoTp) + 1 < toolpathRoutingCost(afterTp)) {
       finalParts = orthoCandidate;
       afterTp = orthoTp;
     }
@@ -1952,7 +2408,7 @@ export function autoOptimizeParts(
   if (settings.allowMirroring && finalParts.some((p) => p.transform.flipX)) {
     const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false });
     const unmirroredTp = computeToolpath(unmirroredCandidate, settings);
-    if (unmirroredTp.totalLengthMm + 1 < afterTp.totalLengthMm) {
+    if (toolpathRoutingCost(unmirroredTp) + 1 < toolpathRoutingCost(afterTp)) {
       finalParts = unmirroredCandidate;
       afterTp = unmirroredTp;
     }
@@ -1962,7 +2418,7 @@ export function autoOptimizeParts(
     ) {
       const orthoUnmirrored = optimizeVariant({ ...settings, rotationMode: 'step90', allowMirroring: false });
       const orthoUnmirroredTp = computeToolpath(orthoUnmirrored, settings);
-      if (orthoUnmirroredTp.totalLengthMm + 1 < afterTp.totalLengthMm) {
+      if (toolpathRoutingCost(orthoUnmirroredTp) + 1 < toolpathRoutingCost(afterTp)) {
         finalParts = orthoUnmirrored;
         afterTp = orthoUnmirroredTp;
       }

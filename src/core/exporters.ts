@@ -36,7 +36,7 @@ export function generateDxfExport(
   push(30, fmt(0));
   push(0, 'ENDSEC');
 
-  // TABLES section (Layer definitions for SoftCUT / CorelDraw / CAD color clarity)
+  // TABLES section (Layer definitions for CAD color clarity)
   push(0, 'SECTION');
   push(2, 'TABLES');
   push(0, 'TABLE');
@@ -116,8 +116,8 @@ export function generateDxfExport(
 }
 
 /**
- * Generates HPGL/PLT format compatible with Coner SoftCUT / ThermoCut C1/60
- * and CorelDraw plotter workflows (40 plotter units per millimeter = 1016 DPI).
+ * Generates HPGL/PLT output for common plotter workflows
+ * (40 plotter units per millimeter = 1016 DPI).
  */
 export function generatePltExport(
   parts: PartContour[],
@@ -159,7 +159,7 @@ export function generatePltExport(
     const first = toolpath.polyline[0];
     cmds.push(`PU${toUnits(first.x)},${toUnits(first.y)};`);
 
-    // Chunk PD commands gently so older SoftCUT parsers stay well under line length limits
+    // Keep PD commands short for compatibility with plotters that limit command length.
     const CHUNK = 40;
     const rest = toolpath.polyline.slice(1);
     for (let i = 0; i < rest.length; i += CHUNK) {

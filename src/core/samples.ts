@@ -390,7 +390,157 @@ function buildWingRibSample(minCornerAngleDeg: number): PartContour[] {
   ];
 }
 
+function buildRepeatedLetterParts(
+  letter: string,
+  letterKey: string,
+  outline: Point2D[],
+  positions: Point2D[],
+  minCornerAngleDeg: number,
+  holes?: Point2D[][],
+): PartContour[] {
+  return positions.map((position, index) =>
+    makePart(
+      `letter_${letterKey}_${index + 1}`,
+      `Letter ${letter} ${index + 1}`,
+      outline,
+      position.x,
+      position.y,
+      0,
+      index,
+      minCornerAngleDeg,
+      holes,
+    ),
+  );
+}
+
+const repeatedLetterPositions = [
+  { x: 160, y: 135 },
+  { x: 430, y: 135 },
+  { x: 700, y: 135 },
+  { x: 970, y: 135 },
+  { x: 235, y: 405 },
+  { x: 505, y: 405 },
+  { x: 775, y: 405 },
+  { x: 1045, y: 405 },
+];
+
+function buildRepeatedESample(minCornerAngleDeg: number): PartContour[] {
+  const letterE: Point2D[] = [
+    { x: 0, y: 0 },
+    { x: 130, y: 0 },
+    { x: 130, y: 26 },
+    { x: 34, y: 26 },
+    { x: 34, y: 67 },
+    { x: 112, y: 67 },
+    { x: 112, y: 93 },
+    { x: 34, y: 93 },
+    { x: 34, y: 134 },
+    { x: 130, y: 134 },
+    { x: 130, y: 160 },
+    { x: 0, y: 160 },
+  ];
+  return buildRepeatedLetterParts(
+    'E',
+    'e',
+    letterE,
+    repeatedLetterPositions,
+    minCornerAngleDeg,
+  );
+}
+
+function buildRepeatedASample(minCornerAngleDeg: number): PartContour[] {
+  const letterA: Point2D[] = [
+    { x: 0, y: 0 },
+    { x: 30, y: 0 },
+    { x: 40, y: 46 },
+    { x: 80, y: 46 },
+    { x: 90, y: 0 },
+    { x: 120, y: 0 },
+    { x: 80, y: 170 },
+    { x: 40, y: 170 },
+  ];
+  const counter: Point2D[] = [
+    { x: 47, y: 66 },
+    { x: 73, y: 66 },
+    { x: 60, y: 122 },
+  ];
+  return buildRepeatedLetterParts(
+    'A',
+    'a',
+    letterA,
+    [
+      { x: 200, y: 145 },
+      { x: 575, y: 145 },
+      { x: 950, y: 145 },
+      { x: 200, y: 405 },
+      { x: 575, y: 405 },
+      { x: 950, y: 405 },
+    ],
+    minCornerAngleDeg,
+    [counter],
+  );
+}
+
+function buildRepeatedVSample(minCornerAngleDeg: number): PartContour[] {
+  const letterV: Point2D[] = [
+    { x: 0, y: 170 },
+    { x: 34, y: 170 },
+    { x: 60, y: 68 },
+    { x: 86, y: 170 },
+    { x: 120, y: 170 },
+    { x: 78, y: 0 },
+    { x: 42, y: 0 },
+  ];
+  return buildRepeatedLetterParts(
+    'V',
+    'v',
+    letterV,
+    [
+      { x: 200, y: 145 },
+      { x: 575, y: 145 },
+      { x: 950, y: 145 },
+      { x: 200, y: 405 },
+      { x: 575, y: 405 },
+      { x: 950, y: 405 },
+    ],
+    minCornerAngleDeg,
+  );
+}
+
 export const SAMPLE_SETS: SampleSet[] = [
+  {
+    id: 'repeated_as',
+    title: 'Repeated Letter A Layout',
+    category: 'Signage & Typography',
+    description:
+      'Six identical block As with triangular counters, arranged in two rows to test hole slits and safe transitions between repeated letters.',
+    partCount: 6,
+    holeCount: 6,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: buildRepeatedASample,
+  },
+  {
+    id: 'repeated_vs',
+    title: 'Repeated Letter V Layout',
+    category: 'Signage & Typography',
+    description:
+      'Six identical block Vs arranged in two rows for testing cut order, corner selection, and routed travel between repeated parts.',
+    partCount: 6,
+    holeCount: 0,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: buildRepeatedVSample,
+  },
+  {
+    id: 'repeated_es',
+    title: 'Repeated Letter E Layout',
+    category: 'Signage & Typography',
+    description:
+      'Eight identical block Es arranged in two rows. Optimize the cut order and inspect every routed transition in a dense multi-part lettering job.',
+    partCount: 8,
+    holeCount: 0,
+    bedPreset: { width: 1150, height: 550 },
+    buildParts: buildRepeatedESample,
+  },
   {
     id: 'letters_holes',
     title: 'Letters with Holes (A, B, O, R)',
@@ -451,7 +601,7 @@ export const SAMPLE_SETS: SampleSet[] = [
     title: 'RC Wing Ribs & Gussets',
     category: 'Aeromodeling',
     description:
-      'Faceted airfoil wing ribs, vertical tail fin, diagonal spar gusset, and fuselage bulkhead sized for the ThermoCut C1/60 envelope.',
+      'Faceted airfoil wing ribs, vertical tail fin, diagonal spar gusset, and fuselage bulkhead arranged for foam cutting.',
     partCount: 5,
     holeCount: 0,
     bedPreset: { width: 1150, height: 550 },

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -9,6 +9,7 @@ import {
   FlipVertical2,
   Lock,
   Redo2,
+  Route,
   RotateCcw,
   RotateCw,
   Trash2,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import type {
   ComputedToolpath,
+  CustomTravelRouteEdit,
   ImportUnit,
   MachineSettings,
   OptimizationSummary,
@@ -58,9 +60,16 @@ interface InspectorPanelProps {
   onDuplicatePart: (partId: string) => void;
   onDeletePart: (partId: string) => void;
   onUpdatePartTransform: (partId: string, patch: Partial<PartContour['transform']>, recordHistory?: boolean) => void;
+  onResizePart: (partId: string, width: number, height: number) => void;
+  onResizeImportGroup: (importGroupId: string, width: number, height: number) => void;
   onResetPartTransform: (partId: string) => void;
   onClearPin: (partId: string) => void;
   onSetPinnedCorner: (partId: string, cornerIndex: number | null) => void;
+  onSetPinnedExitCorner: (partId: string, cornerIndex: number | null) => void;
+  routeEdit: CustomTravelRouteEdit | null;
+  onEditTravelRoute: (fromPartId: string, toPartId: string) => void;
+  onRemoveLastRouteWaypoint: () => void;
+  onFinishTravelRoute: (action: 'save' | 'clear' | 'cancel') => void;
   onClose?: () => void;
 }
 
@@ -89,17 +98,71 @@ export function InspectorPanel({
   onDuplicatePart,
   onDeletePart,
   onUpdatePartTransform,
+  onResizePart,
+  onResizeImportGroup,
   onResetPartTransform,
   onClearPin,
   onSetPinnedCorner,
+  onSetPinnedExitCorner,
+  routeEdit,
+  onEditTravelRoute,
+  onRemoveLastRouteWaypoint,
+  onFinishTravelRoute,
   onClose,
 }: InspectorPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [targetWidth, setTargetWidth] = useState('');
+  const [targetHeight, setTargetHeight] = useState('');
+  const [keepPartAspectRatio, setKeepPartAspectRatio] = useState(true);
+  const [resizeGroupId, setResizeGroupId] = useState('');
+  const [groupTargetWidth, setGroupTargetWidth] = useState('');
+  const [groupTargetHeight, setGroupTargetHeight] = useState('');
+  const [keepGroupAspectRatio, setKeepGroupAspectRatio] = useState(true);
 
   const orderedParts = [...parts].sort((a, b) => a.order - b.order);
   const selectedPart = parts.find((p) => p.id === selectedPartId) ?? null;
+  const selectedPartSize = selectedPart ? getBoundingBox(selectedPart.localPoints) : null;
+  const importedGroups = useMemo(() => {
+    const groups = new Map<string, { id: string; name: string; parts: PartContour[] }>();
+    for (const part of parts) {
+      if (!part.importGroupId || !part.importFileName) continue;
+      const group = groups.get(part.importGroupId);
+      if (group) group.parts.push(part);
+      else groups.set(part.importGroupId, { id: part.importGroupId, name: part.importFileName, parts: [part] });
+    }
+    return Array.from(groups.values()).map((group) => ({
+      ...group,
+      bounds: getBoundingBox(group.parts.flatMap((part) => getWorldPoints(part))),
+    }));
+  }, [parts]);
+  const importGroupKey = importedGroups.map((group) => group.id).join('\0');
+  const selectedImportGroup = importedGroups.find((group) => group.id === resizeGroupId) ?? null;
   const reportByPart = new Map(toolpath.partReports.map((r) => [r.partId, r]));
+
+  useEffect(() => {
+    if (!selectedPartSize) return;
+    setTargetWidth(selectedPartSize.width.toFixed(2));
+    setTargetHeight(selectedPartSize.height.toFixed(2));
+  }, [selectedPart?.id, selectedPart?.localPoints]);
+
+  useEffect(() => {
+    if (selectedPart?.importGroupId && importedGroups.some((group) => group.id === selectedPart.importGroupId)) {
+      setResizeGroupId(selectedPart.importGroupId);
+    } else if (!importedGroups.some((group) => group.id === resizeGroupId)) {
+      setResizeGroupId(importedGroups[0]?.id ?? '');
+    }
+  }, [selectedPart?.importGroupId, importGroupKey]);
+
+  useEffect(() => {
+    if (!selectedImportGroup) return;
+    setGroupTargetWidth(selectedImportGroup.bounds.width.toFixed(2));
+    setGroupTargetHeight(selectedImportGroup.bounds.height.toFixed(2));
+  }, [
+    selectedImportGroup?.id,
+    selectedImportGroup?.bounds.width,
+    selectedImportGroup?.bounds.height,
+  ]);
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -113,13 +176,31 @@ export function InspectorPanel({
     lastSummary && lastSummary.beforeBridgeMm > 0.5
       ? ((lastSummary.afterBridgeMm - lastSummary.beforeBridgeMm) / lastSummary.beforeBridgeMm) * 100
       : null;
+  const parsedTargetWidth = Number(targetWidth);
+  const parsedTargetHeight = Number(targetHeight);
+  const canResizePart =
+    Number.isFinite(parsedTargetWidth) &&
+    parsedTargetWidth > 0 &&
+    parsedTargetWidth <= settings.bedWidth &&
+    Number.isFinite(parsedTargetHeight) &&
+    parsedTargetHeight > 0 &&
+    parsedTargetHeight <= settings.bedHeight;
+  const parsedGroupTargetWidth = Number(groupTargetWidth);
+  const parsedGroupTargetHeight = Number(groupTargetHeight);
+  const canResizeImportGroup =
+    Number.isFinite(parsedGroupTargetWidth) &&
+    parsedGroupTargetWidth > 0 &&
+    parsedGroupTargetWidth <= settings.bedWidth &&
+    Number.isFinite(parsedGroupTargetHeight) &&
+    parsedGroupTargetHeight > 0 &&
+    parsedGroupTargetHeight <= settings.bedHeight;
 
   return (
-    <aside className="fixed inset-y-0 right-0 z-40 w-[min(92vw,340px)] shadow-xl lg:static lg:z-auto lg:w-[340px] lg:shadow-none shrink-0 bg-slate-50 border-l border-slate-200 flex flex-col min-h-0 overflow-y-auto cad-scroll">
+    <aside className="fixed inset-y-0 right-0 z-40 w-[min(96vw,400px)] shadow-xl lg:static lg:z-auto lg:w-[400px] lg:shadow-none shrink-0 bg-slate-50 border-l border-slate-200 flex flex-col min-h-0 overflow-y-auto cad-scroll">
       {/* Drawer header for mobile and quick hide on desktop */}
       {onClose && (
-        <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-white lg:hidden shrink-0">
-          <span className="text-xs font-semibold text-slate-900">Inspector</span>
+        <div className="order-0 flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-white lg:hidden shrink-0">
+          <span className="text-xs font-semibold text-slate-900">Workspace</span>
           <button
             type="button"
             onClick={onClose}
@@ -130,47 +211,31 @@ export function InspectorPanel({
           </button>
         </div>
       )}
-      {/* 1. File Import */}
-      <section className="p-4 border-b border-slate-200">
-        <div className="flex items-center justify-between mb-2.5">
-          <h2 className="text-xs font-semibold text-slate-900">Import Geometry</h2>
-          <label className="flex items-center gap-1.5 text-[11px] text-slate-500">
-            <span>Units</span>
-            <select
-              value={importUnit}
-              onChange={(e) => onChangeImportUnit(e.target.value as ImportUnit)}
-              className="px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-200 rounded text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-600"
-            >
-              <option value="auto">Auto</option>
-              <option value="mm">mm</option>
-              <option value="cm">cm</option>
-              <option value="in">in</option>
-              <option value="px96">px</option>
-            </select>
-          </label>
-        </div>
-
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragActive(true);
-          }}
-          onDragLeave={() => setDragActive(false)}
-          onDrop={handleDrop}
-          onClick={() => fileInputRef.current?.click()}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click();
-          }}
-          className={`flex items-center justify-center gap-2.5 px-3 py-3 border border-dashed rounded-md text-xs transition-colors ${
-            dragActive
-              ? 'border-blue-600 bg-blue-50 text-blue-800'
-              : 'border-slate-300 bg-white text-slate-600 hover:border-slate-400 hover:text-slate-900'
-          }`}
-        >
-          <Upload className="w-4 h-4 shrink-0 text-slate-500" />
-          <span className="truncate">Drop SVG or DXF file, or browse</span>
+      {/* File actions */}
+      <section className="order-1 p-4 border-b border-slate-200 bg-white space-y-2.5">
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={isOptimizing}
+            className="inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1"
+          >
+            <Upload className="w-4 h-4" />
+            Import file
+          </button>
+          <button
+            type="button"
+            disabled={parts.length === 0 || isOptimizing}
+            onClick={() => {
+              if (window.confirm('Start a new file and clear the bed? You can undo this action.')) {
+                onClearAll();
+              }
+            }}
+            className="inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:text-slate-400 disabled:border-slate-200 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-1"
+          >
+            <Trash2 className="w-4 h-4" />
+            New file
+          </button>
           <input
             ref={fileInputRef}
             type="file"
@@ -186,9 +251,66 @@ export function InspectorPanel({
           />
         </div>
 
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={onUndo}
+            disabled={!canUndo || isOptimizing}
+            title="Undo (Ctrl+Z)"
+            className="inline-flex items-center justify-center gap-1.5 px-2 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:text-slate-400 disabled:bg-slate-50 rounded-md transition-colors"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={onRedo}
+            disabled={!canRedo || isOptimizing}
+            title="Redo (Ctrl+Shift+Z)"
+            className="inline-flex items-center justify-center gap-1.5 px-2 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:text-slate-400 disabled:bg-slate-50 rounded-md transition-colors"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+            Redo
+          </button>
+        </div>
+
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragActive(true);
+          }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={handleDrop}
+          className={`flex items-center justify-center gap-2 px-3 py-2 border border-dashed rounded-md text-[11px] transition-colors ${
+            dragActive
+              ? 'border-blue-600 bg-blue-50 text-blue-800'
+              : 'border-slate-300 bg-slate-50 text-slate-500'
+          }`}
+        >
+          <Upload className="w-3.5 h-3.5 shrink-0" />
+          <span>Or drop SVG / DXF files here</span>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <label className="flex items-center gap-1.5 text-[11px] text-slate-500">
+            <span>Import units</span>
+            <select
+              value={importUnit}
+              onChange={(e) => onChangeImportUnit(e.target.value as ImportUnit)}
+              className="px-1.5 py-1 text-[11px] font-mono bg-white border border-slate-200 rounded text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-600"
+            >
+              <option value="auto">Auto</option>
+              <option value="mm">mm</option>
+              <option value="cm">cm</option>
+              <option value="in">in</option>
+              <option value="px96">px</option>
+            </select>
+          </label>
+        </div>
+
         {importStatus && (
           <p
-            className={`mt-2 text-[11px] flex items-start gap-1.5 leading-snug ${
+            className={`text-[11px] flex items-start gap-1.5 leading-snug ${
               importStatus.kind === 'error' ? 'text-red-700' : 'text-emerald-700'
             }`}
           >
@@ -202,32 +324,106 @@ export function InspectorPanel({
         )}
       </section>
 
-      {/* 2. Optimization & ThermoCut Settings */}
-      <section className="p-4 border-b border-slate-200 space-y-3">
+      <section className="order-2 p-4 border-b border-slate-200 space-y-3">
+        <div>
+          <h2 className="text-xs font-semibold text-slate-900">Resize imported file</h2>
+          <p className="text-[11px] text-slate-500 mt-1">
+            Scale all paths together and keep their layout.
+          </p>
+        </div>
+        {importedGroups.length === 0 ? (
+          <p className="text-xs text-slate-400">Import an SVG or DXF file to resize its paths together.</p>
+        ) : (
+          <>
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Imported file</span>
+              <select
+                value={resizeGroupId}
+                onChange={(e) => setResizeGroupId(e.target.value)}
+                className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+              >
+                {importedGroups.map((group) => (
+                  <option key={group.id} value={group.id}>{group.name}</option>
+                ))}
+              </select>
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block">
+                <span className="text-[11px] text-slate-500 block mb-1">Width (mm)</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max={settings.bedWidth}
+                  step="any"
+                  value={groupTargetWidth}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setGroupTargetWidth(value);
+                    const width = Number(value);
+                    if (keepGroupAspectRatio && selectedImportGroup && width > 0) {
+                      setGroupTargetHeight(
+                        (width * selectedImportGroup.bounds.height / selectedImportGroup.bounds.width).toFixed(2),
+                      );
+                    }
+                  }}
+                  className="w-full px-2 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] text-slate-500 block mb-1">Height (mm)</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max={settings.bedHeight}
+                  step="any"
+                  value={groupTargetHeight}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setGroupTargetHeight(value);
+                    const height = Number(value);
+                    if (keepGroupAspectRatio && selectedImportGroup && height > 0) {
+                      setGroupTargetWidth(
+                        (height * selectedImportGroup.bounds.width / selectedImportGroup.bounds.height).toFixed(2),
+                      );
+                    }
+                  }}
+                  className="w-full px-2 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                />
+              </label>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-600">
+              <input
+                type="checkbox"
+                checked={keepGroupAspectRatio}
+                onChange={(e) => setKeepGroupAspectRatio(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              Keep proportions
+            </label>
+            <button
+              type="button"
+              disabled={!selectedImportGroup || !canResizeImportGroup || isOptimizing}
+              onClick={() => {
+                if (selectedImportGroup && canResizeImportGroup) {
+                  onResizeImportGroup(
+                    selectedImportGroup.id,
+                    parsedGroupTargetWidth,
+                    parsedGroupTargetHeight,
+                  );
+                }
+              }}
+              className="w-full py-2 px-3 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-md transition-colors"
+            >
+              Resize all paths
+            </button>
+          </>
+        )}
+      </section>
+
+      {/* Plotter and optimizer settings */}
+      <section className="order-5 p-4 border-b border-slate-200 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold text-slate-900">Toolpath Optimizer</h2>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={onUndo}
-              disabled={!canUndo}
-              title="Undo"
-              aria-label="Undo"
-              className="p-1 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 disabled:text-slate-300 rounded"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={onRedo}
-              disabled={!canRedo}
-              title="Redo"
-              aria-label="Redo"
-              className="p-1 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 disabled:text-slate-300 rounded"
-            >
-              <Redo2 className="w-3.5 h-3.5" />
-            </button>
-          </div>
         </div>
 
         {/* Bed dimensions */}
@@ -267,7 +463,7 @@ export function InspectorPanel({
                   : 'hover:text-slate-900'
               }`}
             >
-              1150×550 usable
+              1150×550
             </button>
             <span className="text-slate-300" aria-hidden="true">·</span>
             <button
@@ -279,7 +475,7 @@ export function InspectorPanel({
                   : 'hover:text-slate-900'
               }`}
             >
-              1250×600 full
+              1250×600
             </button>
           </div>
         </div>
@@ -423,7 +619,7 @@ export function InspectorPanel({
         <button
           type="button"
           onClick={onOptimize}
-          disabled={parts.length === 0 || isOptimizing}
+          disabled={parts.length === 0 || isOptimizing || Boolean(routeEdit)}
           className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1"
         >
           {isOptimizing ? 'Optimizing…' : 'Optimize Path'}
@@ -483,7 +679,10 @@ export function InspectorPanel({
             </div>
           );
         })()}
-        {parts.length > 0 && validation.bridgeCrossings.length === 0 && (
+        {parts.length > 0 &&
+          validation.bridgeCrossings.length === 0 &&
+          validation.cutPathClearanceIssues.length === 0 &&
+          validation.unroutedTravelCount === 0 && (
           <p className="text-[11px] flex items-center gap-1.5 text-emerald-700 leading-snug">
             <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
             <span>
@@ -515,25 +714,28 @@ export function InspectorPanel({
                 {validation.bridgeCrossings.length} bridge(s) cross another part
               </p>
             )}
+            {validation.cutPathClearanceIssues.length > 0 && (
+              <p className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {validation.cutPathClearanceIssues.length} cut-path pair(s) are closer than 2 mm
+              </p>
+            )}
+            {validation.unroutedTravelCount > 0 && (
+              <p className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {validation.unroutedTravelCount} transition(s) have no safe route
+              </p>
+            )}
           </div>
         )}
       </section>
 
-      {/* 3. Parts & Sequence List */}
-      <section className="p-4 border-b border-slate-200">
+      {/* Cut sequence */}
+      <section className="order-4 p-4 border-b border-slate-200">
         <div className="flex items-center justify-between mb-2">
           <h2 className="text-xs font-semibold text-slate-900">
             Cut Sequence <span className="text-slate-400 font-normal font-mono">({parts.length})</span>
           </h2>
-          {parts.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearAll}
-              className="text-[11px] text-slate-500 hover:text-red-700 transition-colors"
-            >
-              Clear all
-            </button>
-          )}
         </div>
 
         {orderedParts.length === 0 ? (
@@ -542,6 +744,10 @@ export function InspectorPanel({
           <div className="divide-y divide-slate-200/80 border-t border-b border-slate-200/80">
             {orderedParts.map((part, idx) => {
               const isSelected = part.id === selectedPartId;
+              const nextPart = orderedParts[idx + 1];
+              const routeToNext = nextPart ? part.customTravelRoutes?.[nextPart.id] : undefined;
+              const isEditingRoute =
+                routeEdit?.fromPartId === part.id && routeEdit?.toPartId === nextPart?.id;
               const report = reportByPart.get(part.id);
               const statusText =
                 report?.entryStatus === 'pinned_sharp'
@@ -589,7 +795,7 @@ export function InspectorPanel({
                     <button
                       type="button"
                       onClick={() => onMoveOrder(part.id, -1)}
-                      disabled={idx === 0}
+                      disabled={idx === 0 || Boolean(routeEdit)}
                       title="Cut earlier"
                       className="p-1 text-slate-400 hover:text-slate-900 disabled:text-slate-200 rounded"
                     >
@@ -598,12 +804,34 @@ export function InspectorPanel({
                     <button
                       type="button"
                       onClick={() => onMoveOrder(part.id, 1)}
-                      disabled={idx === orderedParts.length - 1}
+                      disabled={idx === orderedParts.length - 1 || Boolean(routeEdit)}
                       title="Cut later"
                       className="p-1 text-slate-400 hover:text-slate-900 disabled:text-slate-200 rounded"
                     >
                       <ArrowDown className="w-3 h-3" />
                     </button>
+                    {nextPart && (
+                      <button
+                        type="button"
+                        onClick={() => onEditTravelRoute(part.id, nextPart.id)}
+                        disabled={Boolean(routeEdit && !isEditingRoute)}
+                        aria-label={`Edit travel route from ${part.name} to ${nextPart.name}`}
+                        title={
+                          isEditingRoute
+                            ? 'Currently editing this travel route'
+                            : routeToNext?.length
+                              ? `Edit custom route to ${nextPart.name}`
+                              : `Set custom route to ${nextPart.name}`
+                        }
+                        className={`p-1 rounded disabled:text-slate-200 ${
+                          isEditingRoute || routeToNext?.length
+                            ? 'text-orange-700 bg-orange-50'
+                            : 'text-slate-400 hover:text-slate-900'
+                        }`}
+                      >
+                        <Route className="w-3 h-3" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onToggleLock(part.id)}
@@ -628,11 +856,61 @@ export function InspectorPanel({
             })}
           </div>
         )}
+        {routeEdit && (
+          <div className="mt-3 p-2.5 bg-orange-50 border border-orange-200 rounded-md space-y-2">
+            <div className="text-[11px] font-semibold text-slate-800">
+              Custom travel route
+            </div>
+            <p className="text-[10px] text-slate-600 leading-snug">
+              {parts.find((part) => part.id === routeEdit.fromPartId)?.name} →{' '}
+              {parts.find((part) => part.id === routeEdit.toPartId)?.name}. Click open bed locations
+              in order; each leg is routed around parts.
+            </p>
+            <p className="text-[10px] text-slate-600">
+              {routeEdit.waypoints.length} waypoint{routeEdit.waypoints.length === 1 ? '' : 's'}
+            </p>
+            <p className="text-[10px] text-orange-800 leading-snug">
+              Custom routes keep the current part order and positions fixed during Optimize Path.
+            </p>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={onRemoveLastRouteWaypoint}
+                disabled={routeEdit.waypoints.length === 0}
+                className="flex-1 py-1.5 text-[10px] font-medium bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100 disabled:text-slate-300"
+              >
+                Undo point
+              </button>
+              <button
+                type="button"
+                onClick={() => onFinishTravelRoute('cancel')}
+                className="flex-1 py-1.5 text-[10px] font-medium bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => onFinishTravelRoute('save')}
+                disabled={routeEdit.waypoints.length === 0}
+                className="flex-1 py-1.5 text-[10px] font-medium text-white bg-orange-600 rounded hover:bg-orange-700 disabled:bg-slate-300"
+              >
+                Save route
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => onFinishTravelRoute('clear')}
+              className="w-full py-1 text-[10px] font-medium text-orange-800 hover:underline"
+            >
+              Use automatic travel route
+            </button>
+          </div>
+        )}
       </section>
 
-      {/* 4. Contextual Selected Part Inspector */}
+      {/* Selected path controls */}
       {selectedPart && (
-        <section className="p-4 space-y-3">
+        <section className="order-3 p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-xs font-semibold text-slate-900 truncate">{selectedPart.name}</h2>
             <button
@@ -682,6 +960,76 @@ export function InspectorPanel({
                 className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
+          </div>
+
+          <div className="space-y-2 border-t border-slate-200 pt-3">
+            <div className="text-[11px] font-medium text-slate-700">Part size (mm)</div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block">
+                <span className="text-[11px] text-slate-500 block mb-1">Width</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max={settings.bedWidth}
+                  step="any"
+                  value={targetWidth}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setTargetWidth(value);
+                    const width = Number(value);
+                    if (keepPartAspectRatio && selectedPartSize && width > 0) {
+                      setTargetHeight(
+                        (width * selectedPartSize.height / selectedPartSize.width).toFixed(2),
+                      );
+                    }
+                  }}
+                  className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] text-slate-500 block mb-1">Height</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max={settings.bedHeight}
+                  step="any"
+                  value={targetHeight}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setTargetHeight(value);
+                    const height = Number(value);
+                    if (keepPartAspectRatio && selectedPartSize && height > 0) {
+                      setTargetWidth(
+                        (height * selectedPartSize.width / selectedPartSize.height).toFixed(2),
+                      );
+                    }
+                  }}
+                  className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                />
+              </label>
+            </div>
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-600">
+              <input
+                type="checkbox"
+                checked={keepPartAspectRatio}
+                onChange={(e) => setKeepPartAspectRatio(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              Keep proportions
+            </label>
+            <button
+              type="button"
+              disabled={!canResizePart}
+              onClick={() => {
+                if (selectedPart && canResizePart) {
+                  onResizePart(selectedPart.id, parsedTargetWidth, parsedTargetHeight);
+                }
+              }}
+              className="w-full py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-md transition-colors"
+            >
+              Resize part
+            </button>
+            <p className="text-[10px] text-slate-500">Dimensions follow the part’s original orientation.</p>
           </div>
 
           <div className="flex items-center gap-1">
@@ -785,6 +1133,43 @@ export function InspectorPanel({
               ))}
             </select>
           </div>
+          {settings.cutStrategy === 'split_pass' && (
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-[11px] text-slate-500">Exit corner</span>
+                {selectedPart.pinnedExitCornerIndex !== null && (
+                  <button
+                    type="button"
+                    onClick={() => onSetPinnedExitCorner(selectedPart.id, null)}
+                    className="text-[11px] text-blue-700 hover:underline"
+                  >
+                    Auto pick
+                  </button>
+                )}
+              </div>
+              <select
+                value={
+                  selectedPart.pinnedExitCornerIndex === null
+                    ? 'auto'
+                    : String(selectedPart.pinnedExitCornerIndex)
+                }
+                onChange={(e) =>
+                  onSetPinnedExitCorner(
+                    selectedPart.id,
+                    e.target.value === 'auto' ? null : Number(e.target.value),
+                  )
+                }
+                className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
+              >
+                <option value="auto">Automatic best exit corner</option>
+                {getCandidateCorners(selectedPart).map((c) => (
+                  <option key={c.index} value={String(c.index)}>
+                    Vertex #{c.index} · {c.isSharp ? `${c.turnAngleDeg.toFixed(0)}° sharp` : 'smooth'}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </section>
       )}
     </aside>

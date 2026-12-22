@@ -49,10 +49,9 @@ export function SimulationBar({
   const kindMeta = currentKind ? KIND_LABELS[currentKind] : null;
 
   return (
-    <div className="shrink-0 flex flex-col md:flex-row md:items-center gap-2 md:gap-4 px-3 sm:px-4 py-2 md:py-0 md:h-14 bg-white border-t border-slate-200 select-none">
-      {/* Row 1 (Mobile) / Left (Desktop): Transport + Scrubber + Speed */}
-      <div className="flex items-center gap-2.5 sm:gap-3 flex-1 min-w-0">
-        <div className="flex items-center gap-1.5 shrink-0">
+    <div className="shrink-0 flex flex-col 2xl:flex-row 2xl:items-center gap-1.5 2xl:gap-4 px-2.5 sm:px-4 py-2 2xl:py-0 2xl:h-14 bg-white border-t border-slate-200 select-none">
+      <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-0">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={onTogglePlay}
@@ -74,7 +73,7 @@ export function SimulationBar({
           </button>
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3 flex-1 min-w-0">
+        <div className="flex items-center gap-1.5 flex-1 min-w-0">
           <input
             type="range"
             min={0}
@@ -84,7 +83,7 @@ export function SimulationBar({
             disabled={!hasPath}
             aria-label="Simulation progress"
             onChange={(e) => onScrub(Number(e.target.value))}
-            className="cad-slider flex-1 min-w-[60px] disabled:opacity-40"
+            className="cad-slider flex-1 min-w-[28px] disabled:opacity-40"
           />
           <span className="hidden sm:inline font-mono text-[11px] text-slate-600 tabular-nums whitespace-nowrap shrink-0 w-[96px] text-right">
             {progressDistMm.toFixed(0)} / {toolpath.totalLengthMm.toFixed(0)} mm
@@ -97,7 +96,7 @@ export function SimulationBar({
               key={spd}
               type="button"
               onClick={() => onChangeSpeed(spd)}
-              className={`px-1.5 sm:px-2 py-1 text-[11px] font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
+              className={`px-1 sm:px-1.5 py-1 text-[10px] sm:text-[11px] font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
                 speedMultiplier === spd
                   ? 'bg-white text-slate-900 font-medium shadow-xs'
                   : 'text-slate-500 hover:text-slate-900'
@@ -109,11 +108,10 @@ export function SimulationBar({
         </div>
       </div>
 
-      <div className="hidden md:block h-6 w-px bg-slate-200 shrink-0" aria-hidden="true" />
+      <div className="hidden 2xl:block h-6 w-px bg-slate-200 shrink-0" aria-hidden="true" />
 
-      {/* Row 2 (Mobile) / Right (Desktop): Live wire coordinate & metrics */}
-      <div className="flex items-center gap-2.5 sm:gap-4 text-[11px] shrink-0 overflow-x-auto whitespace-nowrap">
-        <div className="font-mono tabular-nums text-slate-700">
+      <div className="flex min-w-0 items-center flex-wrap gap-x-2 sm:gap-x-3 gap-y-1 text-[10px] sm:text-[11px] leading-tight 2xl:flex-nowrap">
+        <div className="font-mono tabular-nums text-slate-700 whitespace-nowrap">
           <span className="text-slate-400 mr-0.5">X</span>
           {currentPoint.x.toFixed(1)}
           <span className="text-slate-400 ml-1.5 mr-0.5">Y</span>
@@ -122,26 +120,23 @@ export function SimulationBar({
         </div>
 
         {kindMeta && (
-          <>
-            <span className="text-slate-300" aria-hidden="true">·</span>
-            <span className={`font-medium ${kindMeta.colorClass}`}>{kindMeta.label}</span>
-          </>
+          <span className={`hidden sm:inline font-medium whitespace-nowrap ${kindMeta.colorClass}`}>
+            {kindMeta.label}
+          </span>
         )}
 
-        <span className="text-slate-300" aria-hidden="true">·</span>
-        <div className="text-slate-500 font-mono tabular-nums">
+        <div className="text-slate-500 font-mono tabular-nums whitespace-nowrap">
           <span>Cut </span>
-          <span className="text-slate-800">{toolpath.cutLengthMm.toFixed(0)}</span>
-          <span className="mx-1 text-slate-300">/</span>
-          <span>Br </span>
-          <span className="text-orange-700">
-            {(toolpath.bridgeLengthMm + toolpath.leadInLengthMm + toolpath.returnLengthMm).toFixed(0)}
+          <span className="text-slate-800">{toolpath.cutLengthMm.toFixed(0)} mm</span>
+          <span className="hidden sm:inline">
+            {' '}· Br{' '}
+            <span className="text-orange-700">
+              {(toolpath.bridgeLengthMm + toolpath.leadInLengthMm + toolpath.returnLengthMm).toFixed(0)} mm
+            </span>
           </span>
-          <span className="text-slate-400 ml-0.5">mm</span>
         </div>
 
-        <span className="text-slate-300" aria-hidden="true">·</span>
-        <div className="text-slate-600 font-mono tabular-nums">
+        <div className="text-slate-600 font-mono tabular-nums whitespace-nowrap">
           <span className={toolpath.sharpEntryCount === toolpath.totalParts && toolpath.totalParts > 0 ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
             {toolpath.sharpEntryCount}/{toolpath.totalParts}
           </span>
@@ -149,26 +144,18 @@ export function SimulationBar({
         </div>
 
         {toolpath.holeCount > 0 && (
-          <>
-            <span className="text-slate-300" aria-hidden="true">·</span>
-            <span className="text-slate-600 font-mono tabular-nums">
-              {toolpath.holeCount}{' '}
-              <span className="font-sans text-slate-500">{toolpath.holeCount === 1 ? 'hole' : 'holes'}</span>
-            </span>
-          </>
+          <span className="hidden sm:inline font-mono tabular-nums text-slate-600 whitespace-nowrap">
+            {toolpath.holeCount} {toolpath.holeCount === 1 ? 'hole' : 'holes'}
+          </span>
         )}
 
         {toolpath.detourCount > 0 && (
-          <>
-            <span className="text-slate-300" aria-hidden="true">·</span>
-            <span className="text-amber-700 font-medium">
-              {toolpath.detourCount} safe {toolpath.detourCount === 1 ? 'detour' : 'detours'}
-            </span>
-          </>
+          <span className="hidden md:inline text-amber-700 font-medium whitespace-nowrap">
+            {toolpath.detourCount} safe {toolpath.detourCount === 1 ? 'detour' : 'detours'}
+          </span>
         )}
 
-        <span className="text-slate-300" aria-hidden="true">·</span>
-        <span className="font-mono tabular-nums text-slate-600">
+        <span className="hidden sm:inline font-mono tabular-nums text-slate-600 whitespace-nowrap">
           ~{formatDuration(toolpath.estimatedTimeSec)}
         </span>
       </div>

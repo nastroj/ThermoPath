@@ -39,6 +39,8 @@ export interface PartContour {
   id: string;
   name: string;
   source: PartSourceFormat;
+  importGroupId?: string;
+  importFileName?: string;
   /** Closed polygon vertices centered around local origin (0,0), ordered CCW, in mm */
   localPoints: Point2D[];
   /** Optional inner cutout loops centered around the same local origin (0,0), ordered CW, in mm */
@@ -55,6 +57,8 @@ export interface PartContour {
   pinnedEntryCornerIndex: number | null;
   /** Manually pinned exit corner index used in split_pass mode */
   pinnedExitCornerIndex: number | null;
+  /** Directed custom travel waypoints keyed by the destination part ID */
+  customTravelRoutes?: Record<string, Point2D[]>;
   /** Detected candidate corners (recomputed when corner angle threshold changes) */
   corners: CornerInfo[];
 }
@@ -63,8 +67,14 @@ export type RotationMode = 'free' | 'step15' | 'step90' | 'locked';
 export type CutStrategy = 'single_corner' | 'split_pass';
 export type StartEdge = 'left' | 'right' | 'bottom' | 'top' | 'origin';
 export type ImportUnit = 'auto' | 'mm' | 'cm' | 'in' | 'px96';
-export type CanvasTool = 'select' | 'corner' | 'pan';
+export type CanvasTool = 'select' | 'corner' | 'route' | 'pan';
 export type AppView = 'workspace' | 'export' | 'samples';
+
+export interface CustomTravelRouteEdit {
+  fromPartId: string;
+  toPartId: string;
+  waypoints: Point2D[];
+}
 
 export interface MachineSettings {
   bedWidth: number;
@@ -96,6 +106,8 @@ export interface ToolpathSegment {
   partName?: string;
   /** True when routed around other parts to avoid crossing Styrodur */
   detoured?: boolean;
+  /** True when no safe continuous route could be found for this transition */
+  blocked?: boolean;
 }
 
 export type EntryCornerStatus = 'sharp' | 'pinned_sharp' | 'pinned_smooth' | 'fallback_smooth';
@@ -129,6 +141,7 @@ export interface ComputedToolpath {
   partReports: PartPathReport[];
   sharpEntryCount: number;
   detourCount: number;
+  unroutedTravelCount: number;
   holeCount: number;
   totalParts: number;
   estimatedTimeSec: number;
@@ -149,10 +162,20 @@ export interface OverlapPairIssue {
   partBName: string;
 }
 
+export interface CutPathClearanceIssue {
+  previousSegmentIndex: number;
+  segmentIndex: number;
+  previousPartName?: string;
+  partName?: string;
+  clearanceMm: number;
+}
+
 export interface ValidationResult {
   outOfBoundsPartIds: string[];
   overlappingPairs: OverlapPairIssue[];
   bridgeCrossings: BridgeCrossingIssue[];
+  cutPathClearanceIssues: CutPathClearanceIssue[];
+  unroutedTravelCount: number;
   smoothFallbackPartIds: string[];
   isValid: boolean;
 }

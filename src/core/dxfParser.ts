@@ -378,14 +378,8 @@ export function parseDxfToParts(
   }
 
   const combinedBb = getBoundingBox(validContours.flat());
-  const offsetX =
-    combinedBb.minX < 0 || combinedBb.maxX > bedWidth
-      ? Math.max(40, (bedWidth - combinedBb.width) * 0.5) - combinedBb.minX
-      : 0;
-  const offsetY =
-    combinedBb.minY < 0 || combinedBb.maxY > bedHeight
-      ? Math.max(40, (bedHeight - combinedBb.height) * 0.5) - combinedBb.minY
-      : 0;
+  const offsetX = -combinedBb.minX;
+  const offsetY = -combinedBb.minY;
 
   const baseName = fileName.replace(/\.[^.]+$/, '') || 'DXF';
   const warnings: string[] = [];

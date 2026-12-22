@@ -43,11 +43,11 @@ export function ExportView({
   const byteSize = useMemo(() => new Blob([activeContent]).size, [activeContent]);
 
   const handleDownloadDxf = () => {
-    triggerTextDownload(dxfContent, 'thermopath_c1_60_toolpath.dxf', 'application/dxf');
+    triggerTextDownload(dxfContent, 'thermopath_toolpath.dxf', 'application/dxf');
   };
 
   const handleDownloadPlt = () => {
-    triggerTextDownload(pltContent, 'thermopath_c1_60_toolpath.plt', 'application/vnd.hp-hpgl');
+    triggerTextDownload(pltContent, 'thermopath_toolpath.plt', 'application/vnd.hp-hpgl');
   };
 
   const handleCopy = async () => {
@@ -88,7 +88,10 @@ export function ExportView({
   }
 
   const exportBlocked =
-    validation.overlappingPairs.length > 0 || validation.bridgeCrossings.length > 0;
+    validation.overlappingPairs.length > 0 ||
+    validation.bridgeCrossings.length > 0 ||
+    validation.cutPathClearanceIssues.length > 0 ||
+    validation.unroutedTravelCount > 0;
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto cad-scroll bg-slate-50">
@@ -100,7 +103,7 @@ export function ExportView({
               Export Continuous Toolpath
             </h1>
             <p className="text-sm text-slate-500 mt-1">
-              Ready for Coner ThermoCut C1/60 · SoftCUT compatible DXF R12 (mm) and HPGL/PLT (40 units/mm).
+              Export DXF R12 (mm) and HPGL/PLT (40 units/mm) for your plotter workflow.
             </p>
           </div>
           <div className="flex items-center gap-2.5">
@@ -137,6 +140,12 @@ export function ExportView({
                   : ''}
                 {validation.bridgeCrossings.length > 0
                   ? `${validation.bridgeCrossings.length} wire segment(s) still cross a part interior. `
+                  : ''}
+                {validation.cutPathClearanceIssues.length > 0
+                  ? `${validation.cutPathClearanceIssues.length} cutting path pair(s) are less than 2 mm apart. `
+                  : ''}
+                {validation.unroutedTravelCount > 0
+                  ? `${validation.unroutedTravelCount} transition(s) have no safe route. `
                   : ''}
                 Return to the Workspace and run Optimize Path or separate overlapping locked parts.
               </p>
@@ -210,13 +219,19 @@ export function ExportView({
             </span>
           </div>
           <div className="flex items-center gap-2">
-            {validation.bridgeCrossings.length === 0 ? (
+            {validation.bridgeCrossings.length === 0 &&
+            validation.cutPathClearanceIssues.length === 0 &&
+            validation.unroutedTravelCount === 0 ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             ) : (
               <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
             )}
             <span className="text-slate-700">
-              {validation.bridgeCrossings.length === 0
+              {validation.cutPathClearanceIssues.length > 0
+                ? `${validation.cutPathClearanceIssues.length} cutting path pair(s) are too close`
+                : validation.unroutedTravelCount > 0
+                ? `${validation.unroutedTravelCount} transition(s) have no safe route`
+                : validation.bridgeCrossings.length === 0
                 ? toolpath.detourCount > 0
                   ? `Zero crossings (${toolpath.detourCount} safe ${toolpath.detourCount === 1 ? 'detour' : 'detours'} routed around parts)`
                   : 'No bridge cuts cross part faces'
@@ -274,7 +289,7 @@ export function ExportView({
         <div className="border border-slate-200 rounded-md bg-white overflow-hidden">
           <div className="flex items-center justify-between px-4 py-2 bg-slate-100/70 border-b border-slate-200 text-xs text-slate-600">
             <span className="font-mono tabular-nums">
-              {format === 'dxf' ? 'thermopath_c1_60_toolpath.dxf' : 'thermopath_c1_60_toolpath.plt'}
+              {format === 'dxf' ? 'thermopath_toolpath.dxf' : 'thermopath_toolpath.plt'}
               <span className="mx-2 text-slate-300">·</span>
               {lines.length} lines
               <span className="mx-2 text-slate-300">·</span>

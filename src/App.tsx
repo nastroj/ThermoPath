@@ -3,6 +3,7 @@ import {
   DEFAULT_LAYERS,
   type AppView,
   type CanvasTool,
+  type CustomTravelRouteEdit,
   type ImportUnit,
   type LayerVisibility,
   type MachineSettings,
@@ -11,9 +12,17 @@ import {
   type SampleSet,
   type SegmentKind,
 } from './types/cad';
-import { detectCorners, samplePointAtDistance } from './core/geometry';
+import {
+  detectCorners,
+  getBoundingBox,
+  getWorldPoints,
+  isPointInPolygon,
+  pointToSegmentDist,
+  samplePointAtDistance,
+} from './core/geometry';
 import { parseSvgToParts } from './core/svgParser';
 import { parseDxfToParts } from './core/dxfParser';
+import { findImportPlacement } from './core/placement';
 import {
   computeToolpath,
   validateLayoutAndToolpath,
@@ -36,6 +45,14 @@ function cloneParts(parts: PartContour[]): PartContour[] {
     ...p,
     transform: { ...p.transform },
     originalTransform: { ...p.originalTransform },
+    customTravelRoutes: p.customTravelRoutes
+      ? Object.fromEntries(
+          Object.entries(p.customTravelRoutes).map(([toPartId, points]) => [
+            toPartId,
+            points.map((point) => ({ ...point })),
+          ]),
+        )
+      : undefined,
     localPoints: p.localPoints,
     localHoles: p.localHoles,
     corners: p.corners,
@@ -50,6 +67,7 @@ export default function App() {
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<AppView>('workspace');
   const [activeTool, setActiveTool] = useState<CanvasTool>('select');
+  const [routeEdit, setRouteEdit] = useState<CustomTravelRouteEdit | null>(null);
   const [layers, setLayers] = useState<LayerVisibility>(DEFAULT_LAYERS);
   const [importUnit, setImportUnit] = useState<ImportUnit>('auto');
   const [importStatus, setImportStatus] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
@@ -212,7 +230,35 @@ export default function App() {
             throw new Error(`Unsupported file type ".${ext}". Please import SVG or DXF files.`);
           }
 
-          addedParts.push(...res.parts);
+          const placement = findImportPlacement(
+            res.parts,
+            [...parts, ...addedParts],
+            settings.bedWidth,
+            settings.bedHeight,
+            settings.clearanceMm,
+          );
+          if (!placement) {
+            warnings.push(`No free bed position was found for ${file.name}; check for overlaps or resize the file.`);
+          }
+          const offset = placement ?? { x: 0, y: 0 };
+          const importGroupId = crypto.randomUUID();
+          addedParts.push(
+            ...res.parts.map((part) => ({
+              ...part,
+              importGroupId,
+              importFileName: file.name,
+              transform: {
+                ...part.transform,
+                x: part.transform.x + offset.x,
+                y: part.transform.y + offset.y,
+              },
+              originalTransform: {
+                ...part.originalTransform,
+                x: part.originalTransform.x + offset.x,
+                y: part.originalTransform.y + offset.y,
+              },
+            })),
+          );
           orderCursor += res.parts.length;
           unitNotes.push(res.detectedUnit);
           warnings.push(...res.warnings);
@@ -237,7 +283,15 @@ export default function App() {
         setImportStatus({ kind: 'error', message });
       }
     },
-    [parts, importUnit, settings.minCornerAngleDeg, settings.bedWidth, settings.bedHeight, pushHistory],
+    [
+      parts,
+      importUnit,
+      settings.minCornerAngleDeg,
+      settings.bedWidth,
+      settings.bedHeight,
+      settings.clearanceMm,
+      pushHistory,
+    ],
   );
 
   const handleOptimize = useCallback(async () => {
@@ -292,6 +346,33 @@ export default function App() {
     });
   }, [parts]);
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (optimizingJob) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (
+        event.target instanceof HTMLElement &&
+        (event.target.isContentEditable ||
+          event.target.closest('input, textarea, select, [contenteditable="true"]'))
+      ) {
+        return;
+      }
+
+      const key = event.key.toLowerCase();
+      if (key === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) handleRedo();
+        else handleUndo();
+      } else if (key === 'y') {
+        event.preventDefault();
+        handleRedo();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleRedo, handleUndo, optimizingJob]);
+
   const handleBeginDragHistory = useCallback(() => {
     pushHistory(parts);
   }, [parts, pushHistory]);
@@ -304,6 +385,180 @@ export default function App() {
       );
     },
     [parts, pushHistory],
+  );
+
+  const handleResizePart = useCallback(
+    (partId: string, width: number, height: number) => {
+      const part = parts.find((item) => item.id === partId);
+      if (!part) return;
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+
+      const bounds = getBoundingBox(part.localPoints);
+      if (bounds.width <= 0 || bounds.height <= 0) return;
+
+      const scaleX = width / bounds.width;
+      const scaleY = height / bounds.height;
+      const centerX = (bounds.minX + bounds.maxX) * 0.5;
+      const centerY = (bounds.minY + bounds.maxY) * 0.5;
+      const scalePoints = (points: PartContour['localPoints']) =>
+        points.map((point) => ({
+          x: (point.x - centerX) * scaleX,
+          y: (point.y - centerY) * scaleY,
+        }));
+
+      const localPoints = scalePoints(part.localPoints);
+      const resizedPart = {
+        ...part,
+        localPoints,
+        localHoles: part.localHoles?.map(scalePoints),
+        corners: detectCorners(localPoints, settings.minCornerAngleDeg),
+      };
+      const placement = findImportPlacement(
+        [resizedPart],
+        parts.filter((item) => item.id !== partId),
+        settings.bedWidth,
+        settings.bedHeight,
+        settings.clearanceMm,
+        { x: 0, y: 0 },
+      );
+      if (!placement) {
+        setImportStatus({
+          kind: 'error',
+          message: 'Resize cancelled: the part does not fit in the available bed space.',
+        });
+        return;
+      }
+      const positionedPart = {
+        ...resizedPart,
+        transform: {
+          ...resizedPart.transform,
+          x: resizedPart.transform.x + placement.x,
+          y: resizedPart.transform.y + placement.y,
+        },
+        originalTransform: {
+          ...resizedPart.originalTransform,
+          x: resizedPart.originalTransform.x + placement.x,
+          y: resizedPart.originalTransform.y + placement.y,
+        },
+      };
+
+      pushHistory(parts);
+      setParts((prev) =>
+        prev.map((item) => (item.id === partId ? positionedPart : item)),
+      );
+      setImportStatus(null);
+    },
+    [
+      parts,
+      pushHistory,
+      settings.bedHeight,
+      settings.bedWidth,
+      settings.clearanceMm,
+      settings.minCornerAngleDeg,
+    ],
+  );
+
+  const handleResizeImportGroup = useCallback(
+    (importGroupId: string, width: number, height: number) => {
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      if (width > settings.bedWidth || height > settings.bedHeight) {
+        setImportStatus({
+          kind: 'error',
+          message: 'Resize cancelled: the requested file dimensions exceed the plotter bed.',
+        });
+        return;
+      }
+      const groupParts = parts.filter((part) => part.importGroupId === importGroupId);
+      if (groupParts.length === 0) return;
+      const bounds = getBoundingBox(groupParts.flatMap((part) => getWorldPoints(part)));
+      if (bounds.width <= 0 || bounds.height <= 0) return;
+
+      const scaleX = width / bounds.width;
+      const scaleY = height / bounds.height;
+      const centerX = (bounds.minX + bounds.maxX) * 0.5;
+      const centerY = (bounds.minY + bounds.maxY) * 0.5;
+      const scaleLocalPoint = (point: PartContour['localPoints'][number], transform: PartContour['transform']) => {
+        const radians = transform.rotationDeg * Math.PI / 180;
+        const cos = Math.cos(radians);
+        const sin = Math.sin(radians);
+        const flippedX = transform.flipX ? -point.x : point.x;
+        const flippedY = transform.flipY ? -point.y : point.y;
+        const worldX = (flippedX * cos - flippedY * sin) * scaleX;
+        const worldY = (flippedX * sin + flippedY * cos) * scaleY;
+        const localX = worldX * cos + worldY * sin;
+        const localY = -worldX * sin + worldY * cos;
+        return {
+          x: transform.flipX ? -localX : localX,
+          y: transform.flipY ? -localY : localY,
+        };
+      };
+      const scaleTranslation = (transform: PartContour['transform']) => ({
+        ...transform,
+        x: centerX + (transform.x - centerX) * scaleX,
+        y: centerY + (transform.y - centerY) * scaleY,
+      });
+
+      const resizedGroup = groupParts.map((part) => {
+        const localPoints = part.localPoints.map((point) =>
+          scaleLocalPoint(point, part.transform),
+        );
+        return {
+          ...part,
+          localPoints,
+          localHoles: part.localHoles?.map((hole) =>
+            hole.map((point) => scaleLocalPoint(point, part.transform)),
+          ),
+          transform: scaleTranslation(part.transform),
+          originalTransform: scaleTranslation(part.originalTransform),
+          corners: detectCorners(localPoints, settings.minCornerAngleDeg),
+        };
+      });
+      const otherParts = parts.filter((part) => part.importGroupId !== importGroupId);
+      const placement = findImportPlacement(
+        resizedGroup,
+        otherParts,
+        settings.bedWidth,
+        settings.bedHeight,
+        settings.clearanceMm,
+        { x: 0, y: 0 },
+      );
+      if (!placement) {
+        setImportStatus({
+          kind: 'error',
+          message: 'Resize cancelled: the resized file does not fit in the remaining bed space.',
+        });
+        return;
+      }
+
+      const positionedGroup = resizedGroup.map((part) => ({
+        ...part,
+        transform: {
+          ...part.transform,
+          x: part.transform.x + placement.x,
+          y: part.transform.y + placement.y,
+        },
+        originalTransform: {
+          ...part.originalTransform,
+          x: part.originalTransform.x + placement.x,
+          y: part.originalTransform.y + placement.y,
+        },
+      }));
+      const positionedById = new Map(positionedGroup.map((part) => [part.id, part]));
+      pushHistory(parts);
+      setParts((prev) => prev.map((part) => positionedById.get(part.id) ?? part));
+      setLastSummary(null);
+      setProgressDistMm(0);
+      setIsPlaying(false);
+      setImportStatus(null);
+    },
+    [
+      parts,
+      pushHistory,
+      settings.bedHeight,
+      settings.bedWidth,
+      settings.clearanceMm,
+      settings.minCornerAngleDeg,
+    ],
   );
 
   const handleResetPartTransform = useCallback(
@@ -323,6 +578,7 @@ export default function App() {
   const handlePinCorner = useCallback(
     (partId: string, cornerIndex: number, asExit: boolean) => {
       pushHistory(parts);
+      setSettings((prev) => (prev.respectPinnedCorners ? prev : { ...prev, respectPinnedCorners: true }));
       setParts((prev) =>
         prev.map((p) => {
           if (p.id !== partId) return p;
@@ -343,13 +599,115 @@ export default function App() {
   );
 
   const handleSetPinnedCorner = useCallback(
-    (partId: string, cornerIndex: number | null) => {
+    (partId: string, cornerIndex: number | null, asExit = false) => {
       pushHistory(parts);
+      if (cornerIndex !== null) {
+        setSettings((prev) => (prev.respectPinnedCorners ? prev : { ...prev, respectPinnedCorners: true }));
+      }
       setParts((prev) =>
-        prev.map((p) => (p.id === partId ? { ...p, pinnedEntryCornerIndex: cornerIndex } : p)),
+        prev.map((p) =>
+          p.id === partId
+            ? {
+                ...p,
+                ...(asExit
+                  ? { pinnedExitCornerIndex: cornerIndex }
+                  : { pinnedEntryCornerIndex: cornerIndex }),
+              }
+            : p,
+        ),
       );
     },
     [parts, pushHistory],
+  );
+
+  const handleEditTravelRoute = useCallback(
+    (fromPartId: string, toPartId: string) => {
+      const fromPart = parts.find((part) => part.id === fromPartId);
+      setRouteEdit({
+        fromPartId,
+        toPartId,
+        waypoints: (fromPart?.customTravelRoutes?.[toPartId] ?? []).map((point) => ({ ...point })),
+      });
+      setActiveTool('route');
+    },
+    [parts],
+  );
+
+  const handleAddTravelWaypoint = useCallback(
+    (point: { x: number; y: number }) => {
+      if (!routeEdit) return false;
+      if (
+        point.x < 0 ||
+        point.x > settings.bedWidth ||
+        point.y < 0 ||
+        point.y > settings.bedHeight ||
+        routeEdit.waypoints.some((waypoint) => Math.hypot(point.x - waypoint.x, point.y - waypoint.y) < 2)
+      ) {
+        return false;
+      }
+
+      const tooCloseToPart = parts.some((part) => {
+        const outline = getWorldPoints(part);
+        if (isPointInPolygon(point, outline)) return true;
+        return outline.some((vertex, index) =>
+          pointToSegmentDist(point, vertex, outline[(index + 1) % outline.length]) < 2,
+        );
+      });
+      if (tooCloseToPart) return false;
+
+      setRouteEdit((current) =>
+        current ? { ...current, waypoints: [...current.waypoints, { ...point }] } : current,
+      );
+      return true;
+    },
+    [parts, routeEdit, settings.bedHeight, settings.bedWidth],
+  );
+
+  const handleRemoveLastTravelWaypoint = useCallback(() => {
+    setRouteEdit((current) =>
+      current ? { ...current, waypoints: current.waypoints.slice(0, -1) } : current,
+    );
+  }, []);
+
+  const handleFinishTravelRoute = useCallback(
+    (action: 'save' | 'clear' | 'cancel') => {
+      if (action !== 'cancel' && routeEdit) {
+        const fromPart = parts.find((part) => part.id === routeEdit.fromPartId);
+        const toPart = parts.find((part) => part.id === routeEdit.toPartId);
+        const hasExistingRoute = Boolean(
+          fromPart?.customTravelRoutes?.[routeEdit.toPartId] ||
+            toPart?.customTravelRoutes?.[routeEdit.fromPartId],
+        );
+        const waypoints = action === 'save' ? routeEdit.waypoints : [];
+        if (waypoints.length > 0 || hasExistingRoute) {
+          pushHistory(parts);
+          setParts((prev) =>
+            prev.map((part) => {
+              if (part.id !== routeEdit.fromPartId && part.id !== routeEdit.toPartId) return part;
+              const routes = { ...part.customTravelRoutes };
+              if (waypoints.length > 0) {
+                if (part.id === routeEdit.fromPartId) {
+                  routes[routeEdit.toPartId] = waypoints.map((point) => ({ ...point }));
+                } else {
+                  routes[routeEdit.fromPartId] = [...waypoints]
+                    .reverse()
+                    .map((point) => ({ ...point }));
+                }
+              } else {
+                delete routes[routeEdit.fromPartId === part.id ? routeEdit.toPartId : routeEdit.fromPartId];
+              }
+              return {
+                ...part,
+                customTravelRoutes: Object.keys(routes).length > 0 ? routes : undefined,
+              };
+            }),
+          );
+        }
+      }
+      setRouteEdit(null);
+      setActiveTool('select');
+    },
+    [parts, pushHistory, routeEdit],
   );
 
   const handleMoveOrder = useCallback(
@@ -382,6 +740,7 @@ export default function App() {
         name: `${orig.name} copy`,
         order: parts.length,
         locked: false,
+        customTravelRoutes: undefined,
         transform: {
           ...orig.transform,
           x: Math.min(settings.bedWidth - 40, orig.transform.x + 40),
@@ -402,17 +761,31 @@ export default function App() {
         prev
           .filter((p) => p.id !== partId)
           .sort((a, b) => a.order - b.order)
-          .map((p, idx) => ({ ...p, order: idx })),
+          .map((p, idx) => {
+            const routes = { ...p.customTravelRoutes };
+            delete routes[partId];
+            return {
+              ...p,
+              order: idx,
+              customTravelRoutes: Object.keys(routes).length > 0 ? routes : undefined,
+            };
+          }),
       );
+      if (routeEdit?.fromPartId === partId || routeEdit?.toPartId === partId) {
+        setRouteEdit(null);
+        setActiveTool('select');
+      }
       if (selectedPartId === partId) setSelectedPartId(null);
     },
-    [parts, selectedPartId, pushHistory],
+    [parts, routeEdit, selectedPartId, pushHistory],
   );
 
   const handleClearAll = useCallback(() => {
     if (parts.length === 0) return;
     pushHistory(parts);
     setParts([]);
+    setRouteEdit(null);
+    setActiveTool('select');
     setSelectedPartId(null);
     setLastSummary(null);
     setProgressDistMm(0);
@@ -423,6 +796,8 @@ export default function App() {
   const handleLoadSample = useCallback(
     async (sample: SampleSet, shouldOptimize: boolean) => {
       if (isOptimizingRef.current) return;
+      setRouteEdit(null);
+      setActiveTool('select');
       const prevParts = cloneParts(parts);
       const loaded = sample.buildParts(settings.minCornerAngleDeg);
 
@@ -489,6 +864,14 @@ export default function App() {
 
       {activeView === 'workspace' && (
         <main className="relative flex-1 min-h-0 flex overflow-hidden">
+          {sidebarOpen && (
+            <div
+              onClick={() => setSidebarOpen(false)}
+              aria-hidden="true"
+              className="fixed inset-0 z-30 bg-slate-900/25 lg:hidden"
+            />
+          )}
+
           <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
             <DraftingCanvas
               parts={parts}
@@ -509,6 +892,8 @@ export default function App() {
               onUpdatePartTransform={(id, patch) => handleUpdatePartTransform(id, patch, false)}
               onBeginDragHistory={handleBeginDragHistory}
               onPinCorner={handlePinCorner}
+              routeEdit={routeEdit}
+              onAddRouteWaypoint={handleAddTravelWaypoint}
             />
             <SimulationBar
               toolpath={toolpath}
@@ -528,43 +913,43 @@ export default function App() {
           </div>
 
           {sidebarOpen && (
-            <>
-              <div
-                onClick={() => setSidebarOpen(false)}
-                aria-hidden="true"
-                className="fixed inset-0 z-30 bg-slate-900/25 lg:hidden"
-              />
-              <InspectorPanel
-                parts={parts}
-                selectedPartId={selectedPartId}
-                settings={settings}
-                toolpath={toolpath}
-                validation={validation}
-                lastSummary={lastSummary}
-                importUnit={importUnit}
-                importStatus={importStatus}
-                canUndo={undoStack.length > 0}
-                canRedo={redoStack.length > 0}
-                isOptimizing={optimizingJob !== null}
-                onChangeImportUnit={setImportUnit}
-                onImportFiles={handleImportFiles}
-                onClearAll={handleClearAll}
-                onUpdateSettings={handleUpdateSettings}
-                onOptimize={handleOptimize}
-                onUndo={handleUndo}
-                onRedo={handleRedo}
-                onSelectPart={setSelectedPartId}
-                onMoveOrder={handleMoveOrder}
-                onToggleLock={handleToggleLock}
-                onDuplicatePart={handleDuplicatePart}
-                onDeletePart={handleDeletePart}
-                onUpdatePartTransform={handleUpdatePartTransform}
-                onResetPartTransform={handleResetPartTransform}
-                onClearPin={(id) => handleSetPinnedCorner(id, null)}
-                onSetPinnedCorner={handleSetPinnedCorner}
-                onClose={() => setSidebarOpen(false)}
-              />
-            </>
+            <InspectorPanel
+              parts={parts}
+              selectedPartId={selectedPartId}
+              settings={settings}
+              toolpath={toolpath}
+              validation={validation}
+              lastSummary={lastSummary}
+              importUnit={importUnit}
+              importStatus={importStatus}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
+              isOptimizing={optimizingJob !== null}
+              onChangeImportUnit={setImportUnit}
+              onImportFiles={handleImportFiles}
+              onClearAll={handleClearAll}
+              onUpdateSettings={handleUpdateSettings}
+              onOptimize={handleOptimize}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onSelectPart={setSelectedPartId}
+              onMoveOrder={handleMoveOrder}
+              onToggleLock={handleToggleLock}
+              onDuplicatePart={handleDuplicatePart}
+              onDeletePart={handleDeletePart}
+              onUpdatePartTransform={handleUpdatePartTransform}
+              onResizePart={handleResizePart}
+              onResizeImportGroup={handleResizeImportGroup}
+              onResetPartTransform={handleResetPartTransform}
+              onClearPin={(id) => handleSetPinnedCorner(id, null)}
+              onSetPinnedCorner={handleSetPinnedCorner}
+              onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
+              routeEdit={routeEdit}
+              onEditTravelRoute={handleEditTravelRoute}
+              onRemoveLastRouteWaypoint={handleRemoveLastTravelWaypoint}
+              onFinishTravelRoute={handleFinishTravelRoute}
+              onClose={() => setSidebarOpen(false)}
+            />
           )}
         </main>
       )}

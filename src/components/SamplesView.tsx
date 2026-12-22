@@ -57,7 +57,7 @@ export function SamplesView({ minCornerAngleDeg, isOptimizing = false, onLoadSam
         <div className="border-b border-slate-200 pb-5 mb-6 sm:mb-8">
           <h1 className="text-xl font-semibold tracking-tight text-slate-900">Sample Job Library</h1>
           <p className="text-sm text-slate-500 mt-1">
-            Load ready-made foam cutting layouts scaled for the 1150 × 550 mm usable ThermoCut C1/60 sheet (1250 × 600 mm full bed) to test left-strip nesting and corner-to-corner chaining.
+            Load ready-made foam cutting layouts to test left-strip nesting and corner-to-corner chaining.
           </p>
         </div>
 

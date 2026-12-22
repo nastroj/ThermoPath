@@ -1,7 +1,6 @@
 import type { BoundingBox, Point2D } from '../types/cad';
 import {
   dist,
-  getBoundingBox,
   isPointInPolygon,
   normalizeVec,
   pointToSegmentDist,
@@ -15,9 +14,8 @@ export interface ObstaclePoly {
 }
 
 /**
- * Compute outward offset waypoint candidates from a CCW polygon's vertices
- * so a routed hot-wire bridge keeps a comfortable clearance margin away
- * from finished Styrodur faces.
+ * Compute outward offset waypoint candidates from a polygon's vertices so
+ * routed bridges avoid finished part geometry with a small stand-off.
  */
 function buildOffsetWaypoints(
   poly: Point2D[],
@@ -38,7 +36,7 @@ function buildOffsetWaypoints(
   const windingSign = signedArea2 >= 0 ? 1 : -1;
 
   // Reduce dense rounded curves so visibility-graph Dijkstra stays fast even on mobile
-  const maxNodes = 12;
+  const maxNodes = 48;
   const step = n > maxNodes ? Math.ceil(n / maxNodes) : 1;
   const out: Point2D[] = [];
 
@@ -69,18 +67,72 @@ function buildOffsetWaypoints(
     const wx = curr.x + avg.x * miterLen;
     const wy = curr.y + avg.y * miterLen;
 
-    // Keep waypoints inside the bed (with slight 2mm edge allowance)
+    // Keep detour waypoints inside the bed instead of clamping them onto its edges.
     if (wx >= 2 && wx <= bedWidth - 2 && wy >= 2 && wy <= bedHeight - 2) {
       out.push({ x: wx, y: wy });
-    } else {
-      out.push({
-        x: Math.max(2, Math.min(bedWidth - 2, wx)),
-        y: Math.max(2, Math.min(bedHeight - 2, wy)),
-      });
     }
   }
 
   return out;
+}
+
+function buildEndpointEscapeWaypoints(
+  anchor: Point2D,
+  obstacles: ObstaclePoly[],
+  padMm: number,
+): Point2D[] {
+  const candidates: Point2D[] = [];
+  for (const obstacle of obstacles) {
+    const n = obstacle.pts.length;
+    if (n < 3) continue;
+
+    let signedArea2 = 0;
+    for (let i = 0; i < n; i++) {
+      const a = obstacle.pts[i];
+      const b = obstacle.pts[(i + 1) % n];
+      signedArea2 += a.x * b.y - b.x * a.y;
+    }
+    const windingSign = signedArea2 >= 0 ? 1 : -1;
+    const outwardNormals: Point2D[] = [];
+
+    for (let i = 0; i < n; i++) {
+      const a = obstacle.pts[i];
+      const b = obstacle.pts[(i + 1) % n];
+      if (pointToSegmentDist(anchor, a, b) > 0.5) continue;
+
+      const edge = normalizeVec({ x: b.x - a.x, y: b.y - a.y });
+      outwardNormals.push({ x: edge.y * windingSign, y: -edge.x * windingSign });
+    }
+    if (outwardNormals.length === 0) continue;
+
+    const directions = [...outwardNormals];
+    if (outwardNormals.length > 1) {
+      directions.push(
+        normalizeVec(
+          outwardNormals.reduce(
+            (sum, normal) => ({ x: sum.x + normal.x, y: sum.y + normal.y }),
+            { x: 0, y: 0 },
+          ),
+        ),
+      );
+    }
+
+    for (const direction of directions) {
+      if (Math.hypot(direction.x, direction.y) < 1e-6) continue;
+      const candidate = {
+        x: anchor.x + direction.x * padMm,
+        y: anchor.y + direction.y * padMm,
+      };
+      if (
+        !isPointInsideAnyObstacle(candidate, obstacles, 0.1) &&
+        !isSegmentBlocked(anchor, candidate, obstacles) &&
+        !candidates.some((point) => dist(point, candidate) < 0.05)
+      ) {
+        candidates.push(candidate);
+      }
+    }
+  }
+  return candidates;
 }
 
 /** Check if a straight segment crosses any obstacle polygon interior */
@@ -165,10 +217,9 @@ function dijkstraVisibility(nodes: Point2D[], obstacles: ObstaclePoly[]): Point2
 }
 
 /**
- * Compute a guaranteed non-crossing hot-wire bridge path from `start` to `end`.
- * Returns the direct straight line when unobstructed; otherwise builds an
- * obstacle-avoiding visibility graph around all Styrodur parts and returns
- * the shortest detour path along the outside of the foam parts (keeping margin).
+ * Compute a non-crossing hot-wire bridge path from `start` to `end`.
+ * Returns a direct line when clear; otherwise routes around parts using the
+ * shortest available obstacle-avoiding visibility-graph path.
  */
 export function routeSafeBridge(
   start: Point2D,
@@ -177,32 +228,24 @@ export function routeSafeBridge(
   bedWidth: number,
   bedHeight: number,
   clearanceMm: number,
-): { points: Point2D[]; detoured: boolean } {
+): { points: Point2D[] | null; detoured: boolean } {
   // Fast path: straight corner-to-corner bridge is completely clear!
   if (!isSegmentBlocked(start, end, obstacles)) {
     return { points: [start, end], detoured: false };
   }
 
-  // First try routing with a protective wire-clearance halo around parts
+  // Prefer the shortest route; increase the stand-off only when a tighter route fails.
   const safePad = Math.max(3, Math.min(10, clearanceMm * 0.45));
-  const bedMargin = Math.max(4, Math.min(12, safePad));
-
-  // Add the 4 bed perimeter corners as outer escape anchors so a wire can always route around rows
-  const bedCorners: Point2D[] = [
-    { x: bedMargin, y: bedMargin },
-    { x: bedWidth - bedMargin, y: bedMargin },
-    { x: bedWidth - bedMargin, y: bedHeight - bedMargin },
-    { x: bedMargin, y: bedHeight - bedMargin },
-    // Midpoints along top/bottom edges help hug row gaps tightly
-    { x: Math.max(bedMargin, Math.min(bedWidth - bedMargin, start.x)), y: bedMargin },
-    { x: Math.max(bedMargin, Math.min(bedWidth - bedMargin, end.x)), y: bedMargin },
-    { x: Math.max(bedMargin, Math.min(bedWidth - bedMargin, start.x)), y: bedHeight - bedMargin },
-    { x: Math.max(bedMargin, Math.min(bedWidth - bedMargin, end.x)), y: bedHeight - bedMargin },
-  ];
 
   // Collect obstacle-hugging candidate waypoints that sit cleanly outside all parts
-  for (const pad of [safePad, 1.5, 0.6]) {
-    const nodes: Point2D[] = [start, end];
+  for (const pad of [0.6, 1.5, safePad]) {
+    const nodes: Point2D[] = [
+      start,
+      end,
+      ...buildEndpointEscapeWaypoints(start, obstacles, pad),
+      ...buildEndpointEscapeWaypoints(end, obstacles, pad),
+    ];
+    const fixedNodeCount = nodes.length;
 
     for (const obs of obstacles) {
       const offsetPts = buildOffsetWaypoints(obs.pts, pad, bedWidth, bedHeight);
@@ -232,15 +275,9 @@ export function routeSafeBridge(
       }
     }
 
-    for (const bc of bedCorners) {
-      if (!isPointInsideAnyObstacle(bc, obstacles, 0.25)) {
-        nodes.push(bc);
-      }
-    }
-
     // Deduplicate near-identical nodes so Dijkstra stays snappy
-    const dedupNodes: Point2D[] = [start, end];
-    for (let i = 2; i < nodes.length; i++) {
+    const dedupNodes: Point2D[] = nodes.slice(0, fixedNodeCount);
+    for (let i = fixedNodeCount; i < nodes.length; i++) {
       const cand = nodes[i];
       let close = false;
       for (let j = 0; j < dedupNodes.length; j++) {
@@ -258,35 +295,5 @@ export function routeSafeBridge(
     }
   }
 
-  // Last resort: try bounding-box perimeter escape around the whole bed outside all parts
-  const allBb = getBoundingBox(obstacles.flatMap((o) => o.pts));
-  const escapeTopY = Math.min(bedHeight - 2, Math.max(allBb.maxY + 8, start.y, end.y));
-  const escapeBotY = Math.max(2, Math.min(allBb.minY - 8, start.y, end.y));
-  const topCandidate = [
-    start,
-    { x: start.x, y: escapeTopY },
-    { x: end.x, y: escapeTopY },
-    end,
-  ];
-  const botCandidate = [
-    start,
-    { x: start.x, y: escapeBotY },
-    { x: end.x, y: escapeBotY },
-    end,
-  ];
-
-  const topOk =
-    !isSegmentBlocked(topCandidate[0], topCandidate[1], obstacles) &&
-    !isSegmentBlocked(topCandidate[1], topCandidate[2], obstacles) &&
-    !isSegmentBlocked(topCandidate[2], topCandidate[3], obstacles);
-  const botOk =
-    !isSegmentBlocked(botCandidate[0], botCandidate[1], obstacles) &&
-    !isSegmentBlocked(botCandidate[1], botCandidate[2], obstacles) &&
-    !isSegmentBlocked(botCandidate[2], botCandidate[3], obstacles);
-
-  if (topOk) return { points: topCandidate, detoured: true };
-  if (botOk) return { points: botCandidate, detoured: true };
-
-  // Unresolvable (e.g. start or end is physically buried inside an overlapping locked part)
-  return { points: [start, end], detoured: false };
+  return { points: null, detoured: false };
 }

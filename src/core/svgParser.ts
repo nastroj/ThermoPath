@@ -652,10 +652,10 @@ export function parseSvgToParts(
     throw new Error('SVG contains only open strokes or contours smaller than 1 mm².');
   }
 
-  // Center imported artwork cleanly on the ThermoCut bed
+  // Place the imported group at the bed origin (lower-left).
   const combinedBb = getBoundingBox(validContours.flat());
-  const offsetX = Math.max(40, (bedWidth - combinedBb.width) * 0.5) - combinedBb.minX;
-  const offsetY = Math.max(40, (bedHeight - combinedBb.height) * 0.5) - combinedBb.minY;
+  const offsetX = -combinedBb.minX;
+  const offsetY = -combinedBb.minY;
 
   const baseName = fileName.replace(/\.[^.]+$/, '') || 'SVG';
   const warnings: string[] = [];
