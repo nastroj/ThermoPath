@@ -3,10 +3,16 @@ import {
   ArrowDown,
   ArrowUp,
   ChevronDown,
+  Crosshair,
   Download,
   FilePlus2,
+  Hand,
+  Layers,
   ListOrdered,
   Lock,
+  Magnet,
+  Maximize2,
+  MousePointer2,
   Redo2,
   Route,
   Sparkles,
@@ -15,17 +21,32 @@ import {
   Unlock,
   Upload,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   AppView,
+  CanvasTool,
   ComputedToolpath,
   CustomTravelRouteEdit,
+  LayerVisibility,
   PartContour,
 } from '../types/cad';
 
 interface TopBarProps {
   activeView: AppView;
   onChangeView: (view: AppView) => void;
+  activeTool: CanvasTool;
+  snapEnabled: boolean;
+  gridSnapMm: number;
+  layers: LayerVisibility;
+  onChangeTool: (tool: CanvasTool) => void;
+  onToggleSnap: () => void;
+  onToggleLayer: (key: keyof LayerVisibility) => void;
+  zoomScale: number;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onFitBed: () => void;
   parts: PartContour[];
   selectedPartId: string | null;
   toolpath: ComputedToolpath;
@@ -52,9 +73,30 @@ const NAV_ITEMS: { id: AppView; label: string }[] = [
   { id: 'samples', label: 'Samples' },
 ];
 
+const LAYER_ITEMS: { key: keyof LayerVisibility; label: string }[] = [
+  { key: 'parts', label: 'Parts Geometry' },
+  { key: 'bridges', label: 'Toolpath & Bridges' },
+  { key: 'corners', label: 'Corner Markers' },
+  { key: 'centerOfGravity', label: 'Center of Gravity' },
+  { key: 'directionArrows', label: 'Direction Arrows' },
+  { key: 'ghostOriginal', label: 'Original Position' },
+  { key: 'labels', label: 'Cut Order Index' },
+];
+
 export function TopBar({
   activeView,
   onChangeView,
+  activeTool,
+  snapEnabled,
+  gridSnapMm,
+  layers,
+  onChangeTool,
+  onToggleSnap,
+  onToggleLayer,
+  zoomScale,
+  onZoomIn,
+  onZoomOut,
+  onFitBed,
   parts,
   selectedPartId,
   toolpath,
@@ -75,19 +117,28 @@ export function TopBar({
   onQuickExport,
 }: TopBarProps) {
   const [sequenceOpen, setSequenceOpen] = useState(false);
+  const [layersOpen, setLayersOpen] = useState(false);
   const [confirmingNewFile, setConfirmingNewFile] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const layersPopoverRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!sequenceOpen) return;
+    if (!sequenceOpen && !layersOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (sequenceOpen && popoverRef.current && !popoverRef.current.contains(target)) {
         setSequenceOpen(false);
+      }
+      if (layersOpen && layersPopoverRef.current && !layersPopoverRef.current.contains(target)) {
+        setLayersOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSequenceOpen(false);
+      if (e.key === 'Escape') {
+        setSequenceOpen(false);
+        setLayersOpen(false);
+      }
     };
     document.addEventListener('mousedown', handlePointerDown);
     window.addEventListener('keydown', handleKeyDown);
@@ -95,7 +146,7 @@ export function TopBar({
       document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [sequenceOpen]);
+  }, [sequenceOpen, layersOpen]);
 
   useEffect(() => {
     if (!confirmingNewFile) return;
@@ -220,6 +271,35 @@ export function TopBar({
           }}
         />
 
+        <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
+
+        {/* Undo & Redo */}
+        <button
+          type="button"
+          onClick={onUndo}
+          disabled={!canUndo || isOptimizing}
+          title="Undo (Ctrl+Z)"
+          aria-label="Undo"
+          className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        >
+          <Undo2 className="w-3.5 h-3.5" />
+          <span>Undo</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onRedo}
+          disabled={!canRedo || isOptimizing}
+          title="Redo (Ctrl+Shift+Z)"
+          aria-label="Redo"
+          className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        >
+          <Redo2 className="w-3.5 h-3.5" />
+          <span>Redo</span>
+        </button>
+
+        <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
+
         {/* Optimize Path */}
         <button
           type="button"
@@ -260,7 +340,10 @@ export function TopBar({
         <div ref={popoverRef} className="relative">
           <button
             type="button"
-            onClick={() => setSequenceOpen((open) => !open)}
+            onClick={() => {
+              setLayersOpen(false);
+              setSequenceOpen((open) => !open);
+            }}
             aria-expanded={sequenceOpen}
             aria-label={`Cut Sequence (${parts.length})`}
             title="Cut Sequence (List of parts)"
@@ -432,33 +515,200 @@ export function TopBar({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Row 3: CAD tool, snap & layer controls */}
+      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 px-3 sm:px-6 py-1.5 bg-white border-t border-slate-200/80">
+        <button
+          type="button"
+          onClick={() => {
+            setSequenceOpen(false);
+            setLayersOpen(false);
+            onChangeTool('select');
+            if (activeView !== 'workspace') onChangeView('workspace');
+          }}
+          title="Select & Move (V)"
+          aria-label="Select and Move"
+          aria-pressed={activeTool === 'select'}
+          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            activeTool === 'select'
+              ? 'border-blue-600 bg-blue-50 text-blue-800'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <MousePointer2 className="w-3.5 h-3.5" />
+          <span>Move</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSequenceOpen(false);
+            setLayersOpen(false);
+            onChangeTool('corner');
+            if (activeView !== 'workspace') onChangeView('workspace');
+          }}
+          title="Pick Entry Corner (C)"
+          aria-label="Pick Entry Corner"
+          aria-pressed={activeTool === 'corner'}
+          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            activeTool === 'corner'
+              ? 'border-blue-600 bg-blue-50 text-blue-800'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <Crosshair className="w-3.5 h-3.5" />
+          <span>Pick Corner</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSequenceOpen(false);
+            setLayersOpen(false);
+            onChangeTool('route');
+            if (activeView !== 'workspace') onChangeView('workspace');
+          }}
+          title="Route Waypoints"
+          aria-label="Route Waypoints"
+          aria-pressed={activeTool === 'route'}
+          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            activeTool === 'route'
+              ? 'border-orange-500 bg-orange-50 text-orange-800'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <Route className="w-3.5 h-3.5" />
+          <span>Route</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSequenceOpen(false);
+            setLayersOpen(false);
+            onChangeTool('pan');
+            if (activeView !== 'workspace') onChangeView('workspace');
+          }}
+          title="Pan Bed (H / Space)"
+          aria-label="Pan Bed"
+          aria-pressed={activeTool === 'pan'}
+          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            activeTool === 'pan'
+              ? 'border-blue-600 bg-blue-50 text-blue-800'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <Hand className="w-3.5 h-3.5" />
+          <span>Pan</span>
+        </button>
 
         <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
 
-        {/* Undo & Redo */}
         <button
           type="button"
-          onClick={onUndo}
-          disabled={!canUndo || isOptimizing}
-          title="Undo (Ctrl+Z)"
-          aria-label="Undo"
-          className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          onClick={() => {
+            setSequenceOpen(false);
+            setLayersOpen(false);
+            onToggleSnap();
+          }}
+          title={`Toggle ${gridSnapMm} mm grid snap`}
+          aria-label="Toggle grid snap"
+          aria-pressed={snapEnabled}
+          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            snapEnabled
+              ? 'border-blue-600 bg-blue-50 text-blue-800'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+          }`}
         >
-          <Undo2 className="w-3.5 h-3.5" />
-          <span>Undo</span>
+          <Magnet className="w-3.5 h-3.5" />
+          <span>Snap</span>
         </button>
 
-        <button
-          type="button"
-          onClick={onRedo}
-          disabled={!canRedo || isOptimizing}
-          title="Redo (Ctrl+Shift+Z)"
-          aria-label="Redo"
-          className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        <div ref={layersPopoverRef} className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setSequenceOpen(false);
+              setLayersOpen((o) => !o);
+            }}
+            aria-expanded={layersOpen}
+            title="Layer visibility"
+            aria-label="Layer visibility"
+            className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              layersOpen
+                ? 'border-blue-600 bg-blue-50 text-blue-800'
+                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Layers</span>
+            <ChevronDown
+              className={`w-3 h-3 text-slate-400 transition-transform ${layersOpen ? 'rotate-180' : ''}`}
+            />
+          </button>
+          {layersOpen && (
+            <div className="absolute left-0 top-full mt-1.5 w-48 py-1.5 px-2 bg-white border border-slate-200 rounded-md shadow-xl z-50">
+              {LAYER_ITEMS.map((item) => (
+                <label
+                  key={item.key}
+                  className="flex items-center gap-2 px-1.5 py-1 text-xs text-slate-700 hover:bg-slate-50 rounded cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={layers[item.key]}
+                    onChange={() => onToggleLayer(item.key)}
+                    className="accent-blue-700 rounded"
+                  />
+                  <span>{item.label}</span>
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
+
+        {/* Zoom controls */}
+        <div
+          role="group"
+          aria-label="Canvas zoom controls"
+          className="inline-flex items-center border border-slate-300 bg-white rounded-md overflow-hidden shrink-0"
         >
-          <Redo2 className="w-3.5 h-3.5" />
-          <span>Redo</span>
-        </button>
+          <button
+            type="button"
+            onClick={onZoomOut}
+            disabled={activeView !== 'workspace'}
+            aria-label="Zoom out"
+            title="Zoom out"
+            className="px-2 py-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-300 disabled:hover:bg-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <span className="px-1.5 font-mono text-[11px] tabular-nums text-slate-700 min-w-[42px] text-center select-none">
+            {Math.round(zoomScale * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={onZoomIn}
+            disabled={activeView !== 'workspace'}
+            aria-label="Zoom in"
+            title="Zoom in"
+            className="px-2 py-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-300 disabled:hover:bg-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onFitBed}
+            disabled={activeView !== 'workspace'}
+            aria-label="Fit bed to viewport"
+            title="Fit bed (F)"
+            className="px-2 py-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-300 disabled:hover:bg-white border-l border-slate-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
     </header>
   );

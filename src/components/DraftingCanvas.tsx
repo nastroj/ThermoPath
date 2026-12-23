@@ -1,16 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Crosshair,
-  Hand,
-  Layers,
-  Magnet,
-  Maximize2,
-  MousePointer2,
   PanelRightClose,
   PanelRightOpen,
-  Route,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import type {
   CanvasTool,
@@ -49,8 +40,6 @@ interface DraftingCanvasProps {
   isSidebarOpen: boolean;
   onToggleSidebar: () => void;
   onChangeTool: (tool: CanvasTool) => void;
-  onToggleSnap: () => void;
-  onToggleLayer: (key: keyof LayerVisibility) => void;
   onSelectPart: (partId: string | null) => void;
   onUpdatePartTransform: (partId: string, patch: Partial<PartContour['transform']>) => void;
   onBeginDragHistory: () => void;
@@ -59,6 +48,8 @@ interface DraftingCanvasProps {
   onAddRouteWaypoint: (point: Point2D) => boolean;
   onRemoveLastRouteWaypoint: () => void;
   onFinishTravelRoute: (action: 'save' | 'clear' | 'cancel') => void;
+  zoomActionsRef?: { current: { zoomIn: () => void; zoomOut: () => void; fitBed: () => void } | null };
+  onZoomScaleChange?: (scale: number) => void;
 }
 
 interface ViewState {
@@ -116,8 +107,6 @@ export function DraftingCanvas({
   isSidebarOpen,
   onToggleSidebar,
   onChangeTool,
-  onToggleSnap,
-  onToggleLayer,
   onSelectPart,
   onUpdatePartTransform,
   onBeginDragHistory,
@@ -126,6 +115,8 @@ export function DraftingCanvas({
   onAddRouteWaypoint,
   onRemoveLastRouteWaypoint,
   onFinishTravelRoute,
+  zoomActionsRef,
+  onZoomScaleChange,
 }: DraftingCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -141,7 +132,6 @@ export function DraftingCanvas({
     screenPt: Point2D;
   } | null>(null);
   const [routeFeedback, setRouteFeedback] = useState<string | null>(null);
-  const [layersOpen, setLayersOpen] = useState(false);
   const [spacePressed, setSpacePressed] = useState(false);
   const hasUserAdjustedViewRef = useRef(false);
 
@@ -1166,21 +1156,40 @@ export function DraftingCanvas({
     });
   };
 
-  const zoomStep = (multiplier: number) => {
-    const cx = RULER_SIZE + (size.width - RULER_SIZE) * 0.5;
-    const cy = RULER_SIZE + (size.height - RULER_SIZE) * 0.5;
-    hasUserAdjustedViewRef.current = true;
-    setView((prev) => {
-      const nextScale = Math.max(0.05, Math.min(8, prev.scale * multiplier));
-      const worldX = (cx - prev.panX) / prev.scale;
-      const worldY = (prev.panY - cy) / prev.scale;
-      return {
-        scale: nextScale,
-        panX: cx - worldX * nextScale,
-        panY: cy + worldY * nextScale,
-      };
-    });
-  };
+  const zoomStep = useCallback(
+    (multiplier: number) => {
+      const cx = RULER_SIZE + (size.width - RULER_SIZE) * 0.5;
+      const cy = RULER_SIZE + (size.height - RULER_SIZE) * 0.5;
+      hasUserAdjustedViewRef.current = true;
+      setView((prev) => {
+        const nextScale = Math.max(0.05, Math.min(8, prev.scale * multiplier));
+        const worldX = (cx - prev.panX) / prev.scale;
+        const worldY = (prev.panY - cy) / prev.scale;
+        return {
+          scale: nextScale,
+          panX: cx - worldX * nextScale,
+          panY: cy + worldY * nextScale,
+        };
+      });
+    },
+    [size.width, size.height],
+  );
+
+  useEffect(() => {
+    onZoomScaleChange?.(view.scale);
+  }, [view.scale, onZoomScaleChange]);
+
+  useEffect(() => {
+    if (!zoomActionsRef) return;
+    zoomActionsRef.current = {
+      zoomIn: () => zoomStep(1.25),
+      zoomOut: () => zoomStep(1 / 1.25),
+      fitBed: handleFitBedClick,
+    };
+    return () => {
+      zoomActionsRef.current = null;
+    };
+  }, [zoomActionsRef, zoomStep, handleFitBedClick]);
 
   const cursorClass =
     spacePressed || activeTool === 'pan'
@@ -1188,16 +1197,6 @@ export function DraftingCanvas({
       : activeTool === 'corner' || activeTool === 'route'
         ? 'cursor-crosshair'
         : 'cursor-default';
-
-  const layerItems: { key: keyof LayerVisibility; label: string }[] = [
-    { key: 'parts', label: 'Parts Geometry' },
-    { key: 'bridges', label: 'Toolpath & Bridges' },
-    { key: 'corners', label: 'Corner Markers' },
-    { key: 'centerOfGravity', label: 'Center of Gravity' },
-    { key: 'directionArrows', label: 'Direction Arrows' },
-    { key: 'ghostOriginal', label: 'Original Position' },
-    { key: 'labels', label: 'Cut Order Index' },
-  ];
 
   return (
     <div ref={containerRef} className="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-slate-100">
@@ -1215,153 +1214,8 @@ export function DraftingCanvas({
         onWheel={handleWheel}
       />
 
-      {/* Floating top-left CAD tool strip (compact icon-only on narrow phones) */}
-      <div className="absolute top-8 sm:top-9 left-8 sm:left-9 flex items-center gap-0.5 sm:gap-1 p-1 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-md shadow-xs select-none">
-        <button
-          type="button"
-          onClick={() => onChangeTool('select')}
-          title="Select & Move (V)"
-          aria-label="Select and Move"
-          className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-            activeTool === 'select'
-              ? 'bg-blue-50 text-blue-700'
-              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-          }`}
-        >
-          <MousePointer2 className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Move</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onChangeTool('corner')}
-          title="Pick Entry Corner (C)"
-          aria-label="Pick Entry Corner"
-          className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-            activeTool === 'corner'
-              ? 'bg-blue-50 text-blue-700'
-              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-          }`}
-        >
-          <Crosshair className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Pick Corner</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onChangeTool('route')}
-          title="Route Waypoints"
-          aria-label="Route Waypoints"
-          className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-            activeTool === 'route'
-              ? 'bg-orange-50 text-orange-700'
-              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-          }`}
-        >
-          <Route className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Route</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onChangeTool('pan')}
-          title="Pan Bed (H / Space)"
-          aria-label="Pan Bed"
-          className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-            activeTool === 'pan'
-              ? 'bg-blue-50 text-blue-700'
-              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-          }`}
-        >
-          <Hand className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Pan</span>
-        </button>
-
-        <div className="w-px h-5 bg-slate-200 mx-0.5" aria-hidden="true" />
-
-        <button
-          type="button"
-          onClick={onToggleSnap}
-          title={`Toggle ${settings.gridSnapMm} mm grid snap`}
-          aria-label="Toggle grid snap"
-          className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-            settings.snapEnabled
-              ? 'bg-blue-50 text-blue-700'
-              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
-          }`}
-        >
-          <Magnet className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Snap</span>
-        </button>
-
-        <div className="relative">
-          <button
-            type="button"
-            onClick={() => setLayersOpen((o) => !o)}
-            title="Layer visibility"
-            aria-label="Layer visibility"
-            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-              layersOpen
-                ? 'bg-slate-100 text-slate-900'
-                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Layers</span>
-          </button>
-          {layersOpen && (
-            <div className="absolute left-0 top-full mt-1.5 w-48 py-1.5 px-2 bg-white border border-slate-200 rounded-md shadow-md z-20">
-              {layerItems.map((item) => (
-                <label
-                  key={item.key}
-                  className="flex items-center gap-2 px-1.5 py-1 text-xs text-slate-700 hover:bg-slate-50 rounded cursor-pointer"
-                >
-                  <input
-                    type="checkbox"
-                    checked={layers[item.key]}
-                    onChange={() => onToggleLayer(item.key)}
-                    className="accent-blue-700 rounded"
-                  />
-                  <span>{item.label}</span>
-                </label>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Top-right inspector toggle + zoom controls */}
+      {/* Top-right inspector toggle */}
       <div className="absolute top-8 sm:top-9 right-2.5 sm:right-3 flex items-center gap-1.5 select-none">
-        <div className="hidden md:flex items-center gap-0.5 p-1 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-md shadow-xs">
-          <button
-            type="button"
-            onClick={() => zoomStep(1 / 1.25)}
-            aria-label="Zoom out"
-            title="Zoom out"
-            className="p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 rounded"
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <span className="px-1.5 font-mono text-[11px] tabular-nums text-slate-600 min-w-[42px] text-center">
-            {Math.round(view.scale * 100)}%
-          </span>
-          <button
-            type="button"
-            onClick={() => zoomStep(1.25)}
-            aria-label="Zoom in"
-            title="Zoom in"
-            className="p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 rounded"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={handleFitBedClick}
-            aria-label="Fit bed to viewport"
-            title="Fit bed (F)"
-            className="p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 rounded"
-          >
-            <Maximize2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
         <button
           type="button"
           onClick={onToggleSidebar}
@@ -1380,37 +1234,6 @@ export function DraftingCanvas({
             <PanelRightOpen className="w-3.5 h-3.5" />
           )}
           <span>Inspector</span>
-        </button>
-      </div>
-
-      {/* Mobile bottom-right zoom cluster */}
-      <div className="md:hidden absolute bottom-2.5 right-2.5 flex items-center gap-0.5 p-1 bg-white/95 backdrop-blur-xs border border-slate-200 rounded-md shadow-xs select-none">
-        <button
-          type="button"
-          onClick={() => zoomStep(1 / 1.25)}
-          aria-label="Zoom out"
-          className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
-        >
-          <ZoomOut className="w-3.5 h-3.5" />
-        </button>
-        <span className="px-1 font-mono text-[10px] tabular-nums text-slate-600 min-w-[34px] text-center">
-          {Math.round(view.scale * 100)}%
-        </span>
-        <button
-          type="button"
-          onClick={() => zoomStep(1.25)}
-          aria-label="Zoom in"
-          className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
-        >
-          <ZoomIn className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={handleFitBedClick}
-          aria-label="Fit bed to viewport"
-          className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
-        >
-          <Maximize2 className="w-3.5 h-3.5" />
         </button>
       </div>
 

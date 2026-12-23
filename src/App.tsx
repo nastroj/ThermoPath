@@ -77,6 +77,12 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
+  const [canvasZoomScale, setCanvasZoomScale] = useState(0.65);
+  const canvasZoomActionsRef = useRef<{
+    zoomIn: () => void;
+    zoomOut: () => void;
+    fitBed: () => void;
+  } | null>(null);
 
   // Undo / Redo stacks
   const [undoStack, setUndoStack] = useState<PartContour[][]>([]);
@@ -863,6 +869,17 @@ export default function App() {
       <TopBar
         activeView={activeView}
         onChangeView={setActiveView}
+        activeTool={activeTool}
+        snapEnabled={settings.snapEnabled}
+        gridSnapMm={settings.gridSnapMm}
+        layers={layers}
+        onChangeTool={setActiveTool}
+        onToggleSnap={() => handleUpdateSettings({ snapEnabled: !settings.snapEnabled })}
+        onToggleLayer={handleToggleLayer}
+        zoomScale={canvasZoomScale}
+        onZoomIn={() => canvasZoomActionsRef.current?.zoomIn()}
+        onZoomOut={() => canvasZoomActionsRef.current?.zoomOut()}
+        onFitBed={() => canvasZoomActionsRef.current?.fitBed()}
         parts={parts}
         selectedPartId={selectedPartId}
         toolpath={toolpath}
@@ -910,8 +927,6 @@ export default function App() {
               isSidebarOpen={sidebarOpen}
               onToggleSidebar={() => setSidebarOpen((open) => !open)}
               onChangeTool={setActiveTool}
-              onToggleSnap={() => handleUpdateSettings({ snapEnabled: !settings.snapEnabled })}
-              onToggleLayer={handleToggleLayer}
               onSelectPart={setSelectedPartId}
               onUpdatePartTransform={(id, patch) => handleUpdatePartTransform(id, patch, false)}
               onBeginDragHistory={handleBeginDragHistory}
@@ -920,6 +935,8 @@ export default function App() {
               onAddRouteWaypoint={handleAddTravelWaypoint}
               onRemoveLastRouteWaypoint={handleRemoveLastTravelWaypoint}
               onFinishTravelRoute={handleFinishTravelRoute}
+              zoomActionsRef={canvasZoomActionsRef}
+              onZoomScaleChange={setCanvasZoomScale}
             />
             <SimulationBar
               toolpath={toolpath}
