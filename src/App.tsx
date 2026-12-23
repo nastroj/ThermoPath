@@ -875,6 +875,7 @@ export default function App() {
           void handleImportFiles(files);
           setActiveView('workspace');
         }}
+        onOptimize={handleOptimize}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onSelectPart={setSelectedPartId}
@@ -951,7 +952,6 @@ export default function App() {
               onChangeImportUnit={setImportUnit}
               onImportFiles={handleImportFiles}
               onUpdateSettings={handleUpdateSettings}
-              onOptimize={handleOptimize}
               onUpdatePartTransform={handleUpdatePartTransform}
               onResizePart={handleResizePart}
               onResizeImportGroup={handleResizeImportGroup}
@@ -960,7 +960,6 @@ export default function App() {
               onClearPin={(id) => handleSetPinnedCorner(id, null)}
               onSetPinnedCorner={handleSetPinnedCorner}
               onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
-              routeEdit={routeEdit}
               onClose={() => setSidebarOpen(false)}
             />
           )}

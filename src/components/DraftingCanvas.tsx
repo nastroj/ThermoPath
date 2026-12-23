@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Crosshair,
   Hand,
@@ -130,6 +130,7 @@ export function DraftingCanvas({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ width: 900, height: 560 });
+  const [hasMeasuredSize, setHasMeasuredSize] = useState(false);
   const [view, setView] = useState<ViewState>({ scale: 0.65, panX: 64, panY: 500 });
   const [cursorMm, setCursorMm] = useState<Point2D | null>(null);
   const [hoverCorner, setHoverCorner] = useState<{
@@ -142,7 +143,7 @@ export function DraftingCanvas({
   const [routeFeedback, setRouteFeedback] = useState<string | null>(null);
   const [layersOpen, setLayersOpen] = useState(false);
   const [spacePressed, setSpacePressed] = useState(false);
-  const hasAutoFittedRef = useRef(false);
+  const hasUserAdjustedViewRef = useRef(false);
 
   const dragRef = useRef<
     | { kind: 'none' }
@@ -164,19 +165,28 @@ export function DraftingCanvas({
   >({ kind: 'none' });
 
   const fitBedToView = useCallback(() => {
-    const availW = Math.max(200, size.width - RULER_SIZE - 56);
-    const availH = Math.max(200, size.height - RULER_SIZE - 76);
+    const isNarrow = size.width < 640;
+    const padX = isNarrow ? 20 : 56;
+    const padTop = isNarrow ? 54 : 44;
+    const padBottom = isNarrow ? 52 : 36;
+    const availW = Math.max(80, size.width - RULER_SIZE - padX);
+    const availH = Math.max(80, size.height - RULER_SIZE - padTop - padBottom);
     const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
-    const clampedScale = Math.max(0.15, Math.min(4, scale));
+    const clampedScale = Math.max(0.05, Math.min(4, scale));
     const bedPxW = settings.bedWidth * clampedScale;
     const bedPxH = settings.bedHeight * clampedScale;
     const panX = RULER_SIZE + (size.width - RULER_SIZE - bedPxW) * 0.5;
-    const panY = RULER_SIZE + (size.height - RULER_SIZE + bedPxH) * 0.5;
+    const panY = RULER_SIZE + padTop + (availH - bedPxH) * 0.5 + bedPxH;
     setView({ scale: clampedScale, panX, panY });
   }, [size.width, size.height, settings.bedWidth, settings.bedHeight]);
 
-  // Observe container resize
-  useEffect(() => {
+  const handleFitBedClick = useCallback(() => {
+    hasUserAdjustedViewRef.current = false;
+    fitBedToView();
+  }, [fitBedToView]);
+
+  // Measure container size synchronously before paint and observe resizes
+  useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const update = () => {
@@ -185,6 +195,7 @@ export function DraftingCanvas({
         const nextW = Math.floor(rect.width);
         const nextH = Math.floor(rect.height);
         setSize((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
+        setHasMeasuredSize(true);
       }
     };
     update();
@@ -193,13 +204,13 @@ export function DraftingCanvas({
     return () => ro.disconnect();
   }, []);
 
-  // Auto-fit once container size settles
-  useEffect(() => {
-    if (!hasAutoFittedRef.current && size.width > 200 && size.height > 200) {
-      hasAutoFittedRef.current = true;
+  // Auto-fit once the real container size is measured, and keep fitted on resize/bed change
+  // until the user manually pans or zooms.
+  useLayoutEffect(() => {
+    if (hasMeasuredSize && !hasUserAdjustedViewRef.current) {
       fitBedToView();
     }
-  }, [size.width, size.height, fitBedToView]);
+  }, [hasMeasuredSize, fitBedToView]);
 
   // Keyboard shortcuts (Space pan, V select, C corner, F fit)
   useEffect(() => {
@@ -215,7 +226,7 @@ export function DraftingCanvas({
       } else if (e.key === 'h' || e.key === 'H') {
         onChangeTool('pan');
       } else if (e.key === 'f' || e.key === 'F') {
-        fitBedToView();
+        handleFitBedClick();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -227,7 +238,7 @@ export function DraftingCanvas({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [onChangeTool, fitBedToView]);
+  }, [onChangeTool, handleFitBedClick]);
 
   const mmToScreen = useCallback(
     (p: Point2D): Point2D => ({
@@ -1099,6 +1110,9 @@ export function DraftingCanvas({
 
     const d = dragRef.current;
     if (d.kind === 'pan') {
+      if (Math.hypot(sx - d.startX, sy - d.startY) > 2) {
+        hasUserAdjustedViewRef.current = true;
+      }
       setView((prev) => ({
         ...prev,
         panX: d.startPanX + (sx - d.startX),
@@ -1139,8 +1153,9 @@ export function DraftingCanvas({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    hasUserAdjustedViewRef.current = true;
     setView((prev) => {
-      const nextScale = Math.max(0.15, Math.min(8, prev.scale * factor));
+      const nextScale = Math.max(0.05, Math.min(8, prev.scale * factor));
       const worldX = (sx - prev.panX) / prev.scale;
       const worldY = (prev.panY - sy) / prev.scale;
       return {
@@ -1154,8 +1169,9 @@ export function DraftingCanvas({
   const zoomStep = (multiplier: number) => {
     const cx = RULER_SIZE + (size.width - RULER_SIZE) * 0.5;
     const cy = RULER_SIZE + (size.height - RULER_SIZE) * 0.5;
+    hasUserAdjustedViewRef.current = true;
     setView((prev) => {
-      const nextScale = Math.max(0.15, Math.min(8, prev.scale * multiplier));
+      const nextScale = Math.max(0.05, Math.min(8, prev.scale * multiplier));
       const worldX = (cx - prev.panX) / prev.scale;
       const worldY = (prev.panY - cy) / prev.scale;
       return {
@@ -1337,7 +1353,7 @@ export function DraftingCanvas({
           </button>
           <button
             type="button"
-            onClick={fitBedToView}
+            onClick={handleFitBedClick}
             aria-label="Fit bed to viewport"
             title="Fit bed (F)"
             className="p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 rounded"
@@ -1390,7 +1406,7 @@ export function DraftingCanvas({
         </button>
         <button
           type="button"
-          onClick={fitBedToView}
+          onClick={handleFitBedClick}
           aria-label="Fit bed to viewport"
           className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
         >

@@ -1,4 +1,8 @@
-import { DEFAULT_MACHINE_SETTINGS, type MachineSettings } from '../types/cad';
+import {
+  DEFAULT_MACHINE_SETTINGS,
+  MAX_FEED_RATE_MM_PER_SEC,
+  type MachineSettings,
+} from '../types/cad';
 
 const SETTINGS_KEY = 'thermopath_machine_settings_v2';
 
@@ -14,7 +18,7 @@ export function loadMachineSettings(): MachineSettings {
       bedHeight: Math.max(100, Math.min(3000, Number(parsed.bedHeight) || DEFAULT_MACHINE_SETTINGS.bedHeight)),
       clearanceMm: Math.max(0, Math.min(200, Number.isFinite(parsed.clearanceMm) ? Number(parsed.clearanceMm) : DEFAULT_MACHINE_SETTINGS.clearanceMm)),
       minCornerAngleDeg: Math.max(5, Math.min(140, Number(parsed.minCornerAngleDeg) || DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg)),
-      feedRateMmPerSec: Math.max(1, Math.min(120, Number(parsed.feedRateMmPerSec) || DEFAULT_MACHINE_SETTINGS.feedRateMmPerSec)),
+      feedRateMmPerSec: Math.max(1, Math.min(MAX_FEED_RATE_MM_PER_SEC, Number(parsed.feedRateMmPerSec) || DEFAULT_MACHINE_SETTINGS.feedRateMmPerSec)),
       gridSnapMm: Math.max(1, Math.min(100, Number(parsed.gridSnapMm) || DEFAULT_MACHINE_SETTINGS.gridSnapMm)),
       allowMirroring: Boolean(parsed.allowMirroring),
       balanceGravityRotation:

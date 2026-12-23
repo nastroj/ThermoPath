@@ -10,17 +10,17 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type {
-  ComputedToolpath,
-  CornerLoopMode,
-  CustomTravelRouteEdit,
-  ImportUnit,
-  MachineSettings,
-  OptimizationSummary,
-  PartContour,
-  RotationMode,
-  StartEdge,
-  ValidationResult,
+import {
+  MAX_FEED_RATE_MM_PER_SEC,
+  type ComputedToolpath,
+  type CornerLoopMode,
+  type ImportUnit,
+  type MachineSettings,
+  type OptimizationSummary,
+  type PartContour,
+  type RotationMode,
+  type StartEdge,
+  type ValidationResult,
 } from '../types/cad';
 import {
   getBoundingBox,
@@ -43,7 +43,6 @@ interface InspectorPanelProps {
   onChangeImportUnit: (unit: ImportUnit) => void;
   onImportFiles: (files: FileList | File[]) => void;
   onUpdateSettings: (patch: Partial<MachineSettings>) => void;
-  onOptimize: () => void;
   onUpdatePartTransform: (partId: string, patch: Partial<PartContour['transform']>, recordHistory?: boolean) => void;
   onResizePart: (partId: string, width: number, height: number) => void;
   onResizeImportGroup: (importGroupId: string, width: number, height: number) => void;
@@ -52,7 +51,6 @@ interface InspectorPanelProps {
   onClearPin: (partId: string) => void;
   onSetPinnedCorner: (partId: string, cornerIndex: number | null) => void;
   onSetPinnedExitCorner: (partId: string, cornerIndex: number | null) => void;
-  routeEdit: CustomTravelRouteEdit | null;
   onClose?: () => void;
 }
 
@@ -69,7 +67,6 @@ export function InspectorPanel({
   onChangeImportUnit,
   onImportFiles,
   onUpdateSettings,
-  onOptimize,
   onUpdatePartTransform,
   onResizePart,
   onResizeImportGroup,
@@ -78,7 +75,6 @@ export function InspectorPanel({
   onClearPin,
   onSetPinnedCorner,
   onSetPinnedExitCorner,
-  routeEdit,
   onClose,
 }: InspectorPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -432,14 +428,24 @@ export function InspectorPanel({
               className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
             />
           </label>
-          <label className="block">
-            <span className="text-[11px] text-slate-500 block mb-1">Feed (mm/s)</span>
+          <label className="block" title="Machine limit: 16.7 mm/s (1000 mm/min)">
+            <span className="flex items-baseline justify-between gap-1 text-[11px] text-slate-500 mb-1">
+              <span>Feed (mm/s)</span>
+              <span className="text-[10px] text-slate-400 font-mono tabular-nums">≤{MAX_FEED_RATE_MM_PER_SEC}</span>
+            </span>
             <input
               type="number"
               min={1}
-              max={120}
+              max={MAX_FEED_RATE_MM_PER_SEC}
+              step={0.1}
               value={settings.feedRateMmPerSec}
-              onChange={(e) => onUpdateSettings({ feedRateMmPerSec: Math.max(1, Number(e.target.value) || 12) })}
+              onChange={(e) => {
+                const raw = Number(e.target.value);
+                const next = Number.isFinite(raw) ? raw : 12;
+                onUpdateSettings({
+                  feedRateMmPerSec: Math.max(1, Math.min(MAX_FEED_RATE_MM_PER_SEC, next)),
+                });
+              }}
               className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
             />
           </label>
@@ -646,16 +652,6 @@ export function InspectorPanel({
             <span>Keep manually pinned corners</span>
           </label>
         </div>
-
-        {/* Optimize button */}
-        <button
-          type="button"
-          onClick={onOptimize}
-          disabled={parts.length === 0 || isOptimizing || Boolean(routeEdit)}
-          className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1"
-        >
-          {isOptimizing ? 'Optimizing…' : 'Optimize Path'}
-        </button>
 
         {/* Optimization result summary (clean text, no pills) */}
         {lastSummary && (

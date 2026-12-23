@@ -9,6 +9,7 @@ import {
   Lock,
   Redo2,
   Route,
+  Sparkles,
   Trash2,
   Undo2,
   Unlock,
@@ -34,6 +35,7 @@ interface TopBarProps {
   isOptimizing?: boolean;
   onNewFile: () => void;
   onImportFiles: (files: FileList | File[]) => void;
+  onOptimize: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSelectPart: (partId: string) => void;
@@ -62,6 +64,7 @@ export function TopBar({
   isOptimizing = false,
   onNewFile,
   onImportFiles,
+  onOptimize,
   onUndo,
   onRedo,
   onSelectPart,
@@ -217,6 +220,21 @@ export function TopBar({
           }}
         />
 
+        {/* Optimize Path */}
+        <button
+          type="button"
+          onClick={() => {
+            setSequenceOpen(false);
+            onOptimize();
+          }}
+          disabled={parts.length === 0 || isOptimizing || Boolean(routeEdit)}
+          title="Arrange parts and optimize cut path"
+          className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 border border-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:border-slate-300 disabled:text-slate-500 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>{isOptimizing ? 'Optimizing…' : 'Optimize Path'}</span>
+        </button>
+
         {/* Export */}
         <button
           type="button"
@@ -226,10 +244,10 @@ export function TopBar({
           }}
           disabled={parts.length === 0}
           title="Export DXF / PLT cut file"
-          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
             activeView === 'export'
-              ? 'text-white bg-blue-800 border border-blue-800'
-              : 'text-white bg-blue-700 border border-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:border-slate-300 disabled:text-slate-500'
+              ? 'border-blue-600 bg-blue-50 text-blue-800'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white'
           }`}
         >
           <Download className="w-3.5 h-3.5" />

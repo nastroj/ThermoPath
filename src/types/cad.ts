@@ -252,6 +252,8 @@ export interface SampleSet {
   buildParts: (minCornerAngleDeg: number) => PartContour[];
 }
 
+export const MAX_FEED_RATE_MM_PER_SEC = 16.7; // ~1000 mm/min machine limit
+
 export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   bedWidth: 1150,
   bedHeight: 550,

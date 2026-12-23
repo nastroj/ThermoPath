@@ -14,7 +14,12 @@ import {
   signedPolygonArea,
 } from './geometry';
 import { generateDxfExport, generatePltExport } from './exporters';
-import { autoOptimizeParts, computeToolpath, validateLayoutAndToolpath } from './optimizer';
+import {
+  autoOptimizeParts,
+  computeToolpath,
+  packUnlockedParts,
+  validateLayoutAndToolpath,
+} from './optimizer';
 import { SAMPLE_SETS } from './samples';
 
 function makeSettings(patch: Partial<MachineSettings>): MachineSettings {
@@ -516,6 +521,48 @@ test('all 24 samples pass validation with 1 mm kerf and sharp corner loops enabl
     assert.equal(validation.isValid, true, `${sample.id} must be valid with kerf=1 and sharp corner loops`);
   }
 });
+
+test('packUnlockedParts explores multiple orders and rotations while keeping valid clearances and locked angles', () => {
+  const parts = [
+    ...Array.from({ length: 6 }, (_, i) => {
+      const p = lShape(120 + i * 110, 140);
+      p.id = `l_${i}`;
+      p.name = `L-${i + 1}`;
+      p.order = i;
+      return p;
+    }),
+    ...Array.from({ length: 3 }, (_, i) => {
+      const p = rectangle(150 + i * 160, 320, 140, 48);
+      p.id = `bar_${i}`;
+      p.name = `Bar-${i + 1}`;
+      p.order = 6 + i;
+      return p;
+    }),
+  ];
+
+  const freeSettings = makeSettings({ rotationMode: 'free', clearanceMm: 6 });
+  const packed = packUnlockedParts(parts, freeSettings);
+  assert.equal(packed.length, parts.length);
+  const freeTp = computeToolpath(packed, freeSettings);
+  assert.equal(freeTp.totalParts, parts.length);
+
+  const opt = autoOptimizeParts(parts, freeSettings);
+  const freeVal = validateLayoutAndToolpath(
+    opt.parts,
+    computeToolpath(opt.parts, freeSettings),
+    freeSettings,
+  );
+  assert.equal(freeVal.isValid, true, 'multi-pass packed mixed layout must remain valid after optimization');
+
+  // Respects locked rotation mode
+  const lockedSettings = makeSettings({ rotationMode: 'locked', clearanceMm: 6 });
+  const lockedPacked = packUnlockedParts(parts, lockedSettings);
+  for (let i = 0; i < parts.length; i++) {
+    const orig = parts.find((p) => p.id === lockedPacked[i].id)!;
+    assert.equal(lockedPacked[i].transform.rotationDeg, orig.transform.rotationDeg);
+  }
+});
+
 
 
 
