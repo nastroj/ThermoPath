@@ -5,6 +5,8 @@ import {
   refinePartRotationsForBridges,
   toolpathRoutingCost,
 } from './optimizerOrdering';
+import { packAsPairs } from './pairing';
+import { getWorldPoints } from './geometry';
 import { computeToolpath, getStartAnchor } from './optimizerPath';
 import { validateLayoutAndToolpath } from './optimizerValidation';
 
@@ -20,6 +22,7 @@ export { computeToolpath, getStartAnchor, packUnlockedParts, validateLayoutAndTo
 export function autoOptimizeParts(
   parts: PartContour[],
   settings: MachineSettings,
+  onProgress: (fraction: number) => void = () => {},
 ): { parts: PartContour[]; summary: OptimizationSummary } {
   const t0 = performance.now();
   const beforeTp = computeToolpath(parts, settings);
@@ -68,7 +71,9 @@ export function autoOptimizeParts(
     return toolpathRoutingCost(roTp, varSettings) + 1 < toolpathRoutingCost(rfTp, varSettings) ? ro : rf;
   };
 
+  onProgress(0.05);
   let finalParts = optimizeVariant(settings);
+  onProgress(0.4);
   let afterTp = computeToolpath(finalParts, settings);
 
   // Only check 90°-aligned orientations if free/15° rotation actually tilted any unlocked part off-axis
@@ -84,6 +89,7 @@ export function autoOptimizeParts(
     }
   }
 
+  onProgress(0.6);
   // Only check unmirrored fallback if mirroring actually flipped at least one part
   if (settings.allowMirroring && finalParts.some((p) => p.transform.flipX)) {
     const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false });
@@ -93,6 +99,34 @@ export function autoOptimizeParts(
       afterTp = unmirroredTp;
     }
   }
+
+  onProgress(0.75);
+  // Try interlocking identical parts; keep it only if it is valid and clearly more compact.
+  const paired = preserveCustomRoutes ? null : packAsPairs(parts, settings);
+  if (paired) {
+    const candidate = optimizeSequenceOrder(paired, settings, false);
+    const candidateTp = computeToolpath(candidate, settings);
+    const next = validateLayoutAndToolpath(candidate, candidateTp, settings);
+    const current = validateLayoutAndToolpath(finalParts, afterTp, settings);
+    const width = (list: PartContour[]) =>
+      Math.max(0, ...list.flatMap((p) => getWorldPoints(p)).map((v) => v.x).filter((x) => x <= settings.bedWidth));
+    const fewerOut = next.outOfBoundsPartIds.length < current.outOfBoundsPartIds.length;
+    const narrower =
+      next.outOfBoundsPartIds.length === current.outOfBoundsPartIds.length &&
+      width(candidate) + 5 < width(finalParts);
+    if (
+      (fewerOut || narrower) &&
+      next.overlappingPairs.length === 0 &&
+      next.bridgeCrossings.length <= current.bridgeCrossings.length &&
+      next.cutPathClearanceIssues.length <= current.cutPathClearanceIssues.length &&
+      next.uncompletedPartWirePassViolations.length <= current.uncompletedPartWirePassViolations.length &&
+      next.unroutedTravelCount <= current.unroutedTravelCount
+    ) {
+      finalParts = candidate;
+      afterTp = candidateTp;
+    }
+  }
+  onProgress(0.95);
 
   let afterVal = validateLayoutAndToolpath(finalParts, afterTp, settings);
   if (

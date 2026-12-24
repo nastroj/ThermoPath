@@ -9,6 +9,7 @@ export interface OptimizeWorkerRequest {
 
 export interface OptimizeWorkerResponse {
   id: number;
+  progress?: number;
   result?: { parts: PartContour[]; summary: OptimizationSummary };
   error?: string;
 }
@@ -21,7 +22,9 @@ const workerScope = self as unknown as {
 workerScope.onmessage = (event: MessageEvent<OptimizeWorkerRequest>) => {
   const { id, parts, settings } = event.data;
   try {
-    const result = autoOptimizeParts(parts, settings);
+    const result = autoOptimizeParts(parts, settings, (progress) =>
+      workerScope.postMessage({ id, progress }),
+    );
     workerScope.postMessage({ id, result });
   } catch (err) {
     const error = err instanceof Error ? err.message : 'Optimization failed in worker.';

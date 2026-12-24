@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { cancelOptimize, onOptimizeProgress } from '../core/runOptimizeAsync';
 
 interface OptimizeProgressModalProps {
   open: boolean;
@@ -13,6 +14,14 @@ export function OptimizeProgressModal({
   partCount,
 }: OptimizeProgressModalProps) {
   const [elapsedMs, setElapsedMs] = useState(0);
+
+  const [progress, setProgress] = useState(0);
+
+  useEffect(() => {
+    setProgress(0);
+    onOptimizeProgress(open ? setProgress : null);
+    return () => onOptimizeProgress(null);
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -62,7 +71,10 @@ export function OptimizeProgressModal({
 
         <div className="space-y-1.5">
           <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-            <div className="h-full w-2/5 rounded-full bg-blue-700 cad-indeterminate-bar" />
+            <div
+              className="h-full rounded-full bg-blue-700 transition-[width]"
+              style={{ width: `${Math.max(3, progress * 100)}%` }}
+            />
           </div>
           <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
             <span>Nesting sheet & routing non-crossing bridges</span>
@@ -71,6 +83,13 @@ export function OptimizeProgressModal({
             </span>
           </div>
         </div>
+        <button
+          type="button"
+          onClick={cancelOptimize}
+          className="w-full py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-100"
+        >
+          Cancel
+        </button>
       </div>
     </div>
   );

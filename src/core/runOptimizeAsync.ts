@@ -14,6 +14,18 @@ interface PendingJob {
 
 let sharedWorker: Worker | null = null;
 let nextJobId = 1;
+let progressListener: ((fraction: number) => void) | null = null;
+
+export function onOptimizeProgress(listener: typeof progressListener) {
+  progressListener = listener;
+}
+
+export function cancelOptimize() {
+  sharedWorker?.terminate();
+  sharedWorker = null;
+  for (const job of pendingJobs.values()) job.reject(new Error('Optimization cancelled.'));
+  pendingJobs.clear();
+}
 const pendingJobs = new Map<number, PendingJob>();
 
 function runOnMainThreadDeferred(
@@ -46,7 +58,11 @@ function getOrCreateWorker(): Worker | null {
       type: 'module',
     });
     worker.onmessage = (event: MessageEvent<OptimizeWorkerResponse>) => {
-      const { id, result, error } = event.data;
+      const { id, result, error, progress } = event.data;
+      if (progress !== undefined) {
+        progressListener?.(progress);
+        return;
+      }
       const pending = pendingJobs.get(id);
       if (!pending) return;
       pendingJobs.delete(id);
