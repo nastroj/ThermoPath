@@ -14,6 +14,7 @@ import {
   polygonsOverlapOrTooClose,
   signedPolygonArea,
 } from './geometry';
+import { BoundingBoxSpatialIndex } from './spatialIndex';
 
 /** Fast evenly-spaced sub-polygon proxy for high-speed collision checks on smooth curves */
 export function simplifyLoop(pts: Point2D[], maxVerts = 18): Point2D[] {
@@ -346,12 +347,15 @@ function runPackingPass(
   }));
   const clonedById = new Map(cloned.map((p) => [p.id, p]));
   const placed: PlacedItem[] = [...lockedItems];
+  // Broad-phase index: exact AABB and polygon tests remain authoritative below.
+  const placedIndex = new BoundingBoxSpatialIndex<PlacedItem>(64);
+  for (const item of placed) placedIndex.insert(item, item.bb);
 
   const isFreeExact = (candidatePts: Point2D[], candidateBb: BoundingBox) => {
     if (!isPolygonInBed(candidatePts, settings.bedWidth, settings.bedHeight, margin - 0.5)) {
       return false;
     }
-    for (const other of placed) {
+    for (const other of placedIndex.query(candidateBb, gap)) {
       if (!bboxesOverlap(candidateBb, other.bb, gap)) continue;
       if (polygonsOverlapOrTooClose(candidatePts, candidateBb, other.pts, other.bb, gap)) {
         return false;
@@ -385,7 +389,7 @@ function runPackingPass(
       return null;
     }
     let movedPts: Point2D[] | null = null;
-    for (const other of placed) {
+    for (const other of placedIndex.query(bb, gap)) {
       if (!bboxesOverlap(bb, other.bb, gap)) continue;
       if (!movedPts) movedPts = zeroFastPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
       if (polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb, fastGap)) {
@@ -744,13 +748,17 @@ function runPackingPass(
       p.transform.x += parkX - box.minX;
       p.transform.y += margin - box.minY;
       parkX += box.width + gap;
-      placed.push({ pts: getWorldPoints(p), fastPts: getWorldPoints(p), bb: getBoundingBox(getWorldPoints(p)) });
+      const unplacedItem = { pts: getWorldPoints(p), fastPts: getWorldPoints(p), bb: getBoundingBox(getWorldPoints(p)) };
+      placed.push(unplacedItem);
+      placedIndex.insert(unplacedItem, unplacedItem.bb);
       continue;
     }
 
     const finalPts = getWorldPoints(p);
     const finalBb = getBoundingBox(finalPts);
-    placed.push({ pts: finalPts, fastPts: simplifyLoop(finalPts, 28), bb: finalBb });
+    const placedItem = { pts: finalPts, fastPts: simplifyLoop(finalPts, 28), bb: finalBb };
+    placed.push(placedItem);
+    placedIndex.insert(placedItem, finalBb);
     usedMaxX = Math.max(usedMaxX, finalBb.maxX);
     usedMaxY = Math.max(usedMaxY, finalBb.maxY);
   }
