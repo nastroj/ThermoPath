@@ -48,3 +48,35 @@ test('clear removes all indexed items and invalid inputs are rejected', () => {
   assert.throws(() => new BoundingBoxSpatialIndex(0), RangeError);
   assert.throws(() => index.query(box(0, 0, 1, 1), -1), RangeError);
 });
+
+test('randomized queries never omit a brute-force expanded-AABB match', () => {
+  const index = new BoundingBoxSpatialIndex<{ id: number }>(37);
+  const items = Array.from({ length: 250 }, (_, id) => {
+    const x = ((id * 73) % 997) - 120;
+    const y = ((id * 191) % 811) - 90;
+    const width = 2 + ((id * 17) % 85);
+    const height = 2 + ((id * 29) % 65);
+    const item = { id };
+    index.insert(item, box(x, y, x + width, y + height));
+    return { item, bounds: box(x, y, x + width, y + height) };
+  });
+
+  for (let queryIndex = 0; queryIndex < 120; queryIndex++) {
+    const minX = ((queryIndex * 131) % 1050) - 150;
+    const minY = ((queryIndex * 89) % 900) - 120;
+    const queryBounds = box(minX, minY, minX + 45, minY + 38);
+    const margin = queryIndex % 7;
+    const actual = new Set(index.query(queryBounds, margin));
+
+    for (const candidate of items) {
+      const expectedOverlap =
+        candidate.bounds.minX <= queryBounds.maxX + margin &&
+        candidate.bounds.maxX >= queryBounds.minX - margin &&
+        candidate.bounds.minY <= queryBounds.maxY + margin &&
+        candidate.bounds.maxY >= queryBounds.minY - margin;
+      if (expectedOverlap) {
+        assert.ok(actual.has(candidate.item), `query ${queryIndex} omitted item ${candidate.item.id}`);
+      }
+    }
+  }
+});
