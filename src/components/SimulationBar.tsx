@@ -58,7 +58,7 @@ export function SimulationBar({
             onClick={onTogglePlay}
             disabled={!hasPath}
             aria-label={isPlaying ? 'Pause simulation' : 'Play simulation'}
-            className="w-8 h-8 inline-flex items-center justify-center rounded-md bg-orange-600 hover:bg-orange-700 disabled:bg-slate-200 disabled:text-slate-400 text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500"
+            className="w-9 h-9 sm:w-8 sm:h-8 inline-flex items-center justify-center rounded-md bg-orange-600 hover:bg-orange-700 disabled:bg-slate-200 disabled:text-slate-400 text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500"
           >
             {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
           </button>
@@ -68,7 +68,7 @@ export function SimulationBar({
             disabled={!hasPath}
             aria-label="Restart simulation"
             title="Restart simulation"
-            className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-300 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="w-9 h-9 sm:w-8 sm:h-8 inline-flex items-center justify-center rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-300 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
@@ -91,13 +91,29 @@ export function SimulationBar({
           </span>
         </div>
 
-        <div className="flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-md shrink-0">
+        {/* Compact tap-to-cycle speed control on mobile */}
+        <button
+          type="button"
+          onClick={() => {
+            const idx = SPEEDS.indexOf(speedMultiplier);
+            const next = SPEEDS[(idx + 1) % SPEEDS.length];
+            onChangeSpeed(next);
+          }}
+          aria-label={`Playback speed ${speedMultiplier}×, tap to cycle`}
+          title="Tap to change playback speed"
+          className="sm:hidden h-9 min-w-[42px] px-2 text-[11px] font-mono font-medium tabular-nums text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+        >
+          {speedMultiplier}×
+        </button>
+
+        {/* Full speed selector on >= sm */}
+        <div className="hidden sm:flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-md shrink-0">
           {SPEEDS.map((spd) => (
             <button
               key={spd}
               type="button"
               onClick={() => onChangeSpeed(spd)}
-              className={`px-1 sm:px-1.5 py-1 text-[10px] sm:text-[11px] font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
+              className={`px-1.5 py-1 text-[11px] font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 ${
                 speedMultiplier === spd
                   ? 'bg-white text-slate-900 font-medium shadow-xs'
                   : 'text-slate-500 hover:text-slate-900'

@@ -135,9 +135,18 @@ export function DraftingCanvas({
   const [spacePressed, setSpacePressed] = useState(false);
   const hasUserAdjustedViewRef = useRef(false);
 
+  const activePointersRef = useRef<Map<number, Point2D>>(new Map());
   const dragRef = useRef<
     | { kind: 'none' }
     | { kind: 'pan'; startX: number; startY: number; startPanX: number; startPanY: number }
+    | {
+        kind: 'pinch';
+        startDist: number;
+        startMid: Point2D;
+        startScale: number;
+        startPanX: number;
+        startPanY: number;
+      }
     | {
         kind: 'move';
         partId: string;
@@ -964,7 +973,7 @@ export function DraftingCanvas({
     getRotateHandleScreen,
   ]);
 
-  const findNearestCornerHit = (sx: number, sy: number) => {
+  const findNearestCornerHit = (sx: number, sy: number, hitRadius = 15) => {
     let best: {
       partId: string;
       cornerIndex: number;
@@ -980,7 +989,7 @@ export function DraftingCanvas({
         const corner = candidateByIndex.get(cornerIndex);
         const sp = mmToScreen(wPts[cornerIndex]);
         const d = Math.hypot(sx - sp.x, sy - sp.y);
-        if (d <= 15 && (!best || d < best.d)) {
+        if (d <= hitRadius && (!best || d < best.d)) {
           best = {
             partId: part.id,
             cornerIndex,
@@ -1002,6 +1011,28 @@ export function DraftingCanvas({
     const mm = screenToMm(sx, sy);
 
     e.currentTarget.setPointerCapture(e.pointerId);
+    activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+    if (activePointersRef.current.size >= 2) {
+      const prevDrag = dragRef.current;
+      if (prevDrag.kind === 'move') {
+        onUpdatePartTransform(prevDrag.partId, { x: prevDrag.origX, y: prevDrag.origY });
+      } else if (prevDrag.kind === 'rotate') {
+        onUpdatePartTransform(prevDrag.partId, { rotationDeg: prevDrag.origRotDeg });
+      }
+      const [p1, p2] = Array.from(activePointersRef.current.values());
+      dragRef.current = {
+        kind: 'pinch',
+        startDist: Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
+        startMid: { x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 },
+        startScale: view.scale,
+        startPanX: view.panX,
+        startPanY: view.panY,
+      };
+      return;
+    }
+
+    const isTouch = e.pointerType === 'touch';
 
     // Middle button, Space key, or Pan tool -> pan
     if (e.button === 1 || spacePressed || activeTool === 'pan') {
@@ -1024,7 +1055,7 @@ export function DraftingCanvas({
     }
 
     if (activeTool === 'corner') {
-      const hit = findNearestCornerHit(sx, sy);
+      const hit = findNearestCornerHit(sx, sy, isTouch ? 28 : 15);
       if (hit) {
         onSelectPart(hit.partId);
         onPinCorner(hit.partId, hit.cornerIndex, e.shiftKey && settings.cutStrategy === 'split_pass');
@@ -1037,7 +1068,7 @@ export function DraftingCanvas({
       const sel = parts.find((p) => p.id === selectedPartId);
       if (sel) {
         const handle = getRotateHandleScreen(sel);
-        if (Math.hypot(sx - handle.x, sy - handle.y) <= 10) {
+        if (Math.hypot(sx - handle.x, sy - handle.y) <= (isTouch ? 24 : 10)) {
           onBeginDragHistory();
           const startAng = (Math.atan2(mm.y - sel.transform.y, mm.x - sel.transform.x) * 180) / Math.PI;
           dragRef.current = {
@@ -1088,17 +1119,40 @@ export function DraftingCanvas({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const mm = screenToMm(sx, sy);
-    setCursorMm(mm);
 
-    if (activeTool === 'corner') {
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+    }
+
+    const d = dragRef.current;
+    if (d.kind === 'pinch' && activePointersRef.current.size >= 2) {
+      const [p1, p2] = Array.from(activePointersRef.current.values());
+      const curDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      const curMid = { x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 };
+      const nextScale = Math.max(0.05, Math.min(8, d.startScale * (curDist / d.startDist)));
+      const worldX = (d.startMid.x - d.startPanX) / d.startScale;
+      const worldY = (d.startPanY - d.startMid.y) / d.startScale;
+      hasUserAdjustedViewRef.current = true;
+      setView({
+        scale: nextScale,
+        panX: curMid.x - worldX * nextScale,
+        panY: curMid.y + worldY * nextScale,
+      });
+      return;
+    }
+
+    const mm = screenToMm(sx, sy);
+    if (e.pointerType !== 'touch') {
+      setCursorMm(mm);
+    }
+
+    if (activeTool === 'corner' && e.pointerType !== 'touch') {
       const hit = findNearestCornerHit(sx, sy);
       setHoverCorner(hit);
     } else if (hoverCorner) {
       setHoverCorner(null);
     }
 
-    const d = dragRef.current;
     if (d.kind === 'pan') {
       if (Math.hypot(sx - d.startX, sy - d.startY) > 2) {
         hasUserAdjustedViewRef.current = true;
@@ -1129,7 +1183,10 @@ export function DraftingCanvas({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    dragRef.current = { kind: 'none' };
+    activePointersRef.current.delete(e.pointerId);
+    if (dragRef.current.kind === 'pinch' || activePointersRef.current.size === 0) {
+      dragRef.current = { kind: 'none' };
+    }
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -1207,6 +1264,7 @@ export function DraftingCanvas({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
         onPointerLeave={() => {
           setCursorMm(null);
           setHoverCorner(null);
@@ -1222,7 +1280,7 @@ export function DraftingCanvas({
           aria-label={isSidebarOpen ? 'Hide inspector panel' : 'Show inspector panel'}
           aria-expanded={isSidebarOpen}
           title={isSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-          className={`inline-flex items-center gap-2 px-3 py-2.5 text-xs font-semibold border rounded-md shadow-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
+          className={`inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 sm:py-2.5 text-xs font-semibold border rounded-md shadow-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
             isSidebarOpen
               ? 'border-blue-300 bg-white text-blue-800 hover:bg-blue-50'
               : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800'
@@ -1239,8 +1297,8 @@ export function DraftingCanvas({
 
       {/* Subtle corner mode guidance banner when Pick Corner tool is active */}
       {activeTool === 'corner' && (
-        <div className="absolute bottom-12 md:bottom-3 left-8 sm:left-9 right-8 md:right-auto px-3 py-1.5 bg-slate-900/90 text-white text-[11px] sm:text-xs rounded-md pointer-events-none select-none">
-          Click any outline vertex to pin entry point
+        <div className="absolute bottom-3 left-8 sm:left-9 right-8 md:right-auto px-3 py-1.5 bg-slate-900/90 text-white text-[11px] sm:text-xs rounded-md pointer-events-none select-none">
+          Tap or click any outline vertex to pin entry point
           {settings.cutStrategy === 'split_pass' ? ' · Shift-click to pin exit corner' : ''}
         </div>
       )}

@@ -170,19 +170,24 @@ export function InspectorPanel({
     parsedGroupTargetHeight <= settings.bedHeight;
 
   return (
-    <aside className="fixed inset-y-0 right-0 z-40 w-[min(96vw,400px)] shadow-xl lg:static lg:z-auto lg:w-[400px] lg:shadow-none shrink-0 bg-slate-50 border-l border-slate-200 flex flex-col min-h-0 overflow-y-auto cad-scroll">
-      {/* Drawer header for mobile and quick hide on desktop */}
+    <aside className="fixed inset-x-0 bottom-0 z-40 max-h-[78vh] rounded-t-2xl border-t border-slate-200 shadow-2xl lg:static lg:inset-auto lg:z-auto lg:max-h-none lg:w-[400px] lg:rounded-none lg:border-t-0 lg:border-l lg:shadow-none shrink-0 bg-slate-50 flex flex-col min-h-0 overflow-y-auto cad-scroll">
+      {/* Sticky bottom-sheet handle & close bar on mobile/tablet (< lg) */}
       {onClose && (
-        <div className="order-0 flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-white lg:hidden shrink-0">
-          <span className="text-xs font-semibold text-slate-900">Workspace</span>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close inspector"
-            className="p-1.5 -mr-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md"
-          >
-            <X className="w-4 h-4" />
-          </button>
+        <div className="sticky top-0 z-10 order-0 flex flex-col border-b border-slate-200 bg-white rounded-t-2xl lg:hidden shrink-0">
+          <div className="w-10 h-1 bg-slate-300 rounded-full mx-auto mt-2 mb-0.5" aria-hidden="true" />
+          <div className="flex items-center justify-between px-4 py-2">
+            <span className="text-xs font-semibold text-slate-900 truncate">
+              {selectedPart ? selectedPart.name : 'Inspector & Settings'}
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close inspector"
+              className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center -mr-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
       {/* File dropzone & import units */}

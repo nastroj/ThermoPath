@@ -4,16 +4,25 @@ import {
   type MachineSettings,
 } from '../types/cad';
 
-const SETTINGS_KEY = 'thermopath_machine_settings_v2';
+const SETTINGS_KEY = 'thermopath_machine_settings_v3';
+const LEGACY_SETTINGS_KEY_V2 = 'thermopath_machine_settings_v2';
 
 export function loadMachineSettings(): MachineSettings {
   try {
-    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    const rawV3 = window.localStorage.getItem(SETTINGS_KEY);
+    const raw = rawV3 ?? window.localStorage.getItem(LEGACY_SETTINGS_KEY_V2);
     if (!raw) return { ...DEFAULT_MACHINE_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<MachineSettings>;
+    const isMigratingFromV2 = !rawV3;
     return {
       ...DEFAULT_MACHINE_SETTINGS,
       ...parsed,
+      includeBedBoundsInExport: isMigratingFromV2
+        ? false
+        : Boolean(parsed.includeBedBoundsInExport),
+      includeRefPartsInExport: isMigratingFromV2
+        ? false
+        : Boolean(parsed.includeRefPartsInExport),
       bedWidth: Math.max(100, Math.min(5000, Number(parsed.bedWidth) || DEFAULT_MACHINE_SETTINGS.bedWidth)),
       bedHeight: Math.max(100, Math.min(3000, Number(parsed.bedHeight) || DEFAULT_MACHINE_SETTINGS.bedHeight)),
       clearanceMm: Math.max(0, Math.min(200, Number.isFinite(parsed.clearanceMm) ? Number(parsed.clearanceMm) : DEFAULT_MACHINE_SETTINGS.clearanceMm)),

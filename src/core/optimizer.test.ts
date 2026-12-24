@@ -405,17 +405,20 @@ test('leadInRampMm creates an external plunge segment ending at entryPoint and p
   assert.equal(validation.bridgeCrossings.length, 0);
 });
 
-test('DXF and PLT exports do not include bed bounds by default and export clean toolpath without dwells', () => {
+test('DXF and PLT exports do not include bed bounds or part reference outlines by default', () => {
   const rect = rectangle(220, 260, 100, 80);
-  const settings = makeSettings({ includeRefPartsInExport: true });
+  const settings = makeSettings({});
   assert.equal(settings.includeBedBoundsInExport, false);
+  assert.equal(settings.includeRefPartsInExport, false);
 
   const tp = computeToolpath([rect], settings);
   const dxf = generateDxfExport([rect], tp, settings);
   const plt = generatePltExport([rect], tp, settings);
 
   assert.equal(dxf.includes('BED_BOUNDS'), false);
+  assert.equal(dxf.includes('PARTS_REF'), false);
   assert.equal(plt.includes('SP2;'), false);
+  assert.equal(plt.includes('SP3;'), false);
   assert.ok(dxf.includes('CUT_PATH'));
   assert.ok(plt.includes('SP1;'));
 });

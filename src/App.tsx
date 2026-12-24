@@ -909,7 +909,7 @@ export default function App() {
             <div
               onClick={() => setSidebarOpen(false)}
               aria-hidden="true"
-              className="fixed inset-0 z-30 bg-slate-900/25 lg:hidden"
+              className="fixed inset-0 z-30 bg-slate-900/35 backdrop-blur-[1px] lg:hidden"
             />
           )}
 
