@@ -1,6 +1,6 @@
 import type { MachineSettings, PartContour, Point2D } from '../types/cad';
 import { createPartContour, getBoundingBox, getWorldPoints } from './geometry';
-import { packUnlockedParts } from './optimizerNesting';
+import { packUnlockedParts, simplifyLoop } from './optimizerNesting';
 
 const rotate = (p: Point2D, deg: number): Point2D => {
   const a = (deg * Math.PI) / 180;
@@ -35,7 +35,15 @@ function minBox(outline: Point2D[]) {
 
 /** How to join two copies of one shape along a hull edge, if that saves at least 15 % of space. */
 function findPair(part: PartContour, gap: number) {
-  const base = getWorldPoints(part, { ...part.transform, x: 0, y: 0, rotationDeg: 0 });
+  const rawBase = getWorldPoints(part, { ...part.transform, x: 0, y: 0, rotationDeg: 0 });
+  const rawBb = getBoundingBox(rawBase);
+  if (
+    part.corners.length === 0 &&
+    Math.abs(rawBb.width - rawBb.height) < Math.min(rawBb.width, rawBb.height) * 0.08
+  ) {
+    return null;
+  }
+  const base = simplifyLoop(rawBase, 24);
   const outline = hull(base);
   const single = minBox(outline).area;
   let best: { area: number; deg: number; shift: Point2D } | null = null;
@@ -60,7 +68,7 @@ export function packAsPairs(parts: PartContour[], settings: MachineSettings): Pa
   if (settings.rotationMode === 'locked') return null;
   const gap = Math.max(1, settings.clearanceMm + Math.max(0, settings.kerfWidthMm || 0)) + 0.2;
   const groups = new Map<string, PartContour[]>();
-  for (const p of parts.filter((q) => !q.locked)) {
+  for (const p of parts.filter((q) => !q.locked).sort((a, b) => a.id.localeCompare(b.id))) {
     const key = JSON.stringify([p.localPoints.map((v) => [Math.round(v.x), Math.round(v.y)]), p.transform.flipX, p.transform.flipY]);
     groups.set(key, [...(groups.get(key) ?? []), p]);
   }

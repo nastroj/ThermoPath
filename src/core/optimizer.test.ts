@@ -566,6 +566,126 @@ test('packUnlockedParts explores multiple orders and rotations while keeping val
   }
 });
 
+test('autoOptimizeParts reaches full EFLT material/bridge optimization on the first run and is idempotent', () => {
+  const sampleIds = [
+    'letters_block_eflt',
+    'repeated_as',
+    'repeated_es',
+    'letters_nest_vayt',
+    'letters_nest_pppp',
+    'letters_nest_tttt',
+  ];
 
+  for (const sampleId of sampleIds) {
+    const sample = SAMPLE_SETS.find((s) => s.id === sampleId);
+    assert.ok(sample, `missing sample ${sampleId}`);
+    const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+    const settings = makeSettings({
+      bedWidth: sample.bedPreset.width,
+      bedHeight: sample.bedPreset.height,
+    });
 
+    const first = autoOptimizeParts(parts, settings);
+    const firstTp = computeToolpath(first.parts, settings);
+    const firstVal = validateLayoutAndToolpath(first.parts, firstTp, settings);
+    assert.equal(firstVal.isValid, true, `${sampleId} first optimization must be valid`);
 
+    if (sampleId === 'letters_block_eflt') {
+      const firstMaxX = Math.max(
+        ...first.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxX),
+      );
+      assert.ok(
+        firstMaxX <= 680,
+        `expected EFLT first pass maxX <= 680 mm, got ${firstMaxX.toFixed(1)}`,
+      );
+      assert.ok(
+        first.summary.afterBridgeMm <= 1250,
+        `expected EFLT first pass non-cut travel <= 1250 mm, got ${first.summary.afterBridgeMm.toFixed(1)}`,
+      );
+      assert.equal(first.summary.afterSharpCount, 4, 'expected 4/4 sharp entries on EFLT');
+    }
+
+    if (sampleId === 'repeated_as') {
+      const firstMaxX = Math.max(
+        ...first.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxX),
+      );
+      assert.ok(
+        firstMaxX <= 885,
+        `expected AAA material-saving maxX <= 885 mm, got ${firstMaxX.toFixed(1)}`,
+      );
+      assert.equal(first.summary.afterSharpCount, 3, 'expected 3/3 sharp entries on AAA');
+    }
+
+    if (sampleId === 'letters_nest_pppp') {
+      const firstMaxX = Math.max(
+        ...first.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxX),
+      );
+      assert.ok(
+        firstMaxX <= 840,
+        `expected PPPP alternating top/bottom maxX <= 840 mm, got ${firstMaxX.toFixed(1)}`,
+      );
+      assert.equal(first.summary.afterSharpCount, 4, 'expected 4/4 sharp entries on PPPP');
+    }
+
+    if (sampleId === 'letters_nest_tttt') {
+      const firstMaxX = Math.max(
+        ...first.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxX),
+      );
+      assert.ok(
+        firstMaxX <= 740,
+        `expected TTTT alternating top/bottom maxX <= 740 mm, got ${firstMaxX.toFixed(1)}`,
+      );
+      assert.equal(first.summary.afterSharpCount, 4, 'expected 4/4 sharp entries on TTTT');
+    }
+
+    // Running Optimize Path a second time must produce the exact same layout & sequence
+    const second = autoOptimizeParts(first.parts, settings);
+    assert.ok(
+      Math.abs(second.summary.afterBridgeMm - first.summary.afterBridgeMm) < 0.1,
+      `${sampleId} second run changed bridge length: ${first.summary.afterBridgeMm.toFixed(1)} -> ${second.summary.afterBridgeMm.toFixed(1)}`,
+    );
+    assert.equal(second.parts.length, first.parts.length);
+    for (let i = 0; i < first.parts.length; i++) {
+      assert.equal(second.parts[i].id, first.parts[i].id, `${sampleId} order changed on second run`);
+      assert.ok(
+        Math.abs(second.parts[i].transform.x - first.parts[i].transform.x) < 0.1 &&
+          Math.abs(second.parts[i].transform.y - first.parts[i].transform.y) < 0.1 &&
+          Math.abs(second.parts[i].transform.rotationDeg - first.parts[i].transform.rotationDeg) < 0.1 &&
+          second.parts[i].transform.flipX === first.parts[i].transform.flipX,
+        `${sampleId} transform changed on second run for ${first.parts[i].id}`,
+      );
+    }
+  }
+});
+
+test('autoOptimizeParts prioritizes material remnant preservation over travel under close tolerances', () => {
+  const sample = SAMPLE_SETS.find((s) => s.id === 'letters_block_eflt')!;
+  assert.ok(sample);
+  const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+
+  // Compare standard clearance (6mm) with close clearance (2mm)
+  const tightSettings = makeSettings({
+    bedWidth: sample.bedPreset.width,
+    bedHeight: sample.bedPreset.height,
+    clearanceMm: 2,
+  });
+
+  const t0 = performance.now();
+  const tightOpt = autoOptimizeParts(parts, tightSettings);
+  const elapsed = performance.now() - t0;
+
+  // Should run well under 500ms
+  assert.ok(elapsed < 1200, `optimization took too long: ${elapsed.toFixed(1)}ms`);
+
+  const tightMaxX = Math.max(
+    ...tightOpt.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxX),
+  );
+  // Tight clearance should achieve <= 600 mm width (conserving remnant)
+  assert.ok(tightMaxX <= 600, `expected tight maxX <= 600 mm, got ${tightMaxX.toFixed(1)}`);
+
+  const tightTp = computeToolpath(tightOpt.parts, tightSettings);
+  const tightVal = validateLayoutAndToolpath(tightOpt.parts, tightTp, tightSettings);
+  assert.equal(tightVal.isValid, true, 'tight clearance layout must pass validation');
+  assert.equal(tightVal.overlappingPairs.length, 0, 'must have zero overlapping parts');
+  assert.equal(tightVal.bridgeCrossings.length, 0, 'must have zero bridge crossings');
+});

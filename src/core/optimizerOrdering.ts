@@ -57,7 +57,7 @@ function countBridgeCrossingsFast(
  * Estimates rotational tipping/cantilever torque around each part's final breakout point.
  * Ideal angles hang the Center of Gravity vertically below the closing cut point (dx ≈ 0, cog.y < finish.y).
  */
-function computeGravityBalancePenalty(toolpath: ComputedToolpath): number {
+export function computeGravityBalancePenalty(toolpath: ComputedToolpath): number {
   let penalty = 0;
   for (const report of toolpath.partReports) {
     const finishPt = report.entryPoint;

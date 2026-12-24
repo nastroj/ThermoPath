@@ -25,8 +25,8 @@ export function simplifyLoop(pts: Point2D[], maxVerts = 18): Point2D[] {
   return out;
 }
 
-type NestingOrderKey = 'bbox-area' | 'max-dim' | 'poly-area' | 'height' | 'width';
-type NestingAngleMode = 'narrow' | 'min-area' | 'diagonal' | 'rotated90';
+type NestingOrderKey = 'bbox-area' | 'max-dim' | 'poly-area' | 'concavity' | 'height' | 'width';
+type NestingAngleMode = 'narrow' | 'min-area' | 'diagonal' | 'rotated90' | 'inverted180' | 'alternating';
 type NestingFillBias = 'top' | 'bottom';
 
 interface NestingStrategy {
@@ -39,6 +39,7 @@ interface PartNestingMetrics {
   localBb: BoundingBox;
   absPolyArea: number;
   isCircular: boolean;
+  isMirrorSymmetric: boolean;
   narrowAngleDeg: number;
   minAreaAngleDeg: number;
 }
@@ -116,7 +117,48 @@ function computePartMetrics(part: PartContour): PartNestingMetrics {
     }
   }
 
-  return { localBb, absPolyArea, isCircular, narrowAngleDeg, minAreaAngleDeg };
+  // Detect horizontal or vertical mirror symmetry on outer contour so redundant flips can be skipped
+  let isMirrorSymmetric = isCircular;
+  if (!isMirrorSymmetric && part.localPoints.length >= 3) {
+    const samplePts = simplifyLoop(part.localPoints, 24);
+    const twoCx = localBb.minX + localBb.maxX;
+    const twoCy = localBb.minY + localBb.maxY;
+    const tolSq = 1.5 * 1.5;
+    let symX = true;
+    let symY = true;
+    for (const sp of samplePts) {
+      if (symX) {
+        const mx = twoCx - sp.x;
+        let foundX = false;
+        for (const op of part.localPoints) {
+          const dx = op.x - mx;
+          const dy = op.y - sp.y;
+          if (dx * dx + dy * dy <= tolSq) {
+            foundX = true;
+            break;
+          }
+        }
+        if (!foundX) symX = false;
+      }
+      if (symY) {
+        const my = twoCy - sp.y;
+        let foundY = false;
+        for (const op of part.localPoints) {
+          const dx = op.x - sp.x;
+          const dy = op.y - my;
+          if (dx * dx + dy * dy <= tolSq) {
+            foundY = true;
+            break;
+          }
+        }
+        if (!foundY) symY = false;
+      }
+      if (!symX && !symY) break;
+    }
+    isMirrorSymmetric = symX || symY;
+  }
+
+  return { localBb, absPolyArea, isCircular, isMirrorSymmetric, narrowAngleDeg, minAreaAngleDeg };
 }
 
 function getNestingAngles(
@@ -124,16 +166,32 @@ function getNestingAngles(
   metrics: PartNestingMetrics,
   settings: MachineSettings,
   angleMode: NestingAngleMode,
+  partIdx: number,
 ): number[] {
   if (settings.rotationMode === 'locked') return [part.transform.rotationDeg];
   if (metrics.isCircular) return [0];
 
   if (settings.rotationMode === 'step90') {
-    return angleMode === 'rotated90' ? [90, 270, 0, 180] : [0, 90, 180, 270];
+    if (angleMode === 'rotated90') return [90, 270, 0, 180];
+    if (angleMode === 'inverted180') return [180, 0, 270, 90];
+    if (angleMode === 'alternating') {
+      return partIdx % 2 === 0 ? [0, 180, 90, 270] : [180, 0, 270, 90];
+    }
+    return [0, 90, 180, 270];
   }
 
   if (angleMode === 'rotated90') {
     return [90, 270, 0, 180];
+  }
+
+  if (angleMode === 'inverted180') {
+    return Array.from(
+      new Set<number>([180, 0, 270, 90, (metrics.narrowAngleDeg + 180) % 360, metrics.narrowAngleDeg]),
+    );
+  }
+
+  if (angleMode === 'alternating') {
+    return partIdx % 2 === 0 ? [0, 180, 90, 270] : [180, 0, 270, 90];
   }
 
   if (angleMode === 'min-area') {
@@ -173,6 +231,13 @@ function sortUnlockedParts(
         diff = mb.absPolyArea - ma.absPolyArea;
         if (Math.abs(diff) < 1) diff = bb.width * bb.height - ba.width * ba.height;
         break;
+      case 'concavity': {
+        const cavA = Math.max(0, ba.width * ba.height - ma.absPolyArea);
+        const cavB = Math.max(0, bb.width * bb.height - mb.absPolyArea);
+        diff = cavB - cavA;
+        if (Math.abs(diff) < 1) diff = bb.width * bb.height - ba.width * ba.height;
+        break;
+      }
       case 'height':
         diff = bb.height - ba.height;
         if (Math.abs(diff) < 0.1) diff = bb.width - ba.width;
@@ -186,7 +251,7 @@ function sortUnlockedParts(
         diff = bb.width * bb.height - ba.width * ba.height;
         break;
     }
-    return Math.abs(diff) > 1e-6 ? diff : a.order - b.order;
+    return Math.abs(diff) > 1e-6 ? diff : a.id.localeCompare(b.id);
   });
   return sorted;
 }
@@ -199,7 +264,16 @@ function buildNestingStrategies(
   const canRotateFreely =
     hasNonCircular && (settings.rotationMode === 'free' || settings.rotationMode === 'step15');
   const canRotate90 = hasNonCircular && settings.rotationMode === 'step90';
-  const maxPasses = unlockedCount <= 20 ? 6 : unlockedCount <= 50 ? 4 : 3;
+  const maxPasses =
+    settings.rotationMode === 'locked'
+      ? 4
+      : unlockedCount <= 8
+        ? 8
+        : unlockedCount <= 20
+          ? 6
+          : unlockedCount <= 50
+            ? 4
+            : 3;
 
   const strategies: NestingStrategy[] = [
     // Pass 1 is always the baseline (largest bounding-box area first, narrow angles, top-fill).
@@ -208,8 +282,13 @@ function buildNestingStrategies(
 
   if (canRotateFreely) {
     strategies.push(
+      { order: 'concavity', angleMode: 'inverted180', fillBias: 'bottom' },
+      { order: 'concavity', angleMode: 'alternating', fillBias: 'bottom' },
+      { order: 'bbox-area', angleMode: 'alternating', fillBias: 'top' },
+      { order: 'poly-area', angleMode: 'inverted180', fillBias: 'bottom' },
       { order: 'max-dim', angleMode: 'narrow', fillBias: 'top' },
       { order: 'poly-area', angleMode: 'min-area', fillBias: 'bottom' },
+      { order: 'width', angleMode: 'inverted180', fillBias: 'top' },
       { order: 'bbox-area', angleMode: 'diagonal', fillBias: 'bottom' },
       { order: 'height', angleMode: 'narrow', fillBias: 'bottom' },
       { order: 'width', angleMode: 'min-area', fillBias: 'top' },
@@ -219,8 +298,13 @@ function buildNestingStrategies(
     );
   } else if (canRotate90) {
     strategies.push(
+      { order: 'concavity', angleMode: 'inverted180', fillBias: 'bottom' },
+      { order: 'concavity', angleMode: 'alternating', fillBias: 'bottom' },
+      { order: 'bbox-area', angleMode: 'alternating', fillBias: 'top' },
+      { order: 'poly-area', angleMode: 'inverted180', fillBias: 'bottom' },
       { order: 'max-dim', angleMode: 'narrow', fillBias: 'top' },
       { order: 'poly-area', angleMode: 'rotated90', fillBias: 'bottom' },
+      { order: 'width', angleMode: 'inverted180', fillBias: 'top' },
       { order: 'height', angleMode: 'narrow', fillBias: 'bottom' },
       { order: 'width', angleMode: 'rotated90', fillBias: 'top' },
       // Distinct layouts when all parts are identical shapes
@@ -229,10 +313,11 @@ function buildNestingStrategies(
     );
   } else {
     strategies.push(
-      { order: 'max-dim', angleMode: 'narrow', fillBias: 'top' },
+      { order: 'concavity', angleMode: 'narrow', fillBias: 'bottom' },
       { order: 'poly-area', angleMode: 'narrow', fillBias: 'bottom' },
-      { order: 'height', angleMode: 'narrow', fillBias: 'bottom' },
       { order: 'width', angleMode: 'narrow', fillBias: 'top' },
+      { order: 'max-dim', angleMode: 'narrow', fillBias: 'top' },
+      { order: 'height', angleMode: 'narrow', fillBias: 'bottom' },
       { order: 'bbox-area', angleMode: 'narrow', fillBias: 'bottom' },
     );
   }
@@ -279,6 +364,7 @@ function runPackingPass(
     zeroBb: BoundingBox,
     cx: number,
     cy: number,
+    fastGap = gap * 0.85,
   ) => {
     const bb: BoundingBox = {
       minX: zeroBb.minX + cx,
@@ -301,7 +387,7 @@ function runPackingPass(
     for (const other of placed) {
       if (!bboxesOverlap(bb, other.bb, gap)) continue;
       if (!movedPts) movedPts = zeroFastPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
-      if (polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb)) {
+      if (polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb, fastGap)) {
         return null;
       }
     }
@@ -336,13 +422,20 @@ function runPackingPass(
     }
   };
 
-  for (const sourcePart of orderedUnlocked) {
+  for (let uIdx = 0; uIdx < orderedUnlocked.length; uIdx++) {
+    const sourcePart = orderedUnlocked[uIdx];
     const p = clonedById.get(sourcePart.id)!;
     const metrics = metricsById.get(p.id)!;
-    const angles = getNestingAngles(p, metrics, settings, angleMode);
+    const angles = getNestingAngles(p, metrics, settings, angleMode, uIdx);
+    const partFillBias: NestingFillBias =
+      angleMode === 'alternating' && uIdx % 2 === 1
+        ? fillBias === 'top'
+          ? 'bottom'
+          : 'top'
+        : fillBias;
     const flipOptions =
-      settings.allowMirroring && !metrics.isCircular
-        ? [p.transform.flipX, !p.transform.flipX]
+      settings.rotationMode !== 'locked' && settings.allowMirroring && !metrics.isMirrorSymmetric
+        ? [false, true]
         : [p.transform.flipX];
 
     let bestAngle = p.transform.rotationDeg;
@@ -351,14 +444,16 @@ function runPackingPass(
     let bestY = margin;
     let hasBestCandidate = false;
     let bestRightmost = Infinity;
-    let bestPrimaryY = fillBias === 'top' ? -Infinity : Infinity;
+    let bestPrimaryY = partFillBias === 'top' ? -Infinity : Infinity;
     let bestTieBreak = Infinity;
 
-    for (const flipX of flipOptions) {
-      for (const ang of angles) {
+    for (let flipIdx = 0; flipIdx < flipOptions.length; flipIdx++) {
+      const flipX = flipOptions[flipIdx];
+      for (let angIdx = 0; angIdx < angles.length; angIdx++) {
+        const ang = angles[angIdx];
         const zeroT: PartTransform = { ...p.transform, rotationDeg: ang, flipX, x: 0, y: 0 };
         const zeroPts = getWorldPoints(p, zeroT);
-        const zeroFastPts = simplifyLoop(zeroPts, 16);
+        const zeroFastPts = simplifyLoop(zeroPts, 28);
         const zeroBb = getBoundingBox(zeroPts);
         const minCenterX = margin - zeroBb.minX;
         const maxCenterX = settings.bedWidth - margin - zeroBb.maxX;
@@ -374,7 +469,8 @@ function runPackingPass(
         const searchMaxY = maxCenterY;
 
         const stepX = Math.max(8, Math.min(16, zeroBb.width * 0.12));
-        const stepY = Math.max(8, Math.min(16, zeroBb.height * 0.12));
+        const ySpan = Math.max(1, maxCenterY - minCenterY);
+        const stepY = Math.max(5, Math.min(12, ySpan / 14));
 
         const candidateYs: number[] = [];
         for (let cy = minCenterY; cy <= searchMaxY; cy += stepY) candidateYs.push(cy);
@@ -386,7 +482,7 @@ function runPackingPass(
 
         const addCandidate = (values: number[], value: number, min: number, max: number) => {
           if (value < min || value > max) return;
-          if (!values.some((existing) => Math.abs(existing - value) < 0.1)) values.push(value);
+          if (!values.some((existing) => Math.abs(existing - value) < 0.01)) values.push(value);
         };
         for (const other of placed) {
           addCandidate(candidateXs, other.bb.maxX + gap - zeroBb.minX, minCenterX, maxCenterX);
@@ -403,15 +499,91 @@ function runPackingPass(
         }
         candidateXs.sort((a, b) => a - b);
         candidateYs.sort((a, b) => {
-          if (fillBias === 'top') {
+          if (partFillBias === 'top') {
             const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a);
             const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b);
-            return bTopmost - aTopmost || a - b;
+            return bTopmost - aTopmost || b - a;
           }
           return a - b;
         });
 
         const bedPad = margin - 0.5;
+        const flipMargin = settings.allowMirroring && !metrics.isMirrorSymmetric ? flipIdx * 0.25 : 0;
+        const rotPrefMargin = settings.rotationMode === 'locked' ? 0 : angIdx * 0.05;
+        const allShapesExactProxy =
+          zeroPts.length === zeroFastPts.length &&
+          placed.every((o) => o.pts.length === o.fastPts.length);
+
+        const wouldAcceptCandidate = (cx: number, cy: number): boolean => {
+          if (!hasBestCandidate) return true;
+          const bbMaxX = zeroBb.maxX + cx;
+          const bbMinX = zeroBb.minX + cx;
+          const bbMinY = zeroBb.minY + cy;
+          const bbMaxY = zeroBb.maxY + cy;
+          const primaryY = partFillBias === 'top' ? bbMaxY : bbMinY;
+          const tieBreak = bbMinY * 0.25 + bbMinX * 0.25 + flipMargin + rotPrefMargin;
+          const narrower = bbMaxX < bestRightmost - 1.0;
+          const sameWidth = Math.abs(bbMaxX - bestRightmost) <= 1.0;
+          const betterY =
+            partFillBias === 'top'
+              ? primaryY > bestPrimaryY + 0.1
+              : primaryY < bestPrimaryY - 0.1;
+          const sameY = Math.abs(primaryY - bestPrimaryY) <= 0.1;
+          return narrower || (sameWidth && (betterY || (sameY && tieBreak < bestTieBreak - 1e-6)));
+        };
+
+        const acceptCandidate = (cx: number, cy: number): boolean => {
+          const bbMaxX = zeroBb.maxX + cx;
+          const bbMinX = zeroBb.minX + cx;
+          const bbMinY = zeroBb.minY + cy;
+          const bbMaxY = zeroBb.maxY + cy;
+          const primaryY = partFillBias === 'top' ? bbMaxY : bbMinY;
+          const tieBreak = bbMinY * 0.25 + bbMinX * 0.25 + flipMargin + rotPrefMargin;
+          hasBestCandidate = true;
+          bestRightmost = bbMaxX;
+          bestPrimaryY = primaryY;
+          bestTieBreak = tieBreak;
+          bestAngle = ang;
+          bestFlipX = flipX;
+          bestX = cx;
+          bestY = cy;
+          return true;
+        };
+
+        const refineFastLeftX = (startCx: number, cy: number): number => {
+          let curCx = startCx;
+          for (const slide of [Math.max(4, stepX * 0.5), 4, 2, 1, 0.25]) {
+            let guard = 0;
+            while (guard < 8) {
+              guard++;
+              const nextCx = curCx - slide;
+              if (nextCx < minCenterX - 1e-6) break;
+              if (!isFreeTranslatedFast(zeroFastPts, zeroBb, nextCx, cy, gap)) break;
+              curCx = nextCx;
+            }
+          }
+          return curCx;
+        };
+
+        const verifyExactWithBackoff = (cx: number, cy: number): number | null => {
+          if (allShapesExactProxy) return cx;
+          for (let back = 0; back <= 6; back++) {
+            const testCx = cx + back * 0.5;
+            if (testCx > maxCenterX + 1e-6) break;
+            const bb: BoundingBox = {
+              minX: zeroBb.minX + testCx,
+              maxX: zeroBb.maxX + testCx,
+              minY: zeroBb.minY + cy,
+              maxY: zeroBb.maxY + cy,
+              width: zeroBb.width,
+              height: zeroBb.height,
+            };
+            const exactPts = zeroPts.map((pt) => ({ x: pt.x + testCx, y: pt.y + cy }));
+            if (isFreeExact(exactPts, bb)) return testCx;
+          }
+          return null;
+        };
+
         const tryCandidate = (cx: number, cy: number): boolean => {
           const bbMinX = zeroBb.minX + cx;
           const bbMaxX = zeroBb.maxX + cx;
@@ -425,50 +597,38 @@ function runPackingPass(
           ) {
             return false;
           }
+          if (!wouldAcceptCandidate(cx, cy)) return false;
 
-          const flipMargin = flipX !== p.transform.flipX ? 0.5 : 0;
-          const rotChangeMargin = Math.abs(ang - p.transform.rotationDeg) > 0.5 ? 0.2 : 0;
-          const primaryY = fillBias === 'top' ? bbMaxY : bbMinY;
-          const tieBreak = bbMinY * 0.25 + bbMinX * 0.25 + flipMargin + rotChangeMargin;
-
-          if (hasBestCandidate) {
-            const narrower = bbMaxX < bestRightmost - 0.1;
-            const sameWidth = Math.abs(bbMaxX - bestRightmost) <= 0.1;
-            const betterY =
-              fillBias === 'top'
-                ? primaryY > bestPrimaryY + 0.1
-                : primaryY < bestPrimaryY - 0.1;
-            const sameY = Math.abs(primaryY - bestPrimaryY) <= 0.1;
-            if (
-              !narrower &&
-              !(sameWidth && (betterY || (sameY && tieBreak < bestTieBreak - 1e-6)))
-            ) {
-              return false;
-            }
-          }
-
-          const fastBb = isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy);
+          const fastBb = isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy, gap);
           if (!fastBb) return false;
 
-          // Confirm winning candidate with full-resolution polygon geometry (zero overlaps guaranteed)
-          const exactPts = zeroPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
-          if (!isFreeExact(exactPts, fastBb)) return false;
+          if (!allShapesExactProxy) {
+            const exactPts = zeroPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
+            if (!isFreeExact(exactPts, fastBb)) return false;
+          }
 
-          hasBestCandidate = true;
-          bestRightmost = bbMaxX;
-          bestPrimaryY = primaryY;
-          bestTieBreak = tieBreak;
-          bestAngle = ang;
-          bestFlipX = flipX;
-          bestX = cx;
-          bestY = cy;
-          return true;
+          return acceptCandidate(cx, cy);
         };
 
         let foundForAngle = false;
-        for (const cx of candidateXs) {
-          for (const cy of candidateYs) {
-            if (tryCandidate(cx, cy)) foundForAngle = true;
+        for (const cy of candidateYs) {
+          for (const cx of candidateXs) {
+            if (hasBestCandidate && zeroBb.maxX + cx > bestRightmost + stepX + 2.0) break;
+            if (!isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy, gap)) continue;
+            const tightCx = refineFastLeftX(cx, cy);
+            if (!wouldAcceptCandidate(tightCx, cy)) {
+              // candidateXs is ascending: first collision-free cx slid to contact is leftmost for this cy
+              break;
+            }
+            const verifiedCx = verifyExactWithBackoff(tightCx, cy);
+            if (
+              verifiedCx !== null &&
+              wouldAcceptCandidate(verifiedCx, cy) &&
+              acceptCandidate(verifiedCx, cy)
+            ) {
+              foundForAngle = true;
+            }
+            break;
           }
         }
 
@@ -528,7 +688,7 @@ function runPackingPass(
               const aRightmost = Math.max(usedMaxX, zeroBb.maxX + a.x);
               const bRightmost = Math.max(usedMaxX, zeroBb.maxX + b.x);
               if (aRightmost !== bRightmost) return aRightmost - bRightmost;
-              if (fillBias === 'top') {
+              if (partFillBias === 'top') {
                 const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a.y);
                 const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b.y);
                 if (aTopmost !== bTopmost) return bTopmost - aTopmost;
@@ -575,7 +735,7 @@ function runPackingPass(
 
     const finalPts = getWorldPoints(p);
     const finalBb = getBoundingBox(finalPts);
-    placed.push({ pts: finalPts, fastPts: simplifyLoop(finalPts, 18), bb: finalBb });
+    placed.push({ pts: finalPts, fastPts: simplifyLoop(finalPts, 28), bb: finalBb });
     usedMaxX = Math.max(usedMaxX, finalBb.maxX);
     usedMaxY = Math.max(usedMaxY, finalBb.maxY);
   }
@@ -592,16 +752,11 @@ function runPackingPass(
   };
 }
 
-/**
- * Width-first polygon nester that preserves a wide usable sheet remnant.
- * Tries several distinct part orders, rotation sets, and fill biases, keeping the best layout.
- * Uses simplified proxy polygons + translated bounding boxes for fast sweeps,
- * followed by exact horizontal compaction so final clearances are exact.
- */
-export function packUnlockedParts(
+export function packUnlockedCandidateLayouts(
   parts: PartContour[],
   settings: MachineSettings,
-): PartContour[] {
+  maxCandidates = 4,
+): PartContour[][] {
   const gap = Math.max(1, settings.clearanceMm + Math.max(0, settings.kerfWidthMm || 0));
   const margin = Math.max(4, Math.min(10, gap));
 
@@ -610,17 +765,19 @@ export function packUnlockedParts(
   for (const p of parts) {
     if (p.locked) {
       const pts = getWorldPoints(p);
-      lockedItems.push({ pts, fastPts: simplifyLoop(pts, 18), bb: getBoundingBox(pts) });
+      lockedItems.push({ pts, fastPts: simplifyLoop(pts, 28), bb: getBoundingBox(pts) });
     } else {
       unlocked.push(p);
     }
   }
 
   if (unlocked.length === 0) {
-    return parts.map((p) => ({
-      ...p,
-      transform: { ...p.transform },
-    }));
+    return [
+      parts.map((p) => ({
+        ...p,
+        transform: { ...p.transform },
+      })),
+    ];
   }
 
   const metricsById = new Map<string, PartNestingMetrics>();
@@ -638,9 +795,7 @@ export function packUnlockedParts(
   );
   const seenConfigs = new Set<string>();
   const orderCache = new Map<NestingOrderKey, { list: PartContour[]; sig: string }>();
-
-  let bestParts: PartContour[] | null = null;
-  let bestScore: PackingScore | null = null;
+  const results: Array<{ parts: PartContour[]; score: PackingScore; sig: string }> = [];
   let executedPasses = 0;
 
   for (const strategy of strategies) {
@@ -671,17 +826,48 @@ export function packUnlockedParts(
     );
     executedPasses++;
 
-    if (!bestScore || isBetterPackingScore(candidate.score, bestScore)) {
-      bestScore = candidate.score;
-      bestParts = candidate.parts;
+    const layoutSig = candidate.parts
+      .map(
+        (p) =>
+          `${p.id}:${Math.round(p.transform.x / 5)}:${Math.round(p.transform.y / 5)}:${Math.round(p.transform.rotationDeg)}:${p.transform.flipX ? 1 : 0}`,
+      )
+      .join('|');
+    if (!results.some((r) => r.sig === layoutSig)) {
+      results.push({ ...candidate, sig: layoutSig });
     }
   }
 
-  return (
-    bestParts ??
-    parts.map((p) => ({
-      ...p,
-      transform: { ...p.transform },
-    }))
+  results.sort((a, b) => (isBetterPackingScore(a.score, b.score) ? -1 : isBetterPackingScore(b.score, a.score) ? 1 : 0));
+
+  if (results.length === 0) {
+    return [
+      parts.map((p) => ({
+        ...p,
+        transform: { ...p.transform },
+      })),
+    ];
+  }
+
+  const bestScore = results[0].score;
+  const filtered = results.filter(
+    (r) =>
+      r.score.unplacedCount === bestScore.unplacedCount &&
+      r.score.usedMaxX <= bestScore.usedMaxX + 45,
   );
+  return (filtered.length > 0 ? filtered : results)
+    .slice(0, Math.max(1, maxCandidates))
+    .map((r) => r.parts);
+}
+
+/**
+ * Width-first polygon nester that preserves a wide usable sheet remnant.
+ * Tries several distinct part orders, rotation sets, and fill biases, keeping the best layout.
+ * Uses simplified proxy polygons + translated bounding boxes for fast sweeps,
+ * followed by exact horizontal compaction so final clearances are exact.
+ */
+export function packUnlockedParts(
+  parts: PartContour[],
+  settings: MachineSettings,
+): PartContour[] {
+  return packUnlockedCandidateLayouts(parts, settings, 1)[0];
 }

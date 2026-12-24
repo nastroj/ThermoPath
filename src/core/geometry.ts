@@ -520,13 +520,19 @@ export function segmentsIntersect(
   return t >= 0 && t <= 1 && u >= 0 && u <= 1;
 }
 
-export function pointToSegmentDist(p: Point2D, a: Point2D, b: Point2D): number {
+function pointToSegmentDistSq(p: Point2D, a: Point2D, b: Point2D): number {
   const abx = b.x - a.x;
   const aby = b.y - a.y;
   const lenSq = abx * abx + aby * aby;
-  if (lenSq < 1e-12) return dist(p, a);
+  if (lenSq < 1e-12) return distSq(p, a);
   const t = Math.max(0, Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq));
-  return Math.hypot(p.x - (a.x + t * abx), p.y - (a.y + t * aby));
+  const dx = p.x - (a.x + t * abx);
+  const dy = p.y - (a.y + t * aby);
+  return dx * dx + dy * dy;
+}
+
+export function pointToSegmentDist(p: Point2D, a: Point2D, b: Point2D): number {
+  return Math.sqrt(pointToSegmentDistSq(p, a, b));
 }
 
 export function polygonsOverlapOrTooClose(
@@ -541,36 +547,74 @@ export function polygonsOverlapOrTooClose(
   const nA = polyA.length;
   const nB = polyB.length;
 
-  // Edge intersections
-  for (let i = 0; i < nA; i++) {
-    const a1 = polyA[i];
-    const a2 = polyA[(i + 1) % nA];
-    for (let j = 0; j < nB; j++) {
-      const b1 = polyB[j];
-      const b2 = polyB[(j + 1) % nB];
-      if (segmentsIntersect(a1, a2, b1, b2, false)) return true;
+  // Edge intersections & containment can only happen when zero-margin bboxes overlap
+  if (bboxesOverlap(bbA, bbB, 0)) {
+    for (let i = 0; i < nA; i++) {
+      const a1 = polyA[i];
+      const a2 = polyA[(i + 1) % nA];
+      const aMinX = a1.x < a2.x ? a1.x : a2.x;
+      const aMaxX = a1.x > a2.x ? a1.x : a2.x;
+      if (aMaxX < bbB.minX || aMinX > bbB.maxX) continue;
+      const aMinY = a1.y < a2.y ? a1.y : a2.y;
+      const aMaxY = a1.y > a2.y ? a1.y : a2.y;
+      if (aMaxY < bbB.minY || aMinY > bbB.maxY) continue;
+
+      for (let j = 0; j < nB; j++) {
+        const b1 = polyB[j];
+        const b2 = polyB[(j + 1) % nB];
+        if ((b1.x < aMinX && b2.x < aMinX) || (b1.x > aMaxX && b2.x > aMaxX)) continue;
+        if ((b1.y < aMinY && b2.y < aMinY) || (b1.y > aMaxY && b2.y > aMaxY)) continue;
+        if (segmentsIntersect(a1, a2, b1, b2, false)) return true;
+      }
+    }
+
+    if (isPointInPolygon(polyA[0], polyB) || isPointInPolygon(polyB[0], polyA)) {
+      return true;
     }
   }
 
-  // Containment check
-  if (isPointInPolygon(polyA[0], polyB) || isPointInPolygon(polyB[0], polyA)) {
-    return true;
-  }
-
-  // Clearance check via vertex-to-edge distances
+  // Clearance check via bbox-pruned vertex-to-edge squared distances
   if (minClearanceMm > 0.05) {
+    const clearSq = minClearanceMm * minClearanceMm;
+    const bExpMinX = bbB.minX - minClearanceMm;
+    const bExpMaxX = bbB.maxX + minClearanceMm;
+    const bExpMinY = bbB.minY - minClearanceMm;
+    const bExpMaxY = bbB.maxY + minClearanceMm;
     for (let i = 0; i < nA; i++) {
       const p = polyA[i];
+      if (p.x < bExpMinX || p.x > bExpMaxX || p.y < bExpMinY || p.y > bExpMaxY) continue;
+      const pMinX = p.x - minClearanceMm;
+      const pMaxX = p.x + minClearanceMm;
+      const pMinY = p.y - minClearanceMm;
+      const pMaxY = p.y + minClearanceMm;
       for (let j = 0; j < nB; j++) {
-        if (pointToSegmentDist(p, polyB[j], polyB[(j + 1) % nB]) < minClearanceMm) {
+        const b1 = polyB[j];
+        const b2 = polyB[(j + 1) % nB];
+        if ((b1.x < pMinX && b2.x < pMinX) || (b1.x > pMaxX && b2.x > pMaxX)) continue;
+        if ((b1.y < pMinY && b2.y < pMinY) || (b1.y > pMaxY && b2.y > pMaxY)) continue;
+        if (pointToSegmentDistSq(p, b1, b2) < clearSq) {
           return true;
         }
       }
     }
+
+    const aExpMinX = bbA.minX - minClearanceMm;
+    const aExpMaxX = bbA.maxX + minClearanceMm;
+    const aExpMinY = bbA.minY - minClearanceMm;
+    const aExpMaxY = bbA.maxY + minClearanceMm;
     for (let j = 0; j < nB; j++) {
       const p = polyB[j];
+      if (p.x < aExpMinX || p.x > aExpMaxX || p.y < aExpMinY || p.y > aExpMaxY) continue;
+      const pMinX = p.x - minClearanceMm;
+      const pMaxX = p.x + minClearanceMm;
+      const pMinY = p.y - minClearanceMm;
+      const pMaxY = p.y + minClearanceMm;
       for (let i = 0; i < nA; i++) {
-        if (pointToSegmentDist(p, polyA[i], polyA[(i + 1) % nA]) < minClearanceMm) {
+        const a1 = polyA[i];
+        const a2 = polyA[(i + 1) % nA];
+        if ((a1.x < pMinX && a2.x < pMinX) || (a1.x > pMaxX && a2.x > pMaxX)) continue;
+        if ((a1.y < pMinY && a2.y < pMinY) || (a1.y > pMaxY && a2.y > pMaxY)) continue;
+        if (pointToSegmentDistSq(p, a1, a2) < clearSq) {
           return true;
         }
       }

@@ -1,23 +1,54 @@
-import type { MachineSettings, OptimizationSummary, PartContour } from '../types/cad';
-import { packUnlockedParts } from './optimizerNesting';
+import type { ComputedToolpath, MachineSettings, OptimizationSummary, PartContour } from '../types/cad';
+import { packUnlockedCandidateLayouts, packUnlockedParts } from './optimizerNesting';
 import {
+  computeGravityBalancePenalty,
   optimizeSequenceOrder,
   refinePartRotationsForBridges,
-  toolpathRoutingCost,
 } from './optimizerOrdering';
 import { packAsPairs } from './pairing';
-import { getWorldPoints } from './geometry';
+import { getBoundingBox, getWorldPoints } from './geometry';
 import { computeToolpath, getStartAnchor } from './optimizerPath';
 import { validateLayoutAndToolpath } from './optimizerValidation';
 
 export { computeToolpath, getStartAnchor, packUnlockedParts, validateLayoutAndToolpath };
 
 /**
+ * Combined objective prioritizing cut quality (valid top-down path, zero crossings,
+ * sharp corners), then saving sheet material (minimal usedMaxX / biggest remnant),
+ * then cutting speed (wire travel) and center-of-gravity balance.
+ */
+function scoreOptimizedLayout(
+  parts: PartContour[],
+  tp: ComputedToolpath,
+  settings: MachineSettings,
+): number {
+  const val = validateLayoutAndToolpath(parts, tp, settings);
+  const usedMaxX = parts.reduce(
+    (maxX, p) => Math.max(maxX, getBoundingBox(getWorldPoints(p)).maxX),
+    0,
+  );
+  const hardPenalty =
+    val.outOfBoundsPartIds.length * 500_000 +
+    val.overlappingPairs.length * 500_000 +
+    val.unroutedTravelCount * 1_000_000 +
+    val.bridgeCrossings.length * 25_000 +
+    val.cutPathClearanceIssues.length * 25_000 +
+    val.upperPartFirstViolations.length * 40_000 +
+    val.uncompletedPartWirePassViolations.length * 40_000;
+  const smoothPenalty = Math.max(0, parts.length - tp.sharpEntryCount) * 800;
+  const gravityWeight = parts.length === 1 ? 5.0 : 0.15;
+  const gravityCost = settings.balanceGravityRotation
+    ? computeGravityBalancePenalty(tp) * gravityWeight
+    : 0;
+  return hardPenalty + smoothPenalty + usedMaxX * 18.0 + tp.totalLengthMm + gravityCost;
+}
+
+/**
  * Full automatic corner-to-corner optimization pipeline:
- * 1) Rotate & pack unlocked parts onto bed cleanly with clearance
+ * 1) Generate diverse packed candidate layouts onto the bed with clearance
  * 2) Reorder cut sequence via Nearest-Neighbor + 2-opt to minimize bridges and eliminate crossings
- * 3) Refine individual part rotations/mirroring with real routed bridge verification
- * 4) Re-optimize cut sequence for the final orientations and keep the shortest valid path
+ * 3) Refine individual part rotations/mirroring, then re-pack once if parts rotated to unlock tighter pockets
+ * 4) Compare across candidates (including 90°-aligned, unmirrored, and paired) by quality, speed, and material saving
  */
 export function autoOptimizeParts(
   parts: PartContour[],
@@ -50,84 +81,136 @@ export function autoOptimizeParts(
     Object.values(part.customTravelRoutes ?? {}).some((waypoints) => waypoints.length > 0),
   );
 
-  const optimizeVariant = (varSettings: MachineSettings): PartContour[] => {
-    if (preserveCustomRoutes) {
-      return [...parts]
-        .sort((a, b) => a.order - b.order)
-        .map((part, order) => ({ ...part, transform: { ...part.transform }, order }));
-    }
-    const p = packUnlockedParts(parts, varSettings);
-    const ro = optimizeSequenceOrder(p, varSettings, false);
+  const seenRepackedRotSigs = new Set<string>();
+  const refineCandidate = (cand: PartContour[], varSettings: MachineSettings): {
+    parts: PartContour[];
+    tp: ComputedToolpath;
+    score: number;
+  } => {
+    const ro = optimizeSequenceOrder(cand, varSettings, true);
+    const roTp = computeToolpath(ro, varSettings);
+    let bestParts = ro;
+    let bestTp = roTp;
+    let bestScore = scoreOptimizedLayout(ro, roTp, varSettings);
+
     const rotated = refinePartRotationsForBridges(ro, varSettings);
     const changed = rotated.some(
       (part, i) =>
         Math.abs(part.transform.rotationDeg - ro[i].transform.rotationDeg) > 0.5 ||
         part.transform.flipX !== ro[i].transform.flipX,
     );
-    if (!changed) return ro;
+    if (!changed) {
+      return { parts: bestParts, tp: bestTp, score: bestScore };
+    }
+
     const rf = optimizeSequenceOrder(rotated, varSettings, true);
-    const roTp = computeToolpath(ro, varSettings);
     const rfTp = computeToolpath(rf, varSettings);
-    return toolpathRoutingCost(roTp, varSettings) + 1 < toolpathRoutingCost(rfTp, varSettings) ? ro : rf;
+    const rfScore = scoreOptimizedLayout(rf, rfTp, varSettings);
+    if (rfScore + 1 < bestScore) {
+      bestParts = rf;
+      bestTp = rfTp;
+      bestScore = rfScore;
+    }
+
+    // Re-pack once with the refined rotations locked so newly opened pockets pull parts tighter together
+    if (varSettings.rotationMode !== 'locked' && cand.some((p) => !p.locked)) {
+      const rotSig = [...rotated]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((p) => `${p.id}:${Math.round(p.transform.rotationDeg)}:${p.transform.flipX ? 1 : 0}`)
+        .join('|');
+      if (!seenRepackedRotSigs.has(rotSig)) {
+        seenRepackedRotSigs.add(rotSig);
+        const repacked = packUnlockedParts(rotated, { ...varSettings, rotationMode: 'locked' });
+        const repackedSeq = optimizeSequenceOrder(repacked, varSettings, true);
+        const repackedTp = computeToolpath(repackedSeq, varSettings);
+        const repackedScore = scoreOptimizedLayout(repackedSeq, repackedTp, varSettings);
+        if (repackedScore + 1 < bestScore) {
+          bestParts = repackedSeq;
+          bestTp = repackedTp;
+          bestScore = repackedScore;
+        }
+      }
+    }
+
+    return { parts: bestParts, tp: bestTp, score: bestScore };
+  };
+
+  const optimizeVariant = (
+    varSettings: MachineSettings,
+    maxPackedCandidates = 4,
+  ): { parts: PartContour[]; tp: ComputedToolpath; score: number } => {
+    if (preserveCustomRoutes) {
+      const kept = [...parts]
+        .sort((a, b) => a.order - b.order)
+        .map((part, order) => ({ ...part, transform: { ...part.transform }, order }));
+      const keptTp = computeToolpath(kept, varSettings);
+      return { parts: kept, tp: keptTp, score: scoreOptimizedLayout(kept, keptTp, varSettings) };
+    }
+
+    const packedCandidates = packUnlockedCandidateLayouts(
+      parts,
+      varSettings,
+      varSettings.rotationMode === 'locked' ? 1 : maxPackedCandidates,
+    );
+    let best = refineCandidate(packedCandidates[0], varSettings);
+    for (let i = 1; i < packedCandidates.length; i++) {
+      const candResult = refineCandidate(packedCandidates[i], varSettings);
+      if (candResult.score + 1 < best.score) {
+        best = candResult;
+      }
+    }
+    return best;
   };
 
   onProgress(0.05);
-  let finalParts = optimizeVariant(settings);
-  onProgress(0.4);
-  let afterTp = computeToolpath(finalParts, settings);
+  let bestResult = optimizeVariant(settings, 4);
+  onProgress(0.45);
 
   // Only check 90°-aligned orientations if free/15° rotation actually tilted any unlocked part off-axis
   if (
     (settings.rotationMode === 'free' || settings.rotationMode === 'step15') &&
-    finalParts.some((p) => !p.locked && Math.round(p.transform.rotationDeg) % 90 !== 0)
+    bestResult.parts.some((p) => !p.locked && Math.round(p.transform.rotationDeg) % 90 !== 0)
   ) {
-    const orthoCandidate = optimizeVariant({ ...settings, rotationMode: 'step90' });
-    const orthoTp = computeToolpath(orthoCandidate, settings);
-    if (toolpathRoutingCost(orthoTp, settings) + 1 < toolpathRoutingCost(afterTp, settings)) {
-      finalParts = orthoCandidate;
-      afterTp = orthoTp;
+    const orthoCandidate = optimizeVariant({ ...settings, rotationMode: 'step90' }, 2);
+    if (orthoCandidate.score + 1 < bestResult.score) {
+      bestResult = orthoCandidate;
     }
   }
 
-  onProgress(0.6);
+  onProgress(0.65);
   // Only check unmirrored fallback if mirroring actually flipped at least one part
-  if (settings.allowMirroring && finalParts.some((p) => p.transform.flipX)) {
-    const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false });
-    const unmirroredTp = computeToolpath(unmirroredCandidate, settings);
-    if (toolpathRoutingCost(unmirroredTp, settings) + 1 < toolpathRoutingCost(afterTp, settings)) {
-      finalParts = unmirroredCandidate;
-      afterTp = unmirroredTp;
+  if (settings.allowMirroring && bestResult.parts.some((p) => p.transform.flipX)) {
+    const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false }, 1);
+    if (unmirroredCandidate.score + 1 < bestResult.score) {
+      bestResult = unmirroredCandidate;
     }
   }
 
-  onProgress(0.75);
-  // Try interlocking identical parts; keep it only if it is valid and clearly more compact.
+  onProgress(0.8);
+  // Try interlocking identical parts; keep if valid and better overall
   const paired = preserveCustomRoutes ? null : packAsPairs(parts, settings);
   if (paired) {
-    const candidate = optimizeSequenceOrder(paired, settings, false);
+    const candidate = optimizeSequenceOrder(paired, settings, true);
     const candidateTp = computeToolpath(candidate, settings);
     const next = validateLayoutAndToolpath(candidate, candidateTp, settings);
-    const current = validateLayoutAndToolpath(finalParts, afterTp, settings);
-    const width = (list: PartContour[]) =>
-      Math.max(0, ...list.flatMap((p) => getWorldPoints(p)).map((v) => v.x).filter((x) => x <= settings.bedWidth));
+    const current = validateLayoutAndToolpath(bestResult.parts, bestResult.tp, settings);
+    const candidateScore = scoreOptimizedLayout(candidate, candidateTp, settings);
     const fewerOut = next.outOfBoundsPartIds.length < current.outOfBoundsPartIds.length;
-    const narrower =
-      next.outOfBoundsPartIds.length === current.outOfBoundsPartIds.length &&
-      width(candidate) + 5 < width(finalParts);
     if (
-      (fewerOut || narrower) &&
+      (fewerOut || candidateScore + 1 < bestResult.score) &&
       next.overlappingPairs.length === 0 &&
       next.bridgeCrossings.length <= current.bridgeCrossings.length &&
       next.cutPathClearanceIssues.length <= current.cutPathClearanceIssues.length &&
       next.uncompletedPartWirePassViolations.length <= current.uncompletedPartWirePassViolations.length &&
       next.unroutedTravelCount <= current.unroutedTravelCount
     ) {
-      finalParts = candidate;
-      afterTp = candidateTp;
+      bestResult = { parts: candidate, tp: candidateTp, score: candidateScore };
     }
   }
   onProgress(0.95);
 
+  let finalParts = bestResult.parts;
+  let afterTp = bestResult.tp;
   let afterVal = validateLayoutAndToolpath(finalParts, afterTp, settings);
   if (
     beforeVal.outOfBoundsPartIds.length === 0 &&
