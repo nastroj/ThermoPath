@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { MachineSettings } from '../types/cad';
 import { triggerTextDownload } from '../core/exporters';
 import { loadJob, loadMachineSettings, saveJob, saveMachineSettings } from '../core/storage';
@@ -24,6 +24,7 @@ export function ProjectAndPresets({ settings, onApply }: {
   const [presets, setPresets] = useState(loadPresets);
   const [name, setName] = useState('');
   const [error, setError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const store = (list: Preset[]) => {
     setPresets(list);
@@ -99,17 +100,31 @@ export function ProjectAndPresets({ settings, onApply }: {
         >
           Save project
         </button>
-        <label className={`${box} flex-1 inline-flex items-center justify-center cursor-pointer`}>
+        <button
+          type="button"
+          className={`${box} flex-1 inline-flex items-center justify-center min-h-[38px] sm:min-h-0`}
+          onClick={() => fileInputRef.current?.click()}
+        >
           Open project
-          <input
-            type="file"
-            accept=".json"
-            className="hidden"
-            onChange={(e) => e.target.files?.[0] && openProject(e.target.files[0])}
-          />
-        </label>
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".json"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files?.[0]) {
+              void openProject(e.target.files[0]);
+              e.target.value = '';
+            }
+          }}
+        />
       </div>
-      {error && <p className="text-red-700">{error}</p>}
+      {error && (
+        <p role="alert" className="text-red-700">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

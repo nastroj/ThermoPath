@@ -93,6 +93,32 @@ export function InspectorPanel({
   const [feedCmMinInput, setFeedCmMinInput] = useState(() =>
     String(Math.round(settings.feedRateMmPerSec * 6 * 10) / 10),
   );
+  const [isMobileDrawer, setIsMobileDrawer] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
+  );
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const sync = () => setIsMobileDrawer(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  useEffect(() => {
+    if (!isMobileDrawer || !onClose) return;
+    closeBtnRef.current?.focus();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isMobileDrawer, onClose]);
 
   useEffect(() => {
     const formatted = String(Math.round(settings.feedRateMmPerSec * 6 * 10) / 10);
@@ -188,20 +214,26 @@ export function InspectorPanel({
     parsedGroupTargetHeight <= settings.bedHeight;
 
   return (
-    <aside className="fixed inset-x-0 bottom-0 z-40 max-h-[78vh] rounded-t-2xl border-t border-slate-200 shadow-2xl lg:static lg:inset-auto lg:z-auto lg:max-h-none lg:w-[400px] lg:rounded-none lg:border-t-0 lg:border-l lg:shadow-none shrink-0 bg-slate-50 flex flex-col min-h-0 overflow-y-auto cad-scroll">
+    <aside
+      role={isMobileDrawer ? 'dialog' : undefined}
+      aria-modal={isMobileDrawer ? true : undefined}
+      aria-label="Inspector and settings"
+      className="fixed inset-x-0 bottom-0 z-40 max-h-[78vh] rounded-t-2xl border-t border-slate-200 shadow-2xl pb-[env(safe-area-inset-bottom)] lg:static lg:inset-auto lg:z-auto lg:max-h-none lg:w-[340px] xl:w-[380px] 2xl:w-[400px] lg:rounded-none lg:border-t-0 lg:border-l lg:shadow-none lg:pb-0 shrink-0 bg-slate-50 flex flex-col min-h-0 overflow-y-auto cad-scroll"
+    >
       {/* Sticky bottom-sheet handle & close bar on mobile/tablet (< lg) */}
       {onClose && (
-        <div className="sticky top-0 z-10 order-0 flex flex-col border-b border-slate-200 bg-white rounded-t-2xl lg:hidden shrink-0">
+        <div className="sticky top-0 z-10 flex flex-col border-b border-slate-200 bg-white rounded-t-2xl lg:hidden shrink-0">
           <div className="w-10 h-1 bg-slate-300 rounded-full mx-auto mt-2 mb-0.5" aria-hidden="true" />
           <div className="flex items-center justify-between px-4 py-2">
             <span className="text-xs font-semibold text-slate-900 truncate">
               {selectedPart ? selectedPart.name : 'Inspector & Settings'}
             </span>
             <button
+              ref={closeBtnRef}
               type="button"
               onClick={onClose}
               aria-label="Close inspector"
-              className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center -mr-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+              className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center -mr-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
               <X className="w-4 h-4" />
             </button>
@@ -209,7 +241,7 @@ export function InspectorPanel({
         </div>
       )}
       {/* File dropzone & import units */}
-      <section className="order-1 p-4 border-b border-slate-200 bg-white space-y-2.5">
+      <section className="p-4 border-b border-slate-200 bg-white space-y-2.5">
         <input
           ref={fileInputRef}
           type="file"
@@ -269,6 +301,8 @@ export function InspectorPanel({
 
         {importStatus && (
           <p
+            role={importStatus.kind === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
             className={`text-[11px] flex items-start gap-1.5 leading-snug ${
               importStatus.kind === 'error' ? 'text-red-700' : 'text-emerald-700'
             }`}
@@ -283,7 +317,7 @@ export function InspectorPanel({
         )}
       </section>
 
-      <section className="order-2 p-4 border-b border-slate-200 space-y-3">
+      <section className="p-4 border-b border-slate-200 space-y-3">
         <div>
           <h2 className="text-xs font-semibold text-slate-900">Resize imported file</h2>
           <p className="text-[11px] text-slate-500 mt-1">
@@ -291,7 +325,7 @@ export function InspectorPanel({
           </p>
         </div>
         {importedGroups.length === 0 ? (
-          <p className="text-xs text-slate-400">Import an SVG or DXF file to resize its paths together.</p>
+          <p className="text-xs text-slate-500">Import an SVG or DXF file to resize its paths together.</p>
         ) : (
           <>
             <label className="block">
@@ -379,8 +413,296 @@ export function InspectorPanel({
         )}
       </section>
 
+      {/* Selected path controls */}
+      {selectedPart && (
+        <section className="p-4 border-b border-slate-200 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold text-slate-900 truncate">{selectedPart.name}</h2>
+            <button
+              type="button"
+              onClick={() => onResetPartTransform(selectedPart.id)}
+              className="text-[11px] text-slate-500 hover:text-slate-900 whitespace-nowrap shrink-0"
+            >
+              Reset
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">X (mm)</span>
+              <input
+                type="number"
+                value={Number(selectedPart.transform.x.toFixed(1))}
+                onChange={(e) =>
+                  onUpdatePartTransform(selectedPart.id, { x: Number(e.target.value) || 0 }, true)
+                }
+                className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Y (mm)</span>
+              <input
+                type="number"
+                value={Number(selectedPart.transform.y.toFixed(1))}
+                onChange={(e) =>
+                  onUpdatePartTransform(selectedPart.id, { y: Number(e.target.value) || 0 }, true)
+                }
+                className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Angle (°)</span>
+              <input
+                type="number"
+                value={Number(selectedPart.transform.rotationDeg.toFixed(1))}
+                onChange={(e) =>
+                  onUpdatePartTransform(
+                    selectedPart.id,
+                    { rotationDeg: normalizeAngleDeg(Number(e.target.value) || 0) },
+                    true,
+                  )
+                }
+                className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+            </label>
+          </div>
+
+          {selectedPartCoG && (
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 pt-0.5 tabular-nums">
+              <span className="text-slate-500">Center of gravity</span>
+              <span className="font-mono text-slate-800">
+                {selectedPartCoG.x.toFixed(1)}, {selectedPartCoG.y.toFixed(1)} mm
+                {selectedPartReport && (
+                  <span className="text-violet-700 ml-1.5">
+                    · ΔX {Math.abs(selectedPartCoG.x - selectedPartReport.entryPoint.x).toFixed(1)}
+                  </span>
+                )}
+              </span>
+            </div>
+          )}
+
+          <div className="space-y-2 border-t border-slate-200 pt-3">
+            <div className="text-[11px] font-medium text-slate-700">Part size (mm)</div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block">
+                <span className="text-[11px] text-slate-500 block mb-1">Width</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max={settings.bedWidth}
+                  step="any"
+                  value={targetWidth}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setTargetWidth(value);
+                    const width = Number(value);
+                    if (keepPartAspectRatio && selectedPartSize && width > 0) {
+                      setTargetHeight(
+                        (width * selectedPartSize.height / selectedPartSize.width).toFixed(2),
+                      );
+                    }
+                  }}
+                  className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] text-slate-500 block mb-1">Height</span>
+                <input
+                  type="number"
+                  min="0.01"
+                  max={settings.bedHeight}
+                  step="any"
+                  value={targetHeight}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setTargetHeight(value);
+                    const height = Number(value);
+                    if (keepPartAspectRatio && selectedPartSize && height > 0) {
+                      setTargetWidth(
+                        (height * selectedPartSize.width / selectedPartSize.height).toFixed(2),
+                      );
+                    }
+                  }}
+                  className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                />
+              </label>
+            </div>
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-600">
+              <input
+                type="checkbox"
+                checked={keepPartAspectRatio}
+                onChange={(e) => setKeepPartAspectRatio(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+              />
+              Keep proportions
+            </label>
+            <button
+              type="button"
+              disabled={!canResizePart}
+              onClick={() => {
+                if (selectedPart && canResizePart) {
+                  onResizePart(selectedPart.id, parsedTargetWidth, parsedTargetHeight);
+                }
+              }}
+              className="w-full py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-md transition-colors"
+            >
+              Resize part
+            </button>
+            <p className="text-[10px] text-slate-500">Dimensions follow the part’s original orientation.</p>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() =>
+                onUpdatePartTransform(
+                  selectedPart.id,
+                  { rotationDeg: normalizeAngleDeg(selectedPart.transform.rotationDeg + 90) },
+                  true,
+                )
+              }
+              aria-label="Rotate 90° counter-clockwise"
+              title="Rotate 90° CCW"
+              className="flex-1 min-h-[40px] sm:min-h-0 inline-flex items-center justify-center gap-1 py-1.5 text-[11px] bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <RotateCcw className="w-3 h-3" />
+              90°
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdatePartTransform(
+                  selectedPart.id,
+                  { rotationDeg: normalizeAngleDeg(selectedPart.transform.rotationDeg - 90) },
+                  true,
+                )
+              }
+              aria-label="Rotate 90° clockwise"
+              title="Rotate 90° CW"
+              className="flex-1 min-h-[40px] sm:min-h-0 inline-flex items-center justify-center gap-1 py-1.5 text-[11px] bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <RotateCw className="w-3 h-3" />
+              90°
+            </button>
+            <button
+              type="button"
+              aria-label="Flip horizontal"
+              aria-pressed={selectedPart.transform.flipX}
+              onClick={() =>
+                onUpdatePartTransform(selectedPart.id, { flipX: !selectedPart.transform.flipX }, true)
+              }
+              title="Flip horizontal"
+              className={`min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 bg-white border rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                selectedPart.transform.flipX
+                  ? 'border-blue-600 text-blue-700 bg-blue-50'
+                  : 'border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <FlipHorizontal2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Flip vertical"
+              aria-pressed={selectedPart.transform.flipY}
+              onClick={() =>
+                onUpdatePartTransform(selectedPart.id, { flipY: !selectedPart.transform.flipY }, true)
+              }
+              title="Flip vertical"
+              className={`min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 bg-white border rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                selectedPart.transform.flipY
+                  ? 'border-blue-600 text-blue-700 bg-blue-50'
+                  : 'border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <FlipVertical2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Duplicate part"
+              onClick={() => onDuplicatePart(selectedPart.id)}
+              title="Duplicate part"
+              className="min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <QuantityControl key={selectedPart.id} onAdd={(n) => onDuplicatePart(selectedPart.id, n)} />
+
+          {/* Entry corner selector */}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-[11px] text-slate-500">Entry corner</span>
+              {selectedPart.pinnedEntryCornerIndex !== null && (
+                <button
+                  type="button"
+                  onClick={() => onClearPin(selectedPart.id)}
+                  className="text-[11px] text-blue-700 hover:underline"
+                >
+                  Auto pick
+                </button>
+              )}
+            </div>
+            <select
+              value={selectedPart.pinnedEntryCornerIndex === null ? 'auto' : String(selectedPart.pinnedEntryCornerIndex)}
+              onChange={(e) =>
+                onSetPinnedCorner(
+                  selectedPart.id,
+                  e.target.value === 'auto' ? null : Number(e.target.value),
+                )
+              }
+              className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
+            >
+              <option value="auto">Automatic best sharp corner</option>
+              {getCandidateCorners(selectedPart).map((c) => (
+                <option key={c.index} value={String(c.index)}>
+                  Vertex #{c.index} · {c.isSharp ? `${c.turnAngleDeg.toFixed(0)}° sharp` : 'smooth'}
+                </option>
+              ))}
+            </select>
+          </div>
+          {settings.cutStrategy === 'split_pass' && (
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-[11px] text-slate-500">Exit corner</span>
+                {selectedPart.pinnedExitCornerIndex !== null && (
+                  <button
+                    type="button"
+                    onClick={() => onSetPinnedExitCorner(selectedPart.id, null)}
+                    className="text-[11px] text-blue-700 hover:underline"
+                  >
+                    Auto pick
+                  </button>
+                )}
+              </div>
+              <select
+                value={
+                  selectedPart.pinnedExitCornerIndex === null
+                    ? 'auto'
+                    : String(selectedPart.pinnedExitCornerIndex)
+                }
+                onChange={(e) =>
+                  onSetPinnedExitCorner(
+                    selectedPart.id,
+                    e.target.value === 'auto' ? null : Number(e.target.value),
+                  )
+                }
+                className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
+              >
+                <option value="auto">Automatic best exit corner</option>
+                {getCandidateCorners(selectedPart).map((c) => (
+                  <option key={c.index} value={String(c.index)}>
+                    Vertex #{c.index} · {c.isSharp ? `${c.turnAngleDeg.toFixed(0)}° sharp` : 'smooth'}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Plotter and optimizer settings */}
-      <section className="order-5 p-4 border-b border-slate-200 space-y-4">
+      <section className="p-4 border-b border-slate-200 space-y-4">
         <h2 className="text-xs font-semibold text-slate-900">Machine Settings</h2>
 
         {/* Sheet dimensions */}
@@ -414,8 +736,9 @@ export function InspectorPanel({
             <span>Presets:</span>
             <button
               type="button"
+              aria-pressed={settings.bedWidth === 1150 && settings.bedHeight === 550}
               onClick={() => onUpdateSettings({ bedWidth: 1150, bedHeight: 550 })}
-              className={`font-mono transition-colors ${
+              className={`font-mono transition-colors rounded px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 settings.bedWidth === 1150 && settings.bedHeight === 550
                   ? 'text-blue-700 font-semibold'
                   : 'hover:text-slate-900'
@@ -426,8 +749,9 @@ export function InspectorPanel({
             <span className="text-slate-300" aria-hidden="true">·</span>
             <button
               type="button"
+              aria-pressed={settings.bedWidth === 1250 && settings.bedHeight === 600}
               onClick={() => onUpdateSettings({ bedWidth: 1250, bedHeight: 600 })}
-              className={`font-mono transition-colors ${
+              className={`font-mono transition-colors rounded px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 settings.bedWidth === 1250 && settings.bedHeight === 600
                   ? 'text-blue-700 font-semibold'
                   : 'hover:text-slate-900'
@@ -543,7 +867,7 @@ export function InspectorPanel({
             <label className="block" title={`Machine limit: ${MAX_FEED_RATE_CM_PER_MIN} cm/min`}>
               <span className="flex items-baseline justify-between gap-1 text-[11px] text-slate-500 mb-1">
                 <span>Feed (cm/min)</span>
-                <span className="text-[10px] text-slate-400 font-mono tabular-nums">
+                <span className="text-[10px] text-slate-500 font-mono tabular-nums">
                   ≤{MAX_FEED_RATE_CM_PER_MIN}
                 </span>
               </span>
@@ -770,7 +1094,7 @@ export function InspectorPanel({
                   <span className="font-mono font-medium text-emerald-700">
                     {remW} × {settings.bedHeight} mm
                   </span>
-                  <span className="text-slate-400 ml-1">({remPct.toFixed(0)}% free)</span>
+                  <span className="text-slate-500 ml-1">({remPct.toFixed(0)}% free)</span>
                 </div>
               )}
             </div>
@@ -789,7 +1113,7 @@ export function InspectorPanel({
 
         {/* Live validation warnings */}
         {parts.length > 0 && !validation.isValid && (
-          <div className="text-[11px] text-red-700 space-y-0.5 pt-1">
+          <div role="alert" aria-live="polite" className="text-[11px] text-red-700 space-y-0.5 pt-1">
             {validation.outOfBoundsPartIds.length > 0 && (
               <p className="flex items-center gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -850,286 +1174,6 @@ export function InspectorPanel({
         )}
       </section>
 
-      {/* Selected path controls */}
-      {selectedPart && (
-        <section className="order-3 p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold text-slate-900 truncate">{selectedPart.name}</h2>
-            <button
-              type="button"
-              onClick={() => onResetPartTransform(selectedPart.id)}
-              className="text-[11px] text-slate-500 hover:text-slate-900 whitespace-nowrap shrink-0"
-            >
-              Reset
-            </button>
-          </div>
-
-          <div className="grid grid-cols-3 gap-2">
-            <label className="block">
-              <span className="text-[11px] text-slate-500 block mb-1">X (mm)</span>
-              <input
-                type="number"
-                value={Number(selectedPart.transform.x.toFixed(1))}
-                onChange={(e) =>
-                  onUpdatePartTransform(selectedPart.id, { x: Number(e.target.value) || 0 }, true)
-                }
-                className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-              />
-            </label>
-            <label className="block">
-              <span className="text-[11px] text-slate-500 block mb-1">Y (mm)</span>
-              <input
-                type="number"
-                value={Number(selectedPart.transform.y.toFixed(1))}
-                onChange={(e) =>
-                  onUpdatePartTransform(selectedPart.id, { y: Number(e.target.value) || 0 }, true)
-                }
-                className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-              />
-            </label>
-            <label className="block">
-              <span className="text-[11px] text-slate-500 block mb-1">Angle (°)</span>
-              <input
-                type="number"
-                value={Number(selectedPart.transform.rotationDeg.toFixed(1))}
-                onChange={(e) =>
-                  onUpdatePartTransform(
-                    selectedPart.id,
-                    { rotationDeg: normalizeAngleDeg(Number(e.target.value) || 0) },
-                    true,
-                  )
-                }
-                className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-              />
-            </label>
-          </div>
-
-          {selectedPartCoG && (
-            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 pt-0.5 tabular-nums">
-              <span className="text-slate-500">Center of gravity</span>
-              <span className="font-mono text-slate-800">
-                {selectedPartCoG.x.toFixed(1)}, {selectedPartCoG.y.toFixed(1)} mm
-                {selectedPartReport && (
-                  <span className="text-violet-700 ml-1.5">
-                    · ΔX {Math.abs(selectedPartCoG.x - selectedPartReport.entryPoint.x).toFixed(1)}
-                  </span>
-                )}
-              </span>
-            </div>
-          )}
-
-          <div className="space-y-2 border-t border-slate-200 pt-3">
-            <div className="text-[11px] font-medium text-slate-700">Part size (mm)</div>
-            <div className="grid grid-cols-2 gap-2">
-              <label className="block">
-                <span className="text-[11px] text-slate-500 block mb-1">Width</span>
-                <input
-                  type="number"
-                  min="0.01"
-                  max={settings.bedWidth}
-                  step="any"
-                  value={targetWidth}
-                  onChange={(e) => {
-                    const value = e.target.value;
-                    setTargetWidth(value);
-                    const width = Number(value);
-                    if (keepPartAspectRatio && selectedPartSize && width > 0) {
-                      setTargetHeight(
-                        (width * selectedPartSize.height / selectedPartSize.width).toFixed(2),
-                      );
-                    }
-                  }}
-                  className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-                />
-              </label>
-              <label className="block">
-                <span className="text-[11px] text-slate-500 block mb-1">Height</span>
-                <input
-                  type="number"
-                  min="0.01"
-                  max={settings.bedHeight}
-                  step="any"
-                  value={targetHeight}
-                  onChange={(e) => {
-                    const value = e.target.value;
-                    setTargetHeight(value);
-                    const height = Number(value);
-                    if (keepPartAspectRatio && selectedPartSize && height > 0) {
-                      setTargetWidth(
-                        (height * selectedPartSize.width / selectedPartSize.height).toFixed(2),
-                      );
-                    }
-                  }}
-                  className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-                />
-              </label>
-            </div>
-            <label className="flex items-center gap-1.5 text-[11px] text-slate-600">
-              <input
-                type="checkbox"
-                checked={keepPartAspectRatio}
-                onChange={(e) => setKeepPartAspectRatio(e.target.checked)}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-              />
-              Keep proportions
-            </label>
-            <button
-              type="button"
-              disabled={!canResizePart}
-              onClick={() => {
-                if (selectedPart && canResizePart) {
-                  onResizePart(selectedPart.id, parsedTargetWidth, parsedTargetHeight);
-                }
-              }}
-              className="w-full py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-md transition-colors"
-            >
-              Resize part
-            </button>
-            <p className="text-[10px] text-slate-500">Dimensions follow the part’s original orientation.</p>
-          </div>
-
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() =>
-                onUpdatePartTransform(
-                  selectedPart.id,
-                  { rotationDeg: normalizeAngleDeg(selectedPart.transform.rotationDeg + 90) },
-                  true,
-                )
-              }
-              title="Rotate 90° CCW"
-              className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 text-[11px] bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100"
-            >
-              <RotateCcw className="w-3 h-3" />
-              90°
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onUpdatePartTransform(
-                  selectedPart.id,
-                  { rotationDeg: normalizeAngleDeg(selectedPart.transform.rotationDeg - 90) },
-                  true,
-                )
-              }
-              title="Rotate 90° CW"
-              className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 text-[11px] bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100"
-            >
-              <RotateCw className="w-3 h-3" />
-              90°
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onUpdatePartTransform(selectedPart.id, { flipX: !selectedPart.transform.flipX }, true)
-              }
-              title="Flip horizontal"
-              className={`p-1.5 bg-white border rounded ${
-                selectedPart.transform.flipX
-                  ? 'border-blue-600 text-blue-700 bg-blue-50'
-                  : 'border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              <FlipHorizontal2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onUpdatePartTransform(selectedPart.id, { flipY: !selectedPart.transform.flipY }, true)
-              }
-              title="Flip vertical"
-              className={`p-1.5 bg-white border rounded ${
-                selectedPart.transform.flipY
-                  ? 'border-blue-600 text-blue-700 bg-blue-50'
-                  : 'border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              <FlipVertical2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onDuplicatePart(selectedPart.id)}
-              title="Duplicate part"
-              className="p-1.5 bg-white border border-slate-200 rounded text-slate-700 hover:bg-slate-100"
-            >
-              <Copy className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <QuantityControl key={selectedPart.id} onAdd={(n) => onDuplicatePart(selectedPart.id, n)} />
-
-          {/* Entry corner selector */}
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[11px] text-slate-500">Entry corner</span>
-              {selectedPart.pinnedEntryCornerIndex !== null && (
-                <button
-                  type="button"
-                  onClick={() => onClearPin(selectedPart.id)}
-                  className="text-[11px] text-blue-700 hover:underline"
-                >
-                  Auto pick
-                </button>
-              )}
-            </div>
-            <select
-              value={selectedPart.pinnedEntryCornerIndex === null ? 'auto' : String(selectedPart.pinnedEntryCornerIndex)}
-              onChange={(e) =>
-                onSetPinnedCorner(
-                  selectedPart.id,
-                  e.target.value === 'auto' ? null : Number(e.target.value),
-                )
-              }
-              className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
-            >
-              <option value="auto">Automatic best sharp corner</option>
-              {getCandidateCorners(selectedPart).map((c) => (
-                <option key={c.index} value={String(c.index)}>
-                  Vertex #{c.index} · {c.isSharp ? `${c.turnAngleDeg.toFixed(0)}° sharp` : 'smooth'}
-                </option>
-              ))}
-            </select>
-          </div>
-          {settings.cutStrategy === 'split_pass' && (
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-[11px] text-slate-500">Exit corner</span>
-                {selectedPart.pinnedExitCornerIndex !== null && (
-                  <button
-                    type="button"
-                    onClick={() => onSetPinnedExitCorner(selectedPart.id, null)}
-                    className="text-[11px] text-blue-700 hover:underline"
-                  >
-                    Auto pick
-                  </button>
-                )}
-              </div>
-              <select
-                value={
-                  selectedPart.pinnedExitCornerIndex === null
-                    ? 'auto'
-                    : String(selectedPart.pinnedExitCornerIndex)
-                }
-                onChange={(e) =>
-                  onSetPinnedExitCorner(
-                    selectedPart.id,
-                    e.target.value === 'auto' ? null : Number(e.target.value),
-                  )
-                }
-                className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
-              >
-                <option value="auto">Automatic best exit corner</option>
-                {getCandidateCorners(selectedPart).map((c) => (
-                  <option key={c.index} value={String(c.index)}>
-                    Vertex #{c.index} · {c.isSharp ? `${c.turnAngleDeg.toFixed(0)}° sharp` : 'smooth'}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </section>
-      )}
     </aside>
   );
 }

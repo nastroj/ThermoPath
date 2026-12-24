@@ -80,6 +80,7 @@ export default function App() {
     zoomOut: () => void;
     fitBed: () => void;
   } | null>(null);
+  const inspectorButtonRef = useRef<HTMLButtonElement>(null);
 
   // Undo / Redo stacks
   const [undoStack, setUndoStack] = useState<PartContour[][]>([]);
@@ -867,7 +868,7 @@ export default function App() {
   }, [updateProgressDist]);
 
   return (
-    <div className="h-dvh w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
+    <div className="h-dvh w-full flex flex-col overflow-hidden bg-slate-50 text-slate-900">
       <TopBar
         activeView={activeView}
         onChangeView={setActiveView}
@@ -939,6 +940,7 @@ export default function App() {
               onFinishTravelRoute={handleFinishTravelRoute}
               zoomActionsRef={canvasZoomActionsRef}
               onZoomScaleChange={setCanvasZoomScale}
+              inspectorButtonRef={inspectorButtonRef}
             />
             <SimulationBar
               toolpath={toolpath}
@@ -979,7 +981,12 @@ export default function App() {
               onClearPin={(id) => handleSetPinnedCorner(id, null)}
               onSetPinnedCorner={handleSetPinnedCorner}
               onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
-              onClose={() => setSidebarOpen(false)}
+              onClose={() => {
+                setSidebarOpen(false);
+                if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                  requestAnimationFrame(() => inspectorButtonRef.current?.focus());
+                }
+              }}
             />
           )}
         </main>

@@ -52,8 +52,8 @@ function SampleThumbnail({ sample, minCornerAngleDeg }: { sample: SampleSet; min
 
 export function SamplesView({ minCornerAngleDeg, isOptimizing = false, onLoadSample }: SamplesViewProps) {
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto cad-scroll bg-slate-50">
-      <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-8">
+    <main className="flex-1 min-h-0 overflow-y-auto cad-scroll bg-slate-50">
+      <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-8 pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
         <div className="border-b border-slate-200 pb-5 mb-6 sm:mb-8">
           <h1 className="text-xl font-semibold tracking-tight text-slate-900">Sample Job Library</h1>
           <p className="text-sm text-slate-500 mt-1">
@@ -90,7 +90,7 @@ export function SamplesView({ minCornerAngleDeg, isOptimizing = false, onLoadSam
                     type="button"
                     disabled={isOptimizing}
                     onClick={() => onLoadSample(sample, false)}
-                    className="flex-1 py-2 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
+                    className="flex-1 min-h-[40px] sm:min-h-0 py-2 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                   >
                     Load raw
                   </button>
@@ -98,7 +98,7 @@ export function SamplesView({ minCornerAngleDeg, isOptimizing = false, onLoadSam
                     type="button"
                     disabled={isOptimizing}
                     onClick={() => onLoadSample(sample, true)}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-md transition-colors whitespace-nowrap"
+                    className="flex-1 min-h-[40px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                   >
                     Optimize
                     <ArrowRight className="w-3.5 h-3.5" />
@@ -109,6 +109,6 @@ export function SamplesView({ minCornerAngleDeg, isOptimizing = false, onLoadSam
           ))}
         </div>
       </div>
-    </div>
+    </main>
   );
 }

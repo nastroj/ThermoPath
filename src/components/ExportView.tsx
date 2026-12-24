@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Copy, Download } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, Copy, Download } from 'lucide-react';
 import type {
   ComputedToolpath,
   MachineSettings,
@@ -131,7 +131,7 @@ export function ExportView({
 
   if (parts.length === 0) {
     return (
-      <div className="flex-1 flex items-center justify-center bg-slate-50 p-8">
+      <main className="flex-1 flex items-center justify-center bg-slate-50 p-8">
         <div className="text-center max-w-sm">
           <h1 className="text-base font-semibold text-slate-900">Nothing to export yet</h1>
           <p className="text-sm text-slate-500 mt-1.5">
@@ -140,20 +140,20 @@ export function ExportView({
           <button
             type="button"
             onClick={onBackToWorkspace}
-            className="mt-4 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors"
+            className="mt-4 min-h-[40px] sm:min-h-0 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             Open Workspace
           </button>
         </div>
-      </div>
+      </main>
     );
   }
 
   const exportBlocked = isExportBlocked(validation);
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto cad-scroll bg-slate-50">
-      <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-8 space-y-6">
+    <main className="flex-1 min-h-0 overflow-y-auto cad-scroll bg-slate-50">
+      <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-8 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-6">
         {/* Heading row */}
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
           <div>
@@ -580,19 +580,25 @@ export function ExportView({
                 </span>
               )}
             </div>
-            <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+            <span className="font-mono text-[10px] text-slate-500 tabular-nums">
               Bed {settings.bedWidth} × {settings.bedHeight} mm
             </span>
           </div>
         </section>
 
         {/* Raw output stays available without dominating the export page. */}
-        <details className="border border-slate-200 rounded-md bg-white overflow-hidden">
-          <summary className="cursor-pointer list-none px-4 py-3 text-xs font-semibold text-slate-700 min-h-[44px] flex items-center">
-            Raw {format === 'dxf' ? 'DXF' : 'PLT / HPGL'} text
-            <span className="ml-2 text-[11px] font-normal text-slate-500">
-              {lines.length} lines · {(byteSize / 1024).toFixed(1)} KB
+        <details className="group border border-slate-200 rounded-md bg-white overflow-hidden">
+          <summary className="cursor-pointer list-none px-4 py-3 text-xs font-semibold text-slate-700 min-h-[44px] flex items-center justify-between gap-2 hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600">
+            <span className="flex items-center flex-wrap gap-x-2">
+              <span>Raw {format === 'dxf' ? 'DXF' : 'PLT / HPGL'} text</span>
+              <span className="text-[11px] font-normal text-slate-500">
+                {lines.length} lines · {(byteSize / 1024).toFixed(1)} KB
+              </span>
             </span>
+            <ChevronDown
+              className="w-4 h-4 text-slate-500 shrink-0 transition-transform group-open:rotate-180"
+              aria-hidden="true"
+            />
           </summary>
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-slate-100/70 border-b border-slate-200 text-xs text-slate-600">
             <span className="font-mono tabular-nums">
@@ -631,6 +637,6 @@ export function ExportView({
           </pre>
         </details>
       </div>
-    </div>
+    </main>
   );
 }

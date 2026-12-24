@@ -83,6 +83,11 @@ input[type="range"].cad-slider {
   outline: none;
 }
 
+input[type="range"].cad-slider:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: 4px;
+}
+
 input[type="range"].cad-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
@@ -108,23 +113,26 @@ input[type="range"].cad-slider::-moz-range-thumb {
   box-shadow: 0 0 0 1px #c2410c;
 }
 
-@keyframes cad-indeterminate {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(260%);
-  }
-}
-
-.cad-indeterminate-bar {
-  animation: cad-indeterminate 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-}
-
-
 /* Larger touch targets on phones and tablets */
 @media (pointer: coarse) {
-  input[type='number'], select { min-height: 40px; }
-  input[type='checkbox'] { width: 20px; height: 20px; flex-shrink: 0; }
-  label:has(input[type='checkbox']) { min-height: 40px; }
+  input[type='number'],
+  select {
+    min-height: 40px;
+  }
+  input[type='checkbox'] {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+  }
+  label:has(input[type='checkbox']) {
+    min-height: 40px;
+  }
+  input[type="range"].cad-slider::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+  }
+  input[type="range"].cad-slider::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
+  }
 }

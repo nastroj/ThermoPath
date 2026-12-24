@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -7,6 +7,7 @@ import {
   Download,
   FilePlus2,
   Hand,
+  HelpCircle,
   Layers,
   ListOrdered,
   Lock,
@@ -83,6 +84,17 @@ const LAYER_ITEMS: { key: keyof LayerVisibility; label: string }[] = [
   { key: 'labels', label: 'Cut Order Index' },
 ];
 
+const SHORTCUTS: { keys: string; desc: string }[] = [
+  { keys: 'V', desc: 'Select & move tool' },
+  { keys: 'C', desc: 'Pick entry corner tool' },
+  { keys: 'H / Space', desc: 'Pan canvas' },
+  { keys: 'F', desc: 'Fit bed to viewport' },
+  { keys: 'Arrow keys', desc: 'Nudge selected part (Shift: 10×)' },
+  { keys: 'Ctrl / ⌘ + Z', desc: 'Undo' },
+  { keys: 'Ctrl / ⌘ + Shift + Z', desc: 'Redo' },
+  { keys: 'Esc', desc: 'Close dialog or popover' },
+];
+
 export function TopBar({
   activeView,
   onChangeView,
@@ -118,13 +130,33 @@ export function TopBar({
 }: TopBarProps) {
   const [sequenceOpen, setSequenceOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [confirmingNewFile, setConfirmingNewFile] = useState(false);
+  const [popoverTopPx, setPopoverTopPx] = useState(128);
+  const headerRef = useRef<HTMLElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const layersPopoverRef = useRef<HTMLDivElement>(null);
+  const shortcutsPopoverRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  useLayoutEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const measure = () => {
+      setPopoverTopPx(Math.ceil(el.getBoundingClientRect().bottom) + 4);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [activeView, confirmingNewFile]);
+
   useEffect(() => {
-    if (!sequenceOpen && !layersOpen) return;
+    if (!sequenceOpen && !layersOpen && !shortcutsOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (sequenceOpen && popoverRef.current && !popoverRef.current.contains(target)) {
@@ -133,11 +165,19 @@ export function TopBar({
       if (layersOpen && layersPopoverRef.current && !layersPopoverRef.current.contains(target)) {
         setLayersOpen(false);
       }
+      if (
+        shortcutsOpen &&
+        shortcutsPopoverRef.current &&
+        !shortcutsPopoverRef.current.contains(target)
+      ) {
+        setShortcutsOpen(false);
+      }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSequenceOpen(false);
         setLayersOpen(false);
+        setShortcutsOpen(false);
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
@@ -146,7 +186,7 @@ export function TopBar({
       document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [sequenceOpen, layersOpen]);
+  }, [sequenceOpen, layersOpen, shortcutsOpen]);
 
   useEffect(() => {
     if (!confirmingNewFile) return;
@@ -162,16 +202,18 @@ export function TopBar({
   const reportByPart = new Map(toolpath.partReports.map((r) => [r.partId, r]));
 
   return (
-    <header className="relative z-40 shrink-0 bg-white border-b border-slate-200 select-none">
+    <header ref={headerRef} className="relative z-40 shrink-0 bg-white border-b border-slate-200 select-none">
       {/* Row 1: Wordmark and primary navigation */}
-      <div className="h-10 sm:h-12 flex items-center justify-between gap-3 sm:gap-6 px-3 sm:px-6">
+      <div className="h-11 sm:h-12 grid grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-6 px-3 sm:px-6">
         <button
           type="button"
           onClick={() => {
             setSequenceOpen(false);
+            setLayersOpen(false);
+            setShortcutsOpen(false);
             onChangeView('workspace');
           }}
-          className="text-sm sm:text-base font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0 hover:text-blue-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm"
+          className="justify-self-start text-sm sm:text-base font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0 hover:text-blue-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm"
         >
           ThermoPath
         </button>
@@ -183,11 +225,14 @@ export function TopBar({
               <button
                 key={item.id}
                 type="button"
+                aria-current={isActive ? 'page' : undefined}
                 onClick={() => {
                   setSequenceOpen(false);
+                  setLayersOpen(false);
+                  setShortcutsOpen(false);
                   onChangeView(item.id);
                 }}
-                className={`relative h-full flex items-center text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:text-blue-700 ${
+                className={`relative h-full min-h-[40px] flex items-center text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600 ${
                   isActive ? 'text-slate-900' : 'text-slate-500 hover:text-slate-900'
                 }`}
               >
@@ -200,11 +245,12 @@ export function TopBar({
           })}
         </nav>
 
-        <div className="hidden sm:block w-24 shrink-0" aria-hidden="true" />
+        <div aria-hidden="true" />
       </div>
 
       {/* Row 2: Workspace & history action bar */}
-      <div className="flex flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible items-center gap-1 sm:gap-2 px-2 sm:px-6 py-1 sm:py-1.5 bg-slate-50/90 border-t border-slate-200/80">
+      <div className="relative border-t border-slate-200/80 bg-slate-50/90">
+      <div className="flex flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible items-center gap-1 sm:gap-2 px-2 sm:px-6 py-1 sm:py-1.5 pr-6 sm:pr-6">
         {/* New file */}
         {confirmingNewFile ? (
           <div className="inline-flex items-center gap-1 shrink-0">
@@ -216,7 +262,7 @@ export function TopBar({
                 setSequenceOpen(false);
                 if (activeView !== 'workspace') onChangeView('workspace');
               }}
-              className="inline-flex items-center gap-1.5 min-h-[34px] sm:min-h-0 px-2.5 py-1.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
               title="Confirm clearing the bed and starting a new file"
             >
               <Trash2 className="w-3.5 h-3.5 shrink-0" />
@@ -225,7 +271,7 @@ export function TopBar({
             <button
               type="button"
               onClick={() => setConfirmingNewFile(false)}
-              className="min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors"
+              className="min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
               title="Cancel"
               aria-label="Cancel clear bed"
             >
@@ -239,7 +285,7 @@ export function TopBar({
             onClick={() => setConfirmingNewFile(true)}
             title="Clear bed and start a new file"
             aria-label="New file"
-            className="inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden sm:inline">New file</span>
@@ -253,7 +299,7 @@ export function TopBar({
           disabled={isOptimizing}
           title="Import SVG or DXF file"
           aria-label="Import SVG or DXF file"
-          className="inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Upload className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden sm:inline">Import</span>
@@ -282,7 +328,7 @@ export function TopBar({
           disabled={!canUndo || isOptimizing}
           title="Undo (Ctrl+Z)"
           aria-label="Undo"
-          className="inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Undo2 className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden sm:inline">Undo</span>
@@ -294,7 +340,7 @@ export function TopBar({
           disabled={!canRedo || isOptimizing}
           title="Redo (Ctrl+Shift+Z)"
           aria-label="Redo"
-          className="inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Redo2 className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden sm:inline">Redo</span>
@@ -312,7 +358,7 @@ export function TopBar({
           disabled={parts.length === 0}
           title="Export DXF / PLT cut file"
           aria-label="Export DXF / PLT cut file"
-          className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+          className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
             activeView === 'export'
               ? 'border-blue-600 bg-blue-50 text-blue-800'
               : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white'
@@ -324,7 +370,7 @@ export function TopBar({
 
         <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
 
-        {/* Optimize Path */}
+        {/* Optimize Path — pinned first on narrow phones so it stays visible without scrolling */}
         <button
           type="button"
           onClick={() => {
@@ -333,28 +379,36 @@ export function TopBar({
           }}
           disabled={parts.length === 0 || isOptimizing || Boolean(routeEdit)}
           title="Arrange parts and optimize cut path"
-          className="inline-flex items-center gap-1.5 min-h-[34px] sm:min-h-0 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 border border-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:border-slate-300 disabled:text-slate-500 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="order-first sm:order-none inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 border border-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:border-slate-300 disabled:text-slate-600 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span>{isOptimizing ? 'Optimizing…' : 'Optimize Path'}</span>
+          <span>{isOptimizing ? 'Optimizing…' : 'Optimize'}</span>
+          <span className="hidden sm:inline">{isOptimizing ? '' : 'Path'}</span>
         </button>
+      </div>
+      <div
+        aria-hidden="true"
+        className="sm:hidden pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-slate-50 to-transparent"
+      />
       </div>
 
       {/* Row 3: CAD tool, snap & layer controls (Workspace only) */}
       {activeView === 'workspace' && (
-        <div className="flex flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible items-center gap-1 sm:gap-2 px-2 sm:px-6 py-1 sm:py-1.5 bg-white border-t border-slate-200/80">
+        <div className="relative border-t border-slate-200/80 bg-white">
+        <div className="flex flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible items-center gap-1 sm:gap-2 px-2 sm:px-6 py-1 sm:py-1.5 pr-6 sm:pr-6">
           {/* Cut Sequence */}
           <div ref={popoverRef} className="relative shrink-0">
             <button
               type="button"
               onClick={() => {
                 setLayersOpen(false);
+                setShortcutsOpen(false);
                 setSequenceOpen((open) => !open);
               }}
               aria-expanded={sequenceOpen}
               aria-label={`Cut Sequence (${parts.length})`}
               title={`Cut Sequence (${parts.length} parts)`}
-              className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 sequenceOpen
                   ? 'border-blue-600 bg-blue-50 text-blue-800'
                   : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -366,16 +420,19 @@ export function TopBar({
                 ({parts.length})
               </span>
               <ChevronDown
-                className={`hidden sm:inline w-3 h-3 text-slate-400 transition-transform ${sequenceOpen ? 'rotate-180' : ''}`}
+                className={`hidden sm:inline w-3 h-3 text-slate-500 transition-transform ${sequenceOpen ? 'rotate-180' : ''}`}
               />
             </button>
 
             {sequenceOpen && (
-              <div className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto top-[8rem] sm:top-full sm:mt-1.5 sm:w-[372px] max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col max-h-[min(70vh,460px)]">
+              <div
+                style={{ top: typeof window !== 'undefined' && window.innerWidth < 640 ? popoverTopPx : undefined }}
+                className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto sm:top-full sm:mt-1.5 sm:w-[396px] max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col max-h-[min(70vh,460px)]"
+              >
                 <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-200 shrink-0">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-slate-900">Cut Sequence</span>
-                    <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                    <span className="font-mono text-[11px] tabular-nums text-slate-500">
                       ({parts.length})
                     </span>
                   </div>
@@ -383,18 +440,18 @@ export function TopBar({
                     type="button"
                     onClick={() => setSequenceOpen(false)}
                     aria-label="Close parts list"
-                    className="p-1 -mr-1 text-slate-400 hover:text-slate-800 rounded"
+                    className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 -mr-1 text-slate-500 hover:text-slate-900 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
 
                 {orderedParts.length === 0 ? (
-                  <p className="text-xs text-slate-400 px-3.5 py-6 text-center">
+                  <p className="text-xs text-slate-500 px-3.5 py-6 text-center">
                     No contours loaded yet.
                   </p>
                 ) : (
-                  <div className="overflow-y-auto cad-scroll divide-y divide-slate-200/80">
+                  <ul className="overflow-y-auto cad-scroll divide-y divide-slate-200/80">
                     {orderedParts.map((part, idx) => {
                       const isSelected = part.id === selectedPartId;
                       const nextPart = orderedParts[idx + 1];
@@ -416,43 +473,53 @@ export function TopBar({
                           : 'text-emerald-700';
 
                       return (
-                        <div
+                        <li
                           key={part.id}
-                          onClick={() => {
-                            onSelectPart(part.id);
-                          }}
-                          className={`flex items-center gap-1.5 px-3 h-10 cursor-pointer transition-colors ${
+                          className={`flex items-center gap-1 px-2 min-h-[44px] sm:min-h-[40px] transition-colors ${
                             isSelected ? 'bg-blue-50/90' : 'hover:bg-slate-50'
                           }`}
                         >
-                          <span className="w-5 font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
-                            {idx + 1}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="text-xs text-slate-800 truncate leading-tight">
-                              {part.name}
-                            </div>
-                            <div className="text-[10px] text-slate-500 leading-tight tabular-nums">
-                              <span className={statusColor}>{statusText}</span>
-                              <span className="mx-1 text-slate-300">·</span>
-                              <span className="font-mono">{part.transform.rotationDeg.toFixed(0)}°</span>
-                              {part.localHoles && part.localHoles.length > 0 && (
-                                <>
-                                  <span className="mx-1 text-slate-300">·</span>
-                                  <span className="text-amber-700">
-                                    {part.localHoles.length} {part.localHoles.length === 1 ? 'hole' : 'holes'}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectPart(part.id);
+                              if (typeof window !== 'undefined' && window.innerWidth < 640) {
+                                setSequenceOpen(false);
+                              }
+                            }}
+                            aria-pressed={isSelected}
+                            className="flex items-center gap-1.5 min-w-0 flex-1 py-1.5 px-1 text-left rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
+                          >
+                            <span className="w-5 font-mono text-[11px] tabular-nums text-slate-500 shrink-0">
+                              {idx + 1}
+                            </span>
+                            <span className="min-w-0 flex-1 block">
+                              <span className="block text-xs text-slate-800 truncate leading-tight">
+                                {part.name}
+                              </span>
+                              <span className="block text-[10px] text-slate-500 leading-tight tabular-nums">
+                                <span className={statusColor}>{statusText}</span>
+                                <span className="mx-1 text-slate-300" aria-hidden="true">·</span>
+                                <span className="font-mono">{part.transform.rotationDeg.toFixed(0)}°</span>
+                                {part.localHoles && part.localHoles.length > 0 && (
+                                  <>
+                                    <span className="mx-1 text-slate-300" aria-hidden="true">·</span>
+                                    <span className="text-amber-700">
+                                      {part.localHoles.length} {part.localHoles.length === 1 ? 'hole' : 'holes'}
+                                    </span>
+                                  </>
+                                )}
+                              </span>
+                            </span>
+                          </button>
+                          <div className="flex items-center gap-0.5 shrink-0">
                             <button
                               type="button"
                               onClick={() => onMoveOrder(part.id, -1)}
                               disabled={idx === 0 || Boolean(routeEdit)}
+                              aria-label={`Move ${part.name} earlier`}
                               title="Cut earlier"
-                              className="p-1 text-slate-400 hover:text-slate-900 disabled:text-slate-200 rounded"
+                              className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 text-slate-500 hover:text-slate-900 disabled:text-slate-300 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                             >
                               <ArrowUp className="w-3.5 h-3.5" />
                             </button>
@@ -460,8 +527,9 @@ export function TopBar({
                               type="button"
                               onClick={() => onMoveOrder(part.id, 1)}
                               disabled={idx === orderedParts.length - 1 || Boolean(routeEdit)}
+                              aria-label={`Move ${part.name} later`}
                               title="Cut later"
-                              className="p-1 text-slate-400 hover:text-slate-900 disabled:text-slate-200 rounded"
+                              className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 text-slate-500 hover:text-slate-900 disabled:text-slate-300 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                             >
                               <ArrowDown className="w-3.5 h-3.5" />
                             </button>
@@ -481,10 +549,10 @@ export function TopBar({
                                       ? `Edit custom route to ${nextPart.name}`
                                       : `Set custom route to ${nextPart.name}`
                                 }
-                                className={`p-1 rounded disabled:text-slate-200 ${
+                                className={`min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 rounded disabled:text-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                                   isEditingRoute || routeToNext?.length
                                     ? 'text-orange-700 bg-orange-50'
-                                    : 'text-slate-400 hover:text-slate-900'
+                                    : 'text-slate-500 hover:text-slate-900'
                                 }`}
                               >
                                 <Route className="w-3.5 h-3.5" />
@@ -493,9 +561,11 @@ export function TopBar({
                             <button
                               type="button"
                               onClick={() => onToggleLock(part.id)}
+                              aria-label={part.locked ? `Unlock ${part.name}` : `Lock ${part.name}`}
+                              aria-pressed={part.locked}
                               title={part.locked ? 'Unlock transform' : 'Lock transform'}
-                              className={`p-1 rounded ${
-                                part.locked ? 'text-blue-700' : 'text-slate-400 hover:text-slate-900'
+                              className={`min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                                part.locked ? 'text-blue-700' : 'text-slate-500 hover:text-slate-900'
                               }`}
                             >
                               {part.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
@@ -503,16 +573,17 @@ export function TopBar({
                             <button
                               type="button"
                               onClick={() => onDeletePart(part.id)}
+                              aria-label={`Remove ${part.name}`}
                               title="Remove part"
-                              className="p-1 text-slate-400 hover:text-red-700 rounded"
+                              className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 text-slate-500 hover:text-red-700 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
-                        </div>
+                        </li>
                       );
                     })}
-                  </div>
+                  </ul>
                 )}
               </div>
             )}
@@ -525,12 +596,13 @@ export function TopBar({
             onClick={() => {
               setSequenceOpen(false);
               setLayersOpen(false);
+              setShortcutsOpen(false);
               onChangeTool('select');
             }}
             title="Select & Move (V)"
             aria-label="Select and Move"
             aria-pressed={activeTool === 'select'}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               activeTool === 'select'
                 ? 'border-blue-600 bg-blue-50 text-blue-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -545,12 +617,13 @@ export function TopBar({
             onClick={() => {
               setSequenceOpen(false);
               setLayersOpen(false);
+              setShortcutsOpen(false);
               onChangeTool('corner');
             }}
             title="Pick Entry Corner (C)"
             aria-label="Pick Entry Corner"
             aria-pressed={activeTool === 'corner'}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               activeTool === 'corner'
                 ? 'border-blue-600 bg-blue-50 text-blue-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -565,12 +638,13 @@ export function TopBar({
             onClick={() => {
               setSequenceOpen(false);
               setLayersOpen(false);
+              setShortcutsOpen(false);
               onChangeTool('route');
             }}
             title="Route Waypoints"
             aria-label="Route Waypoints"
             aria-pressed={activeTool === 'route'}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               activeTool === 'route'
                 ? 'border-orange-500 bg-orange-50 text-orange-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -585,12 +659,13 @@ export function TopBar({
             onClick={() => {
               setSequenceOpen(false);
               setLayersOpen(false);
+              setShortcutsOpen(false);
               onChangeTool('pan');
             }}
             title="Pan Bed (H / Space)"
             aria-label="Pan Bed"
             aria-pressed={activeTool === 'pan'}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               activeTool === 'pan'
                 ? 'border-blue-600 bg-blue-50 text-blue-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -607,12 +682,13 @@ export function TopBar({
             onClick={() => {
               setSequenceOpen(false);
               setLayersOpen(false);
+              setShortcutsOpen(false);
               onToggleSnap();
             }}
             title={`Toggle ${gridSnapMm} mm grid snap`}
             aria-label="Toggle grid snap"
             aria-pressed={snapEnabled}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               snapEnabled
                 ? 'border-blue-600 bg-blue-50 text-blue-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -627,12 +703,13 @@ export function TopBar({
               type="button"
               onClick={() => {
                 setSequenceOpen(false);
+                setShortcutsOpen(false);
                 setLayersOpen((o) => !o);
               }}
               aria-expanded={layersOpen}
               title="Layer visibility"
               aria-label="Layer visibility"
-              className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 layersOpen
                   ? 'border-blue-600 bg-blue-50 text-blue-800'
                   : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
@@ -641,15 +718,18 @@ export function TopBar({
               <Layers className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden sm:inline">Layers</span>
               <ChevronDown
-                className={`hidden sm:inline w-3 h-3 text-slate-400 transition-transform ${layersOpen ? 'rotate-180' : ''}`}
+                className={`hidden sm:inline w-3 h-3 text-slate-500 transition-transform ${layersOpen ? 'rotate-180' : ''}`}
               />
             </button>
             {layersOpen && (
-              <div className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto top-[8rem] sm:top-full sm:mt-1.5 sm:w-48 py-1.5 px-2 bg-white border border-slate-200 rounded-md shadow-xl z-50">
+              <div
+                style={{ top: typeof window !== 'undefined' && window.innerWidth < 640 ? popoverTopPx : undefined }}
+                className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto sm:top-full sm:mt-1.5 sm:w-52 py-1.5 px-2 bg-white border border-slate-200 rounded-md shadow-xl z-50"
+              >
                 {LAYER_ITEMS.map((item) => (
                   <label
                     key={item.key}
-                    className="flex items-center gap-2 px-1.5 py-1.5 sm:py-1 text-xs text-slate-700 hover:bg-slate-50 rounded cursor-pointer"
+                    className="flex items-center gap-2 px-1.5 py-2 sm:py-1 text-xs text-slate-700 hover:bg-slate-50 rounded cursor-pointer"
                   >
                     <input
                       type="checkbox"
@@ -698,11 +778,63 @@ export function TopBar({
               onClick={onFitBed}
               aria-label="Fit bed to viewport"
               title="Fit bed (F)"
-              className="inline-flex items-center justify-center min-h-[34px] min-w-[32px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-2 py-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 border-l border-slate-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
+              className="inline-flex items-center justify-center min-h-[40px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-2 py-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 border-l border-slate-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
             >
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {/* Keyboard shortcuts helper (desktop) */}
+          <div ref={shortcutsPopoverRef} className="relative hidden md:block ml-auto shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSequenceOpen(false);
+                setLayersOpen(false);
+                setShortcutsOpen((o) => !o);
+              }}
+              aria-expanded={shortcutsOpen}
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts"
+              className={`inline-flex items-center justify-center p-1.5 text-xs font-medium border rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                shortcutsOpen
+                  ? 'border-blue-600 bg-blue-50 text-blue-800'
+                  : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+            </button>
+            {shortcutsOpen && (
+              <div className="absolute right-0 top-full mt-1.5 w-64 p-3 bg-white border border-slate-200 rounded-md shadow-xl z-50">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-semibold text-slate-900">Keyboard shortcuts</span>
+                  <button
+                    type="button"
+                    onClick={() => setShortcutsOpen(false)}
+                    aria-label="Close shortcuts"
+                    className="p-0.5 text-slate-500 hover:text-slate-900 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <dl className="space-y-1.5 text-[11px]">
+                  {SHORTCUTS.map((s) => (
+                    <div key={s.keys} className="flex items-center justify-between gap-2">
+                      <dt className="text-slate-600">{s.desc}</dt>
+                      <dd className="font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-700 whitespace-nowrap">
+                        {s.keys}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            )}
+          </div>
+        </div>
+        <div
+          aria-hidden="true"
+          className="sm:hidden pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-white to-transparent"
+        />
         </div>
       )}
     </header>

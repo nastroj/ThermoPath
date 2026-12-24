@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import {
   PanelRightClose,
   PanelRightOpen,
+  RotateCw,
 } from 'lucide-react';
 import type {
   CanvasTool,
@@ -50,6 +51,7 @@ interface DraftingCanvasProps {
   onFinishTravelRoute: (action: 'save' | 'clear' | 'cancel') => void;
   zoomActionsRef?: { current: { zoomIn: () => void; zoomOut: () => void; fitBed: () => void } | null };
   onZoomScaleChange?: (scale: number) => void;
+  inspectorButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 interface ViewState {
@@ -117,6 +119,7 @@ export function DraftingCanvas({
   onFinishTravelRoute,
   zoomActionsRef,
   onZoomScaleChange,
+  inspectorButtonRef,
 }: DraftingCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -133,8 +136,10 @@ export function DraftingCanvas({
   } | null>(null);
   const [routeFeedback, setRouteFeedback] = useState<string | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
+  const [autoRotatePortrait, setAutoRotatePortrait] = useState(true);
   const hasUserAdjustedViewRef = useRef(false);
-  const rotatePortraitView = size.width < 640 && size.height > size.width;
+  const isPortraitPhone = size.width < 640 && size.height > size.width;
+  const rotatePortraitView = isPortraitPhone && autoRotatePortrait;
   const viewWidth = rotatePortraitView ? size.height : size.width;
   const viewHeight = rotatePortraitView ? size.width : size.height;
 
@@ -168,7 +173,7 @@ export function DraftingCanvas({
 
   const fitBedToView = useCallback(() => {
     const isNarrow = size.width < 640;
-    const rotated = size.width < 640 && size.height > size.width;
+    const rotated = size.width < 640 && size.height > size.width && autoRotatePortrait;
     const virtualWidth = rotated ? size.height : size.width;
     const virtualHeight = rotated ? size.width : size.height;
 
@@ -202,7 +207,7 @@ export function DraftingCanvas({
     const panX = RULER_SIZE + (virtualWidth - RULER_SIZE - bedPxW) * 0.5;
     const panY = RULER_SIZE + padTop + (availH - bedPxH) * 0.5 + bedPxH;
     setView({ scale: clampedScale, panX, panY });
-  }, [size.width, size.height, settings.bedWidth, settings.bedHeight]);
+  }, [size.width, size.height, settings.bedWidth, settings.bedHeight, autoRotatePortrait]);
 
   const handleFitBedClick = useCallback(() => {
     hasUserAdjustedViewRef.current = false;
@@ -236,11 +241,17 @@ export function DraftingCanvas({
     }
   }, [hasMeasuredSize, fitBedToView]);
 
-  // Keyboard shortcuts (Space pan, V select, C corner, F fit)
+  // Keyboard shortcuts (Space pan, V select, C corner, H pan, F fit, Arrow nudge)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (
+        target &&
+        (target.isContentEditable ||
+          ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'SUMMARY', 'A'].includes(target.tagName))
+      ) {
+        return;
+      }
       if (e.code === 'Space') {
         setSpacePressed(true);
       } else if (e.key === 'v' || e.key === 'V') {
@@ -251,6 +262,22 @@ export function DraftingCanvas({
         onChangeTool('pan');
       } else if (e.key === 'f' || e.key === 'F') {
         handleFitBedClick();
+      } else if (
+        selectedPartId &&
+        ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)
+      ) {
+        const sel = parts.find((p) => p.id === selectedPartId);
+        if (!sel) return;
+        e.preventDefault();
+        const baseStep = settings.snapEnabled && settings.gridSnapMm > 0 ? settings.gridSnapMm : 1;
+        const step = e.shiftKey ? baseStep * 10 : baseStep;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowDown' ? -step : e.key === 'ArrowUp' ? step : 0;
+        onBeginDragHistory();
+        onUpdatePartTransform(sel.id, {
+          x: sel.transform.x + dx,
+          y: sel.transform.y + dy,
+        });
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -262,7 +289,16 @@ export function DraftingCanvas({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [onChangeTool, handleFitBedClick]);
+  }, [
+    onChangeTool,
+    handleFitBedClick,
+    selectedPartId,
+    parts,
+    settings.snapEnabled,
+    settings.gridSnapMm,
+    onBeginDragHistory,
+    onUpdatePartTransform,
+  ]);
 
   const mmToScreen = useCallback(
     (p: Point2D): Point2D => ({
@@ -1380,6 +1416,8 @@ export function DraftingCanvas({
     <div ref={containerRef} className="relative flex-1 min-w-0 min-h-0 overflow-hidden bg-slate-100">
       <canvas
         ref={canvasRef}
+        role="img"
+        aria-label={`Plotter bed ${settings.bedWidth} by ${settings.bedHeight} mm with ${parts.length} ${parts.length === 1 ? 'part' : 'parts'}${rotatePortraitView ? ', rotated 90 degrees for portrait view' : ''}`}
         style={{ width: size.width, height: size.height }}
         className={`block touch-none ${cursorClass}`}
         onPointerDown={handlePointerDown}
@@ -1393,19 +1431,36 @@ export function DraftingCanvas({
         onWheel={handleWheel}
       />
 
-      {/* Top-right inspector toggle */}
+      {/* Top-right inspector toggle & portrait orientation toggle */}
       <div
         className={`absolute top-8 sm:top-9 ${rotatePortraitView ? 'right-8' : 'right-2.5'} sm:right-3 items-center gap-1.5 select-none ${
           isSidebarOpen ? 'hidden lg:flex' : 'flex'
         }`}
       >
+        {isPortraitPhone && (
+          <button
+            type="button"
+            onClick={() => {
+              hasUserAdjustedViewRef.current = false;
+              setAutoRotatePortrait((prev) => !prev);
+            }}
+            aria-pressed={autoRotatePortrait}
+            aria-label={autoRotatePortrait ? 'Show bed upright (disable 90° portrait rotation)' : 'Rotate bed 90° to fit portrait screen'}
+            title={autoRotatePortrait ? 'View rotated 90° for portrait — tap for upright' : 'Tap to rotate 90° for portrait'}
+            className="inline-flex items-center gap-1 min-h-[40px] px-2.5 py-1.5 text-[11px] font-medium border border-slate-300 bg-white/95 text-slate-700 hover:bg-slate-50 rounded-md shadow-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{autoRotatePortrait ? '90°' : '0°'}</span>
+          </button>
+        )}
         <button
+          ref={inspectorButtonRef}
           type="button"
           onClick={onToggleSidebar}
           aria-label={isSidebarOpen ? 'Hide inspector panel' : 'Show inspector panel'}
           aria-expanded={isSidebarOpen}
           title={isSidebarOpen ? 'Hide inspector' : 'Show inspector'}
-          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold border rounded-md shadow-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
+          className={`inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold border rounded-md shadow-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
             isSidebarOpen
               ? 'border-slate-300 bg-white/95 text-slate-700 hover:bg-slate-50 hover:text-slate-900'
               : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800'
@@ -1422,18 +1477,26 @@ export function DraftingCanvas({
 
       {/* Subtle corner mode guidance banner when Pick Corner tool is active */}
       {activeTool === 'corner' && (
-        <div className="absolute bottom-3 left-8 sm:left-9 right-8 md:right-auto px-3 py-1.5 bg-slate-900/90 text-white text-[11px] sm:text-xs rounded-md pointer-events-none select-none">
+        <div
+          role="status"
+          aria-live="polite"
+          className={`absolute bottom-3 ${rotatePortraitView ? 'left-3 right-3' : 'left-8 right-8'} sm:left-9 md:right-auto px-3 py-1.5 bg-slate-900/90 text-white text-[11px] sm:text-xs rounded-md pointer-events-none select-none`}
+        >
           Tap or click any outline vertex to pin entry point
           {settings.cutStrategy === 'split_pass' ? ' · Shift-click to pin exit corner' : ''}
         </div>
       )}
       {activeTool === 'route' && (
-        <div className="absolute bottom-3 left-8 sm:left-9 right-8 md:right-auto max-w-md px-3 py-2 bg-slate-900/95 text-white text-[11px] sm:text-xs rounded-md shadow-md select-none space-y-2">
+        <div className={`absolute bottom-3 ${rotatePortraitView ? 'left-3 right-3' : 'left-8 right-8'} sm:left-9 md:right-auto max-w-md px-3 py-2 bg-slate-900/95 text-white text-[11px] sm:text-xs rounded-md shadow-md select-none space-y-2`}>
           <div>
             {routeEdit
               ? `Click open bed points for ${parts.find((part) => part.id === routeEdit.fromPartId)?.name ?? 'part'} → ${parts.find((part) => part.id === routeEdit.toPartId)?.name ?? 'part'} (${routeEdit.waypoints.length} pts)`
               : 'Choose a transition in the top Parts list to edit its custom route.'}
-            {routeFeedback && <span className="text-amber-300"> · {routeFeedback}</span>}
+            {routeFeedback && (
+              <span role="status" aria-live="polite" className="text-amber-300">
+                {' '}· {routeFeedback}
+              </span>
+            )}
           </div>
           {routeEdit && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1441,21 +1504,21 @@ export function DraftingCanvas({
                 type="button"
                 onClick={onRemoveLastRouteWaypoint}
                 disabled={routeEdit.waypoints.length === 0}
-                className="px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded text-white"
+                className="min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
               >
                 Undo point
               </button>
               <button
                 type="button"
                 onClick={() => onFinishTravelRoute('cancel')}
-                className="px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 rounded text-white"
+                className="min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 rounded text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={() => onFinishTravelRoute('clear')}
-                className="px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 rounded text-amber-200"
+                className="min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 text-[11px] font-medium bg-slate-800 hover:bg-slate-700 rounded text-amber-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
               >
                 Auto route
               </button>
@@ -1463,7 +1526,7 @@ export function DraftingCanvas({
                 type="button"
                 onClick={() => onFinishTravelRoute('save')}
                 disabled={routeEdit.waypoints.length === 0}
-                className="px-2.5 py-1 text-[11px] font-medium bg-orange-600 hover:bg-orange-700 disabled:opacity-40 rounded text-white"
+                className="min-h-[36px] sm:min-h-0 px-3 sm:px-2.5 py-1 text-[11px] font-medium bg-orange-600 hover:bg-orange-700 disabled:opacity-40 rounded text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-300"
               >
                 Save route
               </button>
