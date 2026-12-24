@@ -44,6 +44,23 @@ export function ExportView({
   const lines = useMemo(() => activeContent.split('\n'), [activeContent]);
   const previewText = useMemo(() => lines.slice(0, 140).join('\n'), [lines]);
   const byteSize = useMemo(() => new Blob([activeContent]).size, [activeContent]);
+  const pathBounds = useMemo(() => {
+    const points = toolpath.polyline;
+    if (points.length === 0) return { minX: 0, maxY: 1, width: 1, height: 1, padding: 1 };
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const point of points) {
+      minX = Math.min(minX, point.x);
+      maxX = Math.max(maxX, point.x);
+      minY = Math.min(minY, point.y);
+      maxY = Math.max(maxY, point.y);
+    }
+    const width = Math.max(1, maxX - minX);
+    const height = Math.max(1, maxY - minY);
+    return { minX, maxY, width, height, padding: Math.max(width, height) * 0.05 };
+  }, [toolpath.polyline]);
 
   const handleDownloadDxf = () => {
     triggerTextDownload(dxfContent, 'thermopath_toolpath.dxf', 'application/dxf');
@@ -298,8 +315,68 @@ export function ExportView({
           </div>
         </div>
 
-        {/* Monospace raw output preview */}
-        <div className="border border-slate-200 rounded-md bg-white overflow-hidden">
+        <section className="border border-slate-200 rounded-md bg-white overflow-hidden">
+          <div className="flex items-center justify-between px-4 py-2 bg-slate-100/70 border-b border-slate-200">
+            <div>
+              <h2 className="text-xs font-semibold text-slate-800">Toolpath drawing</h2>
+              <p className="text-[11px] text-slate-500">Preview of the continuous wire path</p>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-slate-500">
+              {toolpath.totalLengthMm.toFixed(0)} mm · {formatTime(toolpath.estimatedTimeSec)}
+            </span>
+          </div>
+          <svg
+            viewBox={`0 0 ${pathBounds.width + pathBounds.padding * 2} ${pathBounds.height + pathBounds.padding * 2}`}
+            role="img"
+            aria-label="Toolpath drawing preview"
+            className="block w-full h-64 bg-slate-50"
+            preserveAspectRatio="xMidYMid meet"
+          >
+            <rect
+              x="0"
+              y="0"
+              width={pathBounds.width + pathBounds.padding * 2}
+              height={pathBounds.height + pathBounds.padding * 2}
+              fill="#ffffff"
+              stroke="#cbd5e1"
+              strokeWidth={Math.max(pathBounds.width, pathBounds.height) * 0.002}
+            />
+            {toolpath.segments.map((segment, index) => {
+              const points = segment.points.map((point) =>
+                `${point.x - pathBounds.minX + pathBounds.padding},${pathBounds.maxY - point.y + pathBounds.padding}`,
+              );
+              if (points.length < 2) return null;
+              const color =
+                segment.kind === 'bridge' || segment.kind === 'lead_in' || segment.kind === 'return'
+                  ? '#ea580c'
+                  : segment.kind === 'slit'
+                    ? '#b45309'
+                    : segment.kind === 'loop'
+                      ? '#0d9488'
+                      : '#1d4ed8';
+              return (
+                <polyline
+                  key={`${segment.kind}-${index}`}
+                  points={points.join(' ')}
+                  fill="none"
+                  stroke={color}
+                  strokeWidth={Math.max(pathBounds.width, pathBounds.height) * 0.003}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              );
+            })}
+          </svg>
+        </section>
+
+        {/* Raw output stays available without dominating the export page. */}
+        <details className="border border-slate-200 rounded-md bg-white overflow-hidden">
+          <summary className="cursor-pointer list-none px-4 py-3 text-xs font-semibold text-slate-700 min-h-[44px] flex items-center">
+            Raw {format === 'dxf' ? 'DXF' : 'PLT / HPGL'} text
+            <span className="ml-2 text-[11px] font-normal text-slate-500">
+              {lines.length} lines · {(byteSize / 1024).toFixed(1)} KB
+            </span>
+          </summary>
           <div className="flex items-center justify-between px-4 py-2 bg-slate-100/70 border-b border-slate-200 text-xs text-slate-600">
             <span className="font-mono tabular-nums">
               {format === 'dxf' ? 'thermopath_toolpath.dxf' : 'thermopath_toolpath.plt'}
@@ -335,7 +412,7 @@ export function ExportView({
             {previewText}
             {lines.length > 140 && `\n... (${lines.length - 140} more lines in download)`}
           </pre>
-        </div>
+        </details>
       </div>
     </div>
   );

@@ -134,6 +134,9 @@ export function DraftingCanvas({
   const [routeFeedback, setRouteFeedback] = useState<string | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
   const hasUserAdjustedViewRef = useRef(false);
+  const rotatePortraitView = size.width < 640 && size.height > size.width;
+  const viewWidth = rotatePortraitView ? size.height : size.width;
+  const viewHeight = rotatePortraitView ? size.width : size.height;
 
   const activePointersRef = useRef<Map<number, Point2D>>(new Map());
   const dragRef = useRef<
@@ -168,13 +171,16 @@ export function DraftingCanvas({
     const padX = isNarrow ? 20 : 56;
     const padTop = isNarrow ? 54 : 44;
     const padBottom = isNarrow ? 52 : 36;
-    const availW = Math.max(80, size.width - RULER_SIZE - padX);
-    const availH = Math.max(80, size.height - RULER_SIZE - padTop - padBottom);
+    const rotated = size.width < 640 && size.height > size.width;
+    const virtualWidth = rotated ? size.height : size.width;
+    const virtualHeight = rotated ? size.width : size.height;
+    const availW = Math.max(80, virtualWidth - RULER_SIZE - padX);
+    const availH = Math.max(80, virtualHeight - RULER_SIZE - padTop - padBottom);
     const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
     const clampedScale = Math.max(0.05, Math.min(4, scale));
     const bedPxW = settings.bedWidth * clampedScale;
     const bedPxH = settings.bedHeight * clampedScale;
-    const panX = RULER_SIZE + (size.width - RULER_SIZE - bedPxW) * 0.5;
+    const panX = RULER_SIZE + (virtualWidth - RULER_SIZE - bedPxW) * 0.5;
     const panY = RULER_SIZE + padTop + (availH - bedPxH) * 0.5 + bedPxH;
     setView({ scale: clampedScale, panX, panY });
   }, [size.width, size.height, settings.bedWidth, settings.bedHeight]);
@@ -255,6 +261,12 @@ export function DraftingCanvas({
     [view],
   );
 
+  const toViewPoint = useCallback(
+    (x: number, y: number): Point2D =>
+      rotatePortraitView ? { x: y, y: size.width - x } : { x, y },
+    [rotatePortraitView, size.width],
+  );
+
   const getRotateHandleScreen = useCallback(
     (part: PartContour): Point2D => {
       const wPts = getWorldPoints(part);
@@ -280,6 +292,10 @@ export function DraftingCanvas({
     // 1. Subtle drafting-table backdrop outside bed
     ctx.fillStyle = '#f1f5f9';
     ctx.fillRect(0, 0, size.width, size.height);
+    if (rotatePortraitView) {
+      ctx.translate(size.width, 0);
+      ctx.rotate(Math.PI / 2);
+    }
 
     // 2. Machine Bed Sheet (crisp white paper surface)
     const bedBL = mmToScreen({ x: 0, y: 0 });
@@ -878,7 +894,7 @@ export function DraftingCanvas({
       ctx.save();
       ctx.font = '500 11px "IBM Plex Sans", sans-serif';
       const tw = ctx.measureText(text).width + 14;
-      const tx = Math.min(size.width - tw - 8, hoverCorner.screenPt.x + 12);
+      const tx = Math.min(viewWidth - tw - 8, hoverCorner.screenPt.x + 12);
       const ty = Math.max(RULER_SIZE + 8, hoverCorner.screenPt.y - 26);
       ctx.fillStyle = '#0f172a';
       ctx.beginPath();
@@ -895,16 +911,16 @@ export function DraftingCanvas({
     ctx.save();
     // Ruler strips background
     ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, size.width, RULER_SIZE);
-    ctx.fillRect(0, 0, RULER_SIZE, size.height);
+    ctx.fillRect(0, 0, viewWidth, RULER_SIZE);
+    ctx.fillRect(0, 0, RULER_SIZE, viewHeight);
 
     ctx.strokeStyle = '#cbd5e1';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, RULER_SIZE - 0.5);
-    ctx.lineTo(size.width, RULER_SIZE - 0.5);
+    ctx.lineTo(viewWidth, RULER_SIZE - 0.5);
     ctx.moveTo(RULER_SIZE - 0.5, 0);
-    ctx.lineTo(RULER_SIZE - 0.5, size.height);
+    ctx.lineTo(RULER_SIZE - 0.5, viewHeight);
     ctx.stroke();
 
     ctx.font = '400 10px "IBM Plex Mono", monospace';
@@ -913,12 +929,12 @@ export function DraftingCanvas({
 
     // X ticks
     const minWorldX = Math.floor(screenToMm(RULER_SIZE, 0).x / major) * major;
-    const maxWorldX = Math.ceil(screenToMm(size.width, 0).x / major) * major;
+    const maxWorldX = Math.ceil(screenToMm(viewWidth, 0).x / major) * major;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     for (let x = minWorldX; x <= maxWorldX; x += major) {
       const sx = Math.round(view.panX + x * view.scale) + 0.5;
-      if (sx < RULER_SIZE || sx > size.width) continue;
+      if (sx < RULER_SIZE || sx > viewWidth) continue;
       ctx.beginPath();
       ctx.moveTo(sx, RULER_SIZE - 8);
       ctx.lineTo(sx, RULER_SIZE);
@@ -927,11 +943,11 @@ export function DraftingCanvas({
     }
 
     // Y ticks
-    const minWorldY = Math.floor(screenToMm(0, size.height).y / major) * major;
+    const minWorldY = Math.floor(screenToMm(0, viewHeight).y / major) * major;
     const maxWorldY = Math.ceil(screenToMm(0, RULER_SIZE).y / major) * major;
     for (let y = minWorldY; y <= maxWorldY; y += major) {
       const sy = Math.round(view.panY - y * view.scale) + 0.5;
-      if (sy < RULER_SIZE || sy > size.height) continue;
+      if (sy < RULER_SIZE || sy > viewHeight) continue;
       ctx.beginPath();
       ctx.moveTo(RULER_SIZE - 8, sy);
       ctx.lineTo(RULER_SIZE, sy);
@@ -971,6 +987,9 @@ export function DraftingCanvas({
     mmToScreen,
     screenToMm,
     getRotateHandleScreen,
+    rotatePortraitView,
+    viewWidth,
+    viewHeight,
   ]);
 
   const findNearestCornerHit = (sx: number, sy: number, hitRadius = 15) => {
@@ -1006,8 +1025,9 @@ export function DraftingCanvas({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
+    const point = toViewPoint(e.clientX - rect.left, e.clientY - rect.top);
+    const sx = point.x;
+    const sy = point.y;
     const mm = screenToMm(sx, sy);
 
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1117,8 +1137,9 @@ export function DraftingCanvas({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
+    const point = toViewPoint(e.clientX - rect.left, e.clientY - rect.top);
+    const sx = point.x;
+    const sy = point.y;
 
     if (activePointersRef.current.has(e.pointerId)) {
       activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
@@ -1197,8 +1218,9 @@ export function DraftingCanvas({
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     const rect = e.currentTarget.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
+    const point = toViewPoint(e.clientX - rect.left, e.clientY - rect.top);
+    const sx = point.x;
+    const sy = point.y;
     const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
     hasUserAdjustedViewRef.current = true;
     setView((prev) => {
@@ -1215,8 +1237,8 @@ export function DraftingCanvas({
 
   const zoomStep = useCallback(
     (multiplier: number) => {
-      const cx = RULER_SIZE + (size.width - RULER_SIZE) * 0.5;
-      const cy = RULER_SIZE + (size.height - RULER_SIZE) * 0.5;
+      const cx = RULER_SIZE + (viewWidth - RULER_SIZE) * 0.5;
+      const cy = RULER_SIZE + (viewHeight - RULER_SIZE) * 0.5;
       hasUserAdjustedViewRef.current = true;
       setView((prev) => {
         const nextScale = Math.max(0.05, Math.min(8, prev.scale * multiplier));
@@ -1229,7 +1251,7 @@ export function DraftingCanvas({
         };
       });
     },
-    [size.width, size.height],
+    [viewWidth, viewHeight],
   );
 
   useEffect(() => {
@@ -1273,7 +1295,7 @@ export function DraftingCanvas({
       />
 
       {/* Top-right inspector toggle */}
-      <div className="absolute top-8 sm:top-9 right-2.5 sm:right-3 flex items-center gap-1.5 select-none">
+      <div className={`absolute top-8 sm:top-9 right-2.5 sm:right-3 flex items-center gap-1.5 select-none ${isSidebarOpen ? 'hidden' : ''}`}>
         <button
           type="button"
           onClick={onToggleSidebar}
@@ -1353,7 +1375,7 @@ export function DraftingCanvas({
           <div className="text-center px-5 py-4 bg-white/95 border border-slate-200 rounded-md shadow-xs max-w-xs">
             <p className="text-sm font-semibold text-slate-800">Plotter Bed Empty</p>
             <p className="text-xs text-slate-500 mt-1">
-              Open the Inspector to drop an SVG or DXF file, or load a pack from Samples.
+              Choose Import in the toolbar to add an SVG or DXF, or open Samples to explore an example.
             </p>
           </div>
         </div>

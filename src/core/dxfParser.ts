@@ -161,6 +161,7 @@ export function parseDxfToParts(
   const blocks = new Map<string, { paths: Point2D[][]; base: Point2D }>();
   let block: { name: string; base: Point2D; start: number } | null = null;
   const missingBlocks = new Set<string>();
+  const skippedTextEntities = new Set<string>();
 
   for (let i = 0; i < pairs.length; ) {
     const p = pairs[i];
@@ -226,6 +227,8 @@ export function parseDxfToParts(
             }
           }
         }
+      } else if (entityType === 'TEXT' || entityType === 'MTEXT' || entityType === 'ATTRIB' || entityType === 'ATTDEF') {
+        skippedTextEntities.add(entityType);
       } else if (entityType === 'LINE') {
         let x1 = 0, y1 = 0, x2 = 0, y2 = 0;
         for (const a of attrs) {
@@ -379,7 +382,10 @@ export function parseDxfToParts(
   }
 
   if (rawPaths.length === 0) {
-    throw new Error('No supported DXF geometry (LINE, POLYLINE, LWPOLYLINE, ARC, CIRCLE, SPLINE) found.');
+    const textHint = skippedTextEntities.size > 0
+      ? ` This file contains ${[...skippedTextEntities].join(', ')} text entities; convert text to outlines before importing.`
+      : '';
+    throw new Error(`No supported DXF geometry (including INSERT blocks) found.${textHint}`);
   }
 
   const auto = insunitsToMm(insunits);
@@ -430,6 +436,9 @@ export function parseDxfToParts(
   const duplicates = scaledPaths.length - uniquePaths.length;
   if (duplicates > 0) warnings.push(`Removed ${duplicates} duplicate line(s) or shape(s).`);
   if (missingBlocks.size > 0) warnings.push(`Skipped missing block(s): ${[...missingBlocks].join(', ')}.`);
+  if (skippedTextEntities.size > 0) {
+    warnings.push(`Skipped ${[...skippedTextEntities].join(', ')} text entities. Convert text to outlines before importing.`);
+  }
   if (gaps.length > 0) {
     warnings.push(
       `${gaps.length} open contour(s) were closed with a straight line (largest gap ${Math.max(...gaps).toFixed(1)} mm). Check the drawing before cutting.`,

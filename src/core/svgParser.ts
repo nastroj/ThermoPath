@@ -631,7 +631,11 @@ export function parseSvgToParts(
   walk(svgEl, IDENTITY);
 
   if (rawPaths.length === 0) {
-    throw new Error('No vector shapes found in this SVG file.');
+    const skipped = doc.querySelectorAll('text, image').length;
+    const hint = skipped > 0
+      ? ` This SVG contains ${skipped} text or image element(s); convert text to paths before importing.`
+      : '';
+    throw new Error(`No vector shapes found in this SVG file.${hint}`);
   }
 
   // Convert SVG Y-down to CNC Y-up and scale to millimeters

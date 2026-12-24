@@ -145,7 +145,7 @@ export function SimulationBar({
         <div className="text-slate-500 font-mono tabular-nums whitespace-nowrap">
           <span>Cut </span>
           <span className="text-slate-800">{toolpath.cutLengthMm.toFixed(0)} mm</span>
-          <span className="hidden sm:inline">
+          <span>
             {' '}· Br{' '}
             <span className="text-orange-700">
               {(toolpath.bridgeLengthMm + toolpath.leadInLengthMm + toolpath.returnLengthMm).toFixed(0)} mm
@@ -172,7 +172,7 @@ export function SimulationBar({
           </span>
         )}
 
-        <span className="hidden sm:inline font-mono tabular-nums text-slate-600 whitespace-nowrap">
+        <span className="font-mono tabular-nums text-slate-600 whitespace-nowrap">
           ~{formatDuration(toolpath.estimatedTimeSec)}
         </span>
       </div>

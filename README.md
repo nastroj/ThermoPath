@@ -6,8 +6,12 @@ review the cut sequence, and export a DXF or HPGL/PLT file.
 
 ## Features
 
-- Import SVG and DXF files, choose import units, and resize all paths from an
-  imported file together.
+- Import SVG and DXF files, choose import units, resize all paths from an
+  imported file together, and expand DXF block inserts. Convert SVG/DXF text
+  to outlines before importing.
+- Set a required quantity for each selected part and account for 1–3 stacked
+  boards, rounding the required quantity up to complete cuts.
+- Save and apply material presets for kerf, feed rate, and clearance.
 - Configure bed dimensions, cutting clearance, rotation, and cut strategy.
 - Automatically arrange parts to preserve a wide sheet remnant while making
   better use of the bed height.
@@ -15,7 +19,8 @@ review the cut sequence, and export a DXF or HPGL/PLT file.
 - Select entry and exit vertices, and add waypoints to routes between adjacent
   parts.
 - Review the toolpath in the simulator and inspect validation warnings before
-  exporting.
+  exporting. The export view includes a toolpath drawing and collapsed raw
+  output text.
 - Export DXF R12 in millimetres or HPGL/PLT at 40 units per millimetre.
 - Try built-in sample layouts, including repeated A, E, and V lettering.
 

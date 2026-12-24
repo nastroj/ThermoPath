@@ -190,6 +190,11 @@ export function InspectorPanel({
               <X className="w-4 h-4" />
             </button>
           </div>
+          {settings.kerfWidthMm === 0 && (
+            <p className="text-[10px] text-amber-700 leading-snug">
+              Kerf compensation is off. Apply a saved material preset or enter your measured kerf.
+            </p>
+          )}
         </div>
       )}
       {/* File dropzone & import units */}
@@ -365,12 +370,11 @@ export function InspectorPanel({
 
       {/* Plotter and optimizer settings */}
       <section className="order-5 p-4 border-b border-slate-200 space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold text-slate-900">Toolpath Optimizer</h2>
-        </div>
+        <h2 className="text-xs font-semibold text-slate-900">Machine Settings</h2>
 
         {/* Bed dimensions */}
         <div className="space-y-1.5">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Sheet</h3>
           <div className="grid grid-cols-2 gap-2.5">
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Bed X (mm)</span>
@@ -422,42 +426,48 @@ export function InspectorPanel({
             </button>
           </div>
         </div>
-
-        <div className="grid grid-cols-2 gap-2.5">
-          <label className="block">
-            <span className="text-[11px] text-slate-500 block mb-1">Clearance (mm)</span>
-            <input
-              type="number"
-              min={0}
-              max={150}
-              value={settings.clearanceMm}
-              onChange={(e) => onUpdateSettings({ clearanceMm: Math.max(0, Number(e.target.value) || 0) })}
-              className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-            />
-          </label>
-          <label className="block" title="Machine limit: 16.7 mm/s (1000 mm/min)">
-            <span className="flex items-baseline justify-between gap-1 text-[11px] text-slate-500 mb-1">
-              <span>Feed (mm/s)</span>
-              <span className="text-[10px] text-slate-400 font-mono tabular-nums">≤{MAX_FEED_RATE_MM_PER_SEC}</span>
-            </span>
-            <input
-              type="number"
-              min={1}
-              max={MAX_FEED_RATE_MM_PER_SEC}
-              step={0.1}
-              value={settings.feedRateMmPerSec}
-              onChange={(e) => {
-                const raw = Number(e.target.value);
-                const next = Number.isFinite(raw) ? raw : 12;
-                onUpdateSettings({
-                  feedRateMmPerSec: Math.max(1, Math.min(MAX_FEED_RATE_MM_PER_SEC, next)),
-                });
-              }}
-              className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-            />
-          </label>
+        <div className="space-y-2">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Nesting</h3>
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Clearance (mm)</span>
+              <input
+                type="number"
+                min={0}
+                max={150}
+                value={settings.clearanceMm}
+                onChange={(e) => onUpdateSettings({ clearanceMm: Math.max(0, Number(e.target.value) || 0) })}
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+            </label>
+            <label className="block" title="Machine limit: 16.7 mm/s (1000 mm/min)">
+              <span className="flex items-baseline justify-between gap-1 text-[11px] text-slate-500 mb-1">
+                <span>Feed (mm/s)</span>
+                <span className="text-[10px] text-slate-400 font-mono tabular-nums">≤{MAX_FEED_RATE_MM_PER_SEC}</span>
+              </span>
+              <input
+                type="number"
+                min={1}
+                max={MAX_FEED_RATE_MM_PER_SEC}
+                step={0.1}
+                value={settings.feedRateMmPerSec}
+                onChange={(e) => {
+                  const raw = Number(e.target.value);
+                  const next = Number.isFinite(raw) ? raw : 12;
+                  onUpdateSettings({
+                    feedRateMmPerSec: Math.max(1, Math.min(MAX_FEED_RATE_MM_PER_SEC, next)),
+                  });
+                }}
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+            </label>
+          </div>
         </div>
 
+        <details className="space-y-3">
+          <summary className="cursor-pointer text-xs font-medium text-slate-600 min-h-[36px] flex items-center">
+            Advanced nesting
+          </summary>
         {/* Min sharp corner turning angle */}
         <div>
           <div className="flex items-center justify-between mb-1">
@@ -475,14 +485,6 @@ export function InspectorPanel({
             onChange={(e) => onUpdateSettings({ minCornerAngleDeg: Number(e.target.value) })}
             className="w-full accent-blue-700 h-1.5"
           />
-        </div>
-
-        {/* Single-part top-down cutting rule */}
-        <div className="space-y-1">
-          <span className="text-[11px] text-slate-500 block">Cut order</span>
-          <p className="text-[11px] text-slate-600 leading-snug">
-            Upper parts first, each completed at its highest point with vertical hole slits from above.
-          </p>
         </div>
 
         {/* Rotation mode */}
@@ -531,7 +533,23 @@ export function InspectorPanel({
             </p>
           </div>
         </div>
+        </details>
 
+        <div>
+          <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Cutting</h3>
+        </div>
+        {/* Single-part top-down cutting rule */}
+        <div className="space-y-1">
+          <span className="text-[11px] text-slate-500 block">Cut order</span>
+          <p className="text-[11px] text-slate-600 leading-snug">
+            Upper parts first, each completed at its highest point with vertical hole slits from above.
+          </p>
+        </div>
+
+        <details className="space-y-3">
+          <summary className="cursor-pointer text-xs font-medium text-slate-600 min-h-[36px] flex items-center">
+            Advanced cutting
+          </summary>
         <label className="block pt-0.5">
           <span className="text-[11px] text-slate-500 block mb-1">Wire start point</span>
           <select
@@ -590,6 +608,7 @@ export function InspectorPanel({
             </p>
           )}
         </div>
+        </details>
 
         <ProjectAndPresets settings={settings} onApply={onUpdateSettings} />
 

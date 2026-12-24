@@ -242,7 +242,7 @@ export function TopBar({
             className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">New file</span>
+            <span>New file</span>
           </button>
         )}
 
@@ -256,7 +256,7 @@ export function TopBar({
           className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Upload className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">Import</span>
+          <span>Import</span>
         </button>
         <input
           ref={fileInputRef}
@@ -285,7 +285,7 @@ export function TopBar({
           className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Undo2 className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">Undo</span>
+          <span>Undo</span>
         </button>
 
         <button
@@ -297,7 +297,7 @@ export function TopBar({
           className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Redo2 className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">Redo</span>
+          <span>Redo</span>
         </button>
 
         <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -319,7 +319,7 @@ export function TopBar({
           }`}
         >
           <Download className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden sm:inline">Export</span>
+          <span>Export</span>
         </button>
 
         <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -361,7 +361,7 @@ export function TopBar({
               }`}
             >
               <ListOrdered className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Cut Sequence</span>
+              <span>Sequence</span>
               <span className="hidden sm:inline font-mono tabular-nums text-[11px] text-slate-500">
                 ({parts.length})
               </span>
@@ -537,7 +537,7 @@ export function TopBar({
             }`}
           >
             <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Move</span>
+            <span>Move</span>
           </button>
 
           <button
@@ -557,7 +557,7 @@ export function TopBar({
             }`}
           >
             <Crosshair className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Pick Corner</span>
+            <span>Corner</span>
           </button>
 
           <button
@@ -577,7 +577,7 @@ export function TopBar({
             }`}
           >
             <Route className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Route</span>
+            <span>Route</span>
           </button>
 
           <button
@@ -597,7 +597,7 @@ export function TopBar({
             }`}
           >
             <Hand className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Pan</span>
+            <span>Pan</span>
           </button>
 
           <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -619,7 +619,7 @@ export function TopBar({
             }`}
           >
             <Magnet className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Snap</span>
+            <span>Snap</span>
           </button>
 
           <div ref={layersPopoverRef} className="relative shrink-0">
@@ -639,7 +639,7 @@ export function TopBar({
               }`}
             >
               <Layers className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Layers</span>
+              <span>Layers</span>
               <ChevronDown
                 className={`hidden sm:inline w-3 h-3 text-slate-400 transition-transform ${layersOpen ? 'rotate-180' : ''}`}
               />
