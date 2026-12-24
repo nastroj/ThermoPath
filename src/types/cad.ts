@@ -252,7 +252,11 @@ export interface SampleSet {
   buildParts: (minCornerAngleDeg: number) => PartContour[];
 }
 
-export const MAX_FEED_RATE_MM_PER_SEC = 16.7; // ~1000 mm/min machine limit
+export const MIN_FEED_RATE_CM_PER_MIN = 1;
+export const DEFAULT_FEED_RATE_CM_PER_MIN = 60;
+export const MAX_FEED_RATE_CM_PER_MIN = 200; // 200 cm/min machine limit
+export const MIN_FEED_RATE_MM_PER_SEC = MIN_FEED_RATE_CM_PER_MIN / 6;
+export const MAX_FEED_RATE_MM_PER_SEC = MAX_FEED_RATE_CM_PER_MIN / 6; // 33.33 mm/s
 
 export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   bedWidth: 1150,
@@ -268,7 +272,7 @@ export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   startEdge: 'top-left',
   returnToStart: true,
   respectPinnedCorners: true,
-  feedRateMmPerSec: 12,
+  feedRateMmPerSec: DEFAULT_FEED_RATE_CM_PER_MIN / 6,
   gridSnapMm: 5,
   snapEnabled: false,
   includeBedBoundsInExport: false,

@@ -50,7 +50,7 @@ export function SimulationBar({
   const kindMeta = currentKind ? KIND_LABELS[currentKind] : null;
 
   return (
-    <div className="shrink-0 flex flex-col 2xl:flex-row 2xl:items-center gap-1.5 2xl:gap-4 px-2.5 sm:px-4 py-2 2xl:py-0 2xl:h-14 bg-white border-t border-slate-200 select-none">
+    <div className="shrink-0 flex flex-col 2xl:flex-row 2xl:items-center gap-1.5 2xl:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 2xl:py-0 2xl:h-14 bg-white border-t border-slate-200 select-none">
       <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-0">
         <div className="flex items-center gap-1 shrink-0">
           <button
@@ -58,7 +58,7 @@ export function SimulationBar({
             onClick={onTogglePlay}
             disabled={!hasPath}
             aria-label={isPlaying ? 'Pause simulation' : 'Play simulation'}
-            className="w-9 h-9 sm:w-8 sm:h-8 inline-flex items-center justify-center rounded-md bg-orange-600 hover:bg-orange-700 disabled:bg-slate-200 disabled:text-slate-400 text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-md bg-orange-600 hover:bg-orange-700 disabled:bg-slate-200 disabled:text-slate-400 text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-500"
           >
             {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
           </button>
@@ -68,7 +68,7 @@ export function SimulationBar({
             disabled={!hasPath}
             aria-label="Restart simulation"
             title="Restart simulation"
-            className="w-9 h-9 sm:w-8 sm:h-8 inline-flex items-center justify-center rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-300 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-300 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
@@ -101,7 +101,7 @@ export function SimulationBar({
           }}
           aria-label={`Playback speed ${speedMultiplier}×, tap to cycle`}
           title="Tap to change playback speed"
-          className="sm:hidden h-9 min-w-[42px] px-2 text-[11px] font-mono font-medium tabular-nums text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="sm:hidden h-8 min-w-[40px] px-2 text-[11px] font-mono font-medium tabular-nums text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           {speedMultiplier}×
         </button>
@@ -127,13 +127,13 @@ export function SimulationBar({
 
       <div className="hidden 2xl:block h-6 w-px bg-slate-200 shrink-0" aria-hidden="true" />
 
-      <div className="flex min-w-0 items-center flex-wrap gap-x-2 sm:gap-x-3 gap-y-1 text-[10px] sm:text-[11px] leading-tight 2xl:flex-nowrap">
-        <div className="font-mono tabular-nums text-slate-700 whitespace-nowrap">
+      <div className="flex min-w-0 items-center justify-between sm:justify-start flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible gap-x-2 sm:gap-x-3 gap-y-1 text-[10px] sm:text-[11px] leading-tight 2xl:flex-nowrap">
+        <div className="font-mono tabular-nums text-slate-700 whitespace-nowrap shrink-0">
           <span className="text-slate-400 mr-0.5">X</span>
           {currentPoint.x.toFixed(1)}
           <span className="text-slate-400 ml-1.5 mr-0.5">Y</span>
           {currentPoint.y.toFixed(1)}
-          <span className="text-slate-400 ml-0.5">mm</span>
+          <span className="hidden sm:inline text-slate-400 ml-0.5">mm</span>
         </div>
 
         {kindMeta && (
@@ -142,18 +142,20 @@ export function SimulationBar({
           </span>
         )}
 
-        <div className="text-slate-500 font-mono tabular-nums whitespace-nowrap">
+        <div className="text-slate-500 font-mono tabular-nums whitespace-nowrap shrink-0">
           <span>Cut </span>
-          <span className="text-slate-800">{toolpath.cutLengthMm.toFixed(0)} mm</span>
+          <span className="text-slate-800">{toolpath.cutLengthMm.toFixed(0)}</span>
+          <span className="hidden sm:inline text-slate-800"> mm</span>
           <span>
             {' '}· Br{' '}
             <span className="text-orange-700">
-              {(toolpath.bridgeLengthMm + toolpath.leadInLengthMm + toolpath.returnLengthMm).toFixed(0)} mm
+              {(toolpath.bridgeLengthMm + toolpath.leadInLengthMm + toolpath.returnLengthMm).toFixed(0)}
             </span>
+            <span className="hidden sm:inline text-orange-700"> mm</span>
           </span>
         </div>
 
-        <div className="text-slate-600 font-mono tabular-nums whitespace-nowrap">
+        <div className="text-slate-600 font-mono tabular-nums whitespace-nowrap shrink-0">
           <span className={toolpath.sharpEntryCount === toolpath.totalParts && toolpath.totalParts > 0 ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
             {toolpath.sharpEntryCount}/{toolpath.totalParts}
           </span>
@@ -172,7 +174,7 @@ export function SimulationBar({
           </span>
         )}
 
-        <span className="font-mono tabular-nums text-slate-600 whitespace-nowrap">
+        <span className="font-mono tabular-nums text-slate-600 whitespace-nowrap shrink-0">
           ~{formatDuration(toolpath.estimatedTimeSec)}
         </span>
       </div>

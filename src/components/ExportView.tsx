@@ -7,7 +7,7 @@ import type {
   ValidationResult,
 } from '../types/cad';
 import { generateDxfExport, generatePltExport, triggerTextDownload } from '../core/exporters';
-
+import { getWorldHoles, getWorldPoints } from '../core/geometry';
 import { isExportBlocked } from '../core/sheets';
 import { SheetsPanel } from './SheetsPanel';
 
@@ -29,6 +29,7 @@ export function ExportView({
   onBackToWorkspace,
 }: ExportViewProps) {
   const [format, setFormat] = useState<'dxf' | 'plt'>('dxf');
+  const [previewScope, setPreviewScope] = useState<'sheet' | 'path'>('sheet');
   const [copied, setCopied] = useState(false);
 
   const dxfContent = useMemo(
@@ -44,23 +45,64 @@ export function ExportView({
   const lines = useMemo(() => activeContent.split('\n'), [activeContent]);
   const previewText = useMemo(() => lines.slice(0, 140).join('\n'), [lines]);
   const byteSize = useMemo(() => new Blob([activeContent]).size, [activeContent]);
-  const pathBounds = useMemo(() => {
-    const points = toolpath.polyline;
-    if (points.length === 0) return { minX: 0, maxY: 1, width: 1, height: 1, padding: 1 };
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const point of points) {
+
+  const refOutlines = useMemo(
+    () =>
+      parts.map((part) => ({
+        id: part.id,
+        order: part.order,
+        center: { x: part.transform.x, y: part.transform.y },
+        outer: getWorldPoints(part),
+        holes: getWorldHoles(part),
+      })),
+    [parts],
+  );
+
+  const drawingBounds = useMemo(() => {
+    let minX = previewScope === 'sheet' ? 0 : Infinity;
+    let maxX = previewScope === 'sheet' ? settings.bedWidth : -Infinity;
+    let minY = previewScope === 'sheet' ? 0 : Infinity;
+    let maxY = previewScope === 'sheet' ? settings.bedHeight : -Infinity;
+
+    for (const point of toolpath.polyline) {
       minX = Math.min(minX, point.x);
       maxX = Math.max(maxX, point.x);
       minY = Math.min(minY, point.y);
       maxY = Math.max(maxY, point.y);
     }
+    if (settings.includeRefPartsInExport || previewScope === 'sheet') {
+      for (const item of refOutlines) {
+        for (const pt of item.outer) {
+          minX = Math.min(minX, pt.x);
+          maxX = Math.max(maxX, pt.x);
+          minY = Math.min(minY, pt.y);
+          maxY = Math.max(maxY, pt.y);
+        }
+      }
+    }
+    if (!Number.isFinite(minX)) {
+      minX = 0;
+      maxX = Math.max(100, settings.bedWidth);
+      minY = 0;
+      maxY = Math.max(100, settings.bedHeight);
+    }
     const width = Math.max(1, maxX - minX);
     const height = Math.max(1, maxY - minY);
-    return { minX, maxY, width, height, padding: Math.max(width, height) * 0.05 };
-  }, [toolpath.polyline]);
+    const padding = Math.max(width, height) * 0.045;
+    return { minX, maxY, width, height, padding };
+  }, [
+    previewScope,
+    settings.bedWidth,
+    settings.bedHeight,
+    settings.includeRefPartsInExport,
+    toolpath.polyline,
+    refOutlines,
+  ]);
+
+  const toSvgPt = (point: { x: number; y: number }) => ({
+    x: point.x - drawingBounds.minX + drawingBounds.padding,
+    y: drawingBounds.maxY - point.y + drawingBounds.padding,
+  });
 
   const handleDownloadDxf = () => {
     triggerTextDownload(dxfContent, 'thermopath_toolpath.dxf', 'application/dxf');
@@ -316,57 +358,232 @@ export function ExportView({
         </div>
 
         <section className="border border-slate-200 rounded-md bg-white overflow-hidden">
-          <div className="flex items-center justify-between px-4 py-2 bg-slate-100/70 border-b border-slate-200">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-slate-100/70 border-b border-slate-200">
             <div>
-              <h2 className="text-xs font-semibold text-slate-800">Toolpath drawing</h2>
-              <p className="text-[11px] text-slate-500">Preview of the continuous wire path</p>
+              <h2 className="text-xs font-semibold text-slate-800">Drawn export preview</h2>
+              <p className="text-[11px] text-slate-500">
+                Visual check of exported geometry ({format === 'dxf' ? 'DXF R12 mm' : 'HPGL/PLT'})
+              </p>
             </div>
-            <span className="text-xs font-mono tabular-nums text-slate-500">
-              {toolpath.totalLengthMm.toFixed(0)} mm · {formatTime(toolpath.estimatedTimeSec)}
+            <div className="flex items-center gap-3">
+              <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-200/80 rounded">
+                <button
+                  type="button"
+                  onClick={() => setPreviewScope('sheet')}
+                  className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    previewScope === 'sheet'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Fit sheet
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewScope('path')}
+                  className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    previewScope === 'path'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Fit path
+                </button>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                {toolpath.totalLengthMm.toFixed(0)} mm · {formatTime(toolpath.estimatedTimeSec)}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-slate-50/70 p-2 sm:p-3">
+            <svg
+              viewBox={`0 0 ${drawingBounds.width + drawingBounds.padding * 2} ${drawingBounds.height + drawingBounds.padding * 2}`}
+              role="img"
+              aria-label="Drawn export preview"
+              className="block w-full h-60 sm:h-72 rounded border border-slate-200 bg-slate-100/70"
+              preserveAspectRatio="xMidYMid meet"
+            >
+              {/* Plotter bed sheet surface */}
+              {(() => {
+                const topLeft = toSvgPt({ x: 0, y: settings.bedHeight });
+                return (
+                  <rect
+                    x={topLeft.x}
+                    y={topLeft.y}
+                    width={settings.bedWidth}
+                    height={settings.bedHeight}
+                    fill="#ffffff"
+                    stroke={settings.includeBedBoundsInExport ? '#0f766e' : '#cbd5e1'}
+                    strokeWidth={settings.includeBedBoundsInExport ? 1.8 : 1}
+                    strokeDasharray={settings.includeBedBoundsInExport ? '6 4' : undefined}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                );
+              })()}
+
+              {/* Optional reference part contours (PARTS_REF / SP3) */}
+              {settings.includeRefPartsInExport &&
+                refOutlines.map((item) => (
+                  <g key={`ref-${item.id}`}>
+                    {item.outer.length >= 2 && (
+                      <polygon
+                        points={item.outer
+                          .map((pt) => {
+                            const sp = toSvgPt(pt);
+                            return `${sp.x},${sp.y}`;
+                          })
+                          .join(' ')}
+                        fill="rgba(14, 116, 144, 0.04)"
+                        stroke="#0284c7"
+                        strokeWidth={1.1}
+                        strokeDasharray="4 3"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    )}
+                    {item.holes.map((hole, hIdx) => (
+                      <polygon
+                        key={`ref-hole-${item.id}-${hIdx}`}
+                        points={hole
+                          .map((pt) => {
+                            const sp = toSvgPt(pt);
+                            return `${sp.x},${sp.y}`;
+                          })
+                          .join(' ')}
+                        fill="none"
+                        stroke="#0284c7"
+                        strokeWidth={1}
+                        strokeDasharray="3 3"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    ))}
+                  </g>
+                ))}
+
+              {/* Continuous cut & travel toolpath */}
+              {toolpath.segments.map((segment, index) => {
+                const svgPts = segment.points.map(toSvgPt);
+                if (svgPts.length < 2) return null;
+                const isTravel =
+                  segment.kind === 'bridge' ||
+                  segment.kind === 'lead_in' ||
+                  segment.kind === 'return';
+                const color =
+                  segment.kind === 'return'
+                    ? '#64748b'
+                    : isTravel
+                      ? '#ea580c'
+                      : segment.kind === 'slit'
+                        ? '#b45309'
+                        : segment.kind === 'loop'
+                          ? '#0d9488'
+                          : '#1d4ed8';
+                const dash =
+                  segment.kind === 'lead_in' || segment.kind === 'return'
+                    ? '5 4'
+                    : segment.kind === 'slit'
+                      ? '3 3'
+                      : segment.detoured
+                        ? '5 3'
+                        : undefined;
+                return (
+                  <polyline
+                    key={`${segment.kind}-${index}`}
+                    points={svgPts.map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                    fill="none"
+                    stroke={color}
+                    strokeWidth={segment.kind === 'perimeter' ? 1.8 : 1.5}
+                    strokeDasharray={dash}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                );
+              })}
+
+              {/* Wire start point marker */}
+              {(() => {
+                const sp = toSvgPt(toolpath.startPoint);
+                const r = Math.max(drawingBounds.width, drawingBounds.height) * 0.009;
+                return (
+                  <circle
+                    cx={sp.x}
+                    cy={sp.y}
+                    r={r}
+                    fill="#ea580c"
+                    stroke="#ffffff"
+                    strokeWidth={1.5}
+                    vectorEffect="non-scaling-stroke"
+                  />
+                );
+              })()}
+
+              {/* Cut order numbers */}
+              {refOutlines.length <= 35 &&
+                refOutlines.map((item) => {
+                  const cp = toSvgPt(item.center);
+                  const fontSize = Math.max(drawingBounds.width, drawingBounds.height) * 0.022;
+                  return (
+                    <text
+                      key={`ord-${item.id}`}
+                      x={cp.x}
+                      y={cp.y}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontSize={fontSize}
+                      fontFamily='"IBM Plex Mono", monospace'
+                      fontWeight={600}
+                      fill="#1e293b"
+                      stroke="#ffffff"
+                      strokeWidth={fontSize * 0.25}
+                      paintOrder="stroke"
+                    >
+                      {item.order + 1}
+                    </text>
+                  );
+                })}
+            </svg>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-4 py-2 border-t border-slate-200 bg-white text-[11px] text-slate-600">
+            <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3 h-0.5 bg-blue-700 inline-block" aria-hidden="true" />
+                Cut contour
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3 h-0.5 bg-orange-600 inline-block" aria-hidden="true" />
+                Bridge / Lead-in
+              </span>
+              {toolpath.holeCount > 0 && (
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-0.5 border-t border-dashed border-amber-700 inline-block" aria-hidden="true" />
+                  Hole slit
+                </span>
+              )}
+              {settings.cornerLoopMode !== 'none' && (
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-0.5 bg-teal-600 inline-block" aria-hidden="true" />
+                  Corner loop
+                </span>
+              )}
+              {settings.includeBedBoundsInExport && (
+                <span className="inline-flex items-center gap-1.5 text-teal-800">
+                  <span className="w-3 h-0.5 border-t border-dashed border-teal-700 inline-block" aria-hidden="true" />
+                  Bed ({format === 'dxf' ? 'BED_BOUNDS' : 'SP2'})
+                </span>
+              )}
+              {settings.includeRefPartsInExport && (
+                <span className="inline-flex items-center gap-1.5 text-sky-800">
+                  <span className="w-3 h-0.5 border-t border-dashed border-sky-600 inline-block" aria-hidden="true" />
+                  Part ref ({format === 'dxf' ? 'PARTS_REF' : 'SP3'})
+                </span>
+              )}
+            </div>
+            <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+              Bed {settings.bedWidth} × {settings.bedHeight} mm
             </span>
           </div>
-          <svg
-            viewBox={`0 0 ${pathBounds.width + pathBounds.padding * 2} ${pathBounds.height + pathBounds.padding * 2}`}
-            role="img"
-            aria-label="Toolpath drawing preview"
-            className="block w-full h-64 bg-slate-50"
-            preserveAspectRatio="xMidYMid meet"
-          >
-            <rect
-              x="0"
-              y="0"
-              width={pathBounds.width + pathBounds.padding * 2}
-              height={pathBounds.height + pathBounds.padding * 2}
-              fill="#ffffff"
-              stroke="#cbd5e1"
-              strokeWidth={Math.max(pathBounds.width, pathBounds.height) * 0.002}
-            />
-            {toolpath.segments.map((segment, index) => {
-              const points = segment.points.map((point) =>
-                `${point.x - pathBounds.minX + pathBounds.padding},${pathBounds.maxY - point.y + pathBounds.padding}`,
-              );
-              if (points.length < 2) return null;
-              const color =
-                segment.kind === 'bridge' || segment.kind === 'lead_in' || segment.kind === 'return'
-                  ? '#ea580c'
-                  : segment.kind === 'slit'
-                    ? '#b45309'
-                    : segment.kind === 'loop'
-                      ? '#0d9488'
-                      : '#1d4ed8';
-              return (
-                <polyline
-                  key={`${segment.kind}-${index}`}
-                  points={points.join(' ')}
-                  fill="none"
-                  stroke={color}
-                  strokeWidth={Math.max(pathBounds.width, pathBounds.height) * 0.003}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              );
-            })}
-          </svg>
         </section>
 
         {/* Raw output stays available without dominating the export page. */}
@@ -377,7 +594,7 @@ export function ExportView({
               {lines.length} lines · {(byteSize / 1024).toFixed(1)} KB
             </span>
           </summary>
-          <div className="flex items-center justify-between px-4 py-2 bg-slate-100/70 border-b border-slate-200 text-xs text-slate-600">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-slate-100/70 border-b border-slate-200 text-xs text-slate-600">
             <span className="font-mono tabular-nums">
               {format === 'dxf' ? 'thermopath_toolpath.dxf' : 'thermopath_toolpath.plt'}
               <span className="mx-2 text-slate-300">·</span>

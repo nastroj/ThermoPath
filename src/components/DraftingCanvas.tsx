@@ -168,12 +168,31 @@ export function DraftingCanvas({
 
   const fitBedToView = useCallback(() => {
     const isNarrow = size.width < 640;
-    const padX = isNarrow ? 20 : 56;
-    const padTop = isNarrow ? 54 : 44;
-    const padBottom = isNarrow ? 52 : 36;
     const rotated = size.width < 640 && size.height > size.width;
     const virtualWidth = rotated ? size.height : size.width;
     const virtualHeight = rotated ? size.width : size.height;
+
+    if (rotated) {
+      // Virtual X maps top-to-bottom on screen (below top Y-ruler + Inspector button);
+      // Virtual Y maps right-to-left on screen (inside right X-ruler).
+      const padScreenTop = 44;
+      const padScreenBottom = 28;
+      const padSide = 24;
+      const availW = Math.max(80, virtualWidth - RULER_SIZE - padScreenTop - padScreenBottom);
+      const availH = Math.max(80, virtualHeight - RULER_SIZE - padSide);
+      const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
+      const clampedScale = Math.max(0.05, Math.min(4, scale));
+      const bedPxW = settings.bedWidth * clampedScale;
+      const bedPxH = settings.bedHeight * clampedScale;
+      const panX = RULER_SIZE + padScreenTop + (availW - bedPxW) * 0.5;
+      const panY = RULER_SIZE + padSide * 0.5 + (availH - bedPxH) * 0.5 + bedPxH;
+      setView({ scale: clampedScale, panX, panY });
+      return;
+    }
+
+    const padX = isNarrow ? 24 : 56;
+    const padTop = isNarrow ? 48 : 44;
+    const padBottom = isNarrow ? 32 : 36;
     const availW = Math.max(80, virtualWidth - RULER_SIZE - padX);
     const availH = Math.max(80, virtualHeight - RULER_SIZE - padTop - padBottom);
     const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
@@ -384,31 +403,52 @@ export function DraftingCanvas({
         ctx.lineTo(cutSx, bedY + bedH);
         ctx.stroke();
         ctx.setLineDash([]);
-        if (remPxW >= 110) {
-          ctx.font = '500 10px "IBM Plex Mono", monospace';
+        const remLabel = `Remnant ${remnantW} × ${settings.bedHeight} mm`;
+        ctx.font = '500 10px "IBM Plex Mono", monospace';
+        const remTextW = ctx.measureText(remLabel).width;
+        const canDrawRemLabel = rotatePortraitView
+          ? remPxW >= 24 && bedH >= remTextW + 12
+          : remPxW >= 110;
+        if (canDrawRemLabel) {
           ctx.fillStyle = 'rgba(4, 120, 87, 0.78)';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(
-            `Remnant ${remnantW} × ${settings.bedHeight} mm`,
-            cutSx + remPxW * 0.5,
-            bedY + bedH * 0.5,
-          );
+          const rx = cutSx + remPxW * 0.5;
+          const ry = bedY + bedH * 0.5;
+          if (rotatePortraitView) {
+            ctx.save();
+            ctx.translate(rx, ry);
+            ctx.rotate(-Math.PI / 2);
+            ctx.fillText(remLabel, 0, 0);
+            ctx.restore();
+          } else {
+            ctx.fillText(remLabel, rx, ry);
+          }
         }
         ctx.restore();
       }
     }
 
-    // Subtle bed dimension tag in bottom-right of sheet
+    // Subtle bed dimension tag near sheet edge
+    ctx.save();
     ctx.font = '500 10px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#94a3b8';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'top';
-    ctx.fillText(
-      `Bed  ${settings.bedWidth} × ${settings.bedHeight} mm`,
-      bedX + bedW - 4,
-      bedY + bedH + 6,
-    );
+    if (rotatePortraitView) {
+      ctx.translate(bedX + bedW + 6, bedY + bedH);
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`Bed ${settings.bedWidth} × ${settings.bedHeight} mm`, 0, 0);
+    } else {
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'top';
+      ctx.fillText(
+        `Bed ${settings.bedWidth} × ${settings.bedHeight} mm`,
+        bedX + bedW - 4,
+        bedY + bedH + 6,
+      );
+    }
+    ctx.restore();
 
     const oobSet = new Set(validation.outOfBoundsPartIds);
     const overlapSet = new Set<string>();
@@ -584,9 +624,20 @@ export function DraftingCanvas({
       ctx.stroke();
       ctx.font = '600 9px "IBM Plex Mono", monospace';
       ctx.fillStyle = '#c2410c';
-      ctx.textAlign = sp.x > bedX + bedW * 0.5 ? 'right' : 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('START', sp.x + (sp.x > bedX + bedW * 0.5 ? -8 : 8), sp.y - 4);
+      if (rotatePortraitView) {
+        const alignRight = sp.y < bedY + bedH * 0.5;
+        ctx.save();
+        ctx.translate(sp.x - 6, sp.y);
+        ctx.rotate(-Math.PI / 2);
+        ctx.textAlign = alignRight ? 'right' : 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('START', alignRight ? -6 : 6, 0);
+        ctx.restore();
+      } else {
+        ctx.textAlign = sp.x > bedX + bedW * 0.5 ? 'right' : 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('START', sp.x + (sp.x > bedX + bedW * 0.5 ? -8 : 8), sp.y - 4);
+      }
       ctx.restore();
     }
 
@@ -653,7 +704,15 @@ export function DraftingCanvas({
             ctx.fill();
             ctx.setLineDash([]);
             ctx.fillStyle = '#ffffff';
-            ctx.fillText(String(index + 1), sp.x, sp.y);
+            if (rotatePortraitView) {
+              ctx.save();
+              ctx.translate(sp.x, sp.y);
+              ctx.rotate(-Math.PI / 2);
+              ctx.fillText(String(index + 1), 0, 0.5);
+              ctx.restore();
+            } else {
+              ctx.fillText(String(index + 1), sp.x, sp.y);
+            }
             ctx.fillStyle = '#ea580c';
             ctx.setLineDash([4, 3]);
           });
@@ -773,13 +832,24 @@ export function DraftingCanvas({
         ctx.stroke();
 
         if (isSel) {
+          ctx.save();
           ctx.font = '600 9px "IBM Plex Mono", monospace';
           ctx.textAlign = 'left';
           ctx.textBaseline = 'top';
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText('CoG', sp.x + r + 4, sp.y + 3);
-          ctx.fillStyle = '#5b21b6';
-          ctx.fillText('CoG', sp.x + r + 3, sp.y + 2);
+          if (rotatePortraitView) {
+            ctx.translate(sp.x + 2, sp.y - r - 3);
+            ctx.rotate(-Math.PI / 2);
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText('CoG', 1, 1);
+            ctx.fillStyle = '#5b21b6';
+            ctx.fillText('CoG', 0, 0);
+          } else {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText('CoG', sp.x + r + 4, sp.y + 3);
+            ctx.fillStyle = '#5b21b6';
+            ctx.fillText('CoG', sp.x + r + 3, sp.y + 2);
+          }
+          ctx.restore();
         }
         ctx.restore();
       }
@@ -791,6 +861,12 @@ export function DraftingCanvas({
       for (const part of sortedParts) {
         const sp = mmToScreen({ x: part.transform.x, y: part.transform.y });
         ctx.save();
+        if (rotatePortraitView) {
+          ctx.translate(sp.x, sp.y);
+          ctx.rotate(-Math.PI / 2);
+        }
+        const cx = rotatePortraitView ? 0 : sp.x;
+        const cy = rotatePortraitView ? 0 : sp.y;
         ctx.font = '600 11px "IBM Plex Mono", monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -802,11 +878,11 @@ export function DraftingCanvas({
         ctx.strokeStyle = part.id === selectedPartId ? '#1d4ed8' : '#cbd5e1';
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.roundRect(sp.x - bw * 0.5, sp.y - bh * 0.5, bw, bh, 4);
+        ctx.roundRect(cx - bw * 0.5, cy - bh * 0.5, bw, bh, 4);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = part.id === selectedPartId ? '#ffffff' : '#0f172a';
-        ctx.fillText(label, sp.x, sp.y + 0.5);
+        ctx.fillText(label, cx, cy + 0.5);
         ctx.restore();
       }
     }
@@ -894,16 +970,31 @@ export function DraftingCanvas({
       ctx.save();
       ctx.font = '500 11px "IBM Plex Sans", sans-serif';
       const tw = ctx.measureText(text).width + 14;
-      const tx = Math.min(viewWidth - tw - 8, hoverCorner.screenPt.x + 12);
-      const ty = Math.max(RULER_SIZE + 8, hoverCorner.screenPt.y - 26);
-      ctx.fillStyle = '#0f172a';
-      ctx.beginPath();
-      ctx.roundRect(tx, ty, tw, 22, 4);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(text, tx + 7, ty + 11);
+      if (rotatePortraitView) {
+        const anchorX = Math.max(RULER_SIZE + 30, hoverCorner.screenPt.x - 28);
+        const anchorY = Math.min(viewHeight - 10, Math.max(RULER_SIZE + tw + 8, hoverCorner.screenPt.y));
+        ctx.translate(anchorX, anchorY);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.roundRect(0, 0, tw, 22, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, 7, 11);
+      } else {
+        const tx = Math.min(viewWidth - tw - 8, hoverCorner.screenPt.x + 12);
+        const ty = Math.max(RULER_SIZE + 8, hoverCorner.screenPt.y - 26);
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.roundRect(tx, ty, tw, 22, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, tx + 7, ty + 11);
+      }
       ctx.restore();
     }
 
@@ -968,7 +1059,15 @@ export function DraftingCanvas({
     ctx.font = '500 9px "IBM Plex Mono", monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('mm', RULER_SIZE * 0.5, RULER_SIZE * 0.5);
+    if (rotatePortraitView) {
+      ctx.save();
+      ctx.translate(RULER_SIZE * 0.5, RULER_SIZE * 0.5);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText('mm', 0, 0);
+      ctx.restore();
+    } else {
+      ctx.fillText('mm', RULER_SIZE * 0.5, RULER_SIZE * 0.5);
+    }
     ctx.restore();
   }, [
     size,
@@ -1295,16 +1394,20 @@ export function DraftingCanvas({
       />
 
       {/* Top-right inspector toggle */}
-      <div className={`absolute top-8 sm:top-9 right-2.5 sm:right-3 flex items-center gap-1.5 select-none ${isSidebarOpen ? 'hidden' : ''}`}>
+      <div
+        className={`absolute top-8 sm:top-9 ${rotatePortraitView ? 'right-8' : 'right-2.5'} sm:right-3 items-center gap-1.5 select-none ${
+          isSidebarOpen ? 'hidden lg:flex' : 'flex'
+        }`}
+      >
         <button
           type="button"
           onClick={onToggleSidebar}
           aria-label={isSidebarOpen ? 'Hide inspector panel' : 'Show inspector panel'}
           aria-expanded={isSidebarOpen}
-          title={isSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-          className={`inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 sm:py-2.5 text-xs font-semibold border rounded-md shadow-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
+          title={isSidebarOpen ? 'Hide inspector' : 'Show inspector'}
+          className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold border rounded-md shadow-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
             isSidebarOpen
-              ? 'border-blue-300 bg-white text-blue-800 hover:bg-blue-50'
+              ? 'border-slate-300 bg-white/95 text-slate-700 hover:bg-slate-50 hover:text-slate-900'
               : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800'
           }`}
         >
@@ -1325,7 +1428,7 @@ export function DraftingCanvas({
         </div>
       )}
       {activeTool === 'route' && (
-        <div className="absolute bottom-12 md:bottom-3 left-8 sm:left-9 right-8 md:right-auto max-w-md px-3 py-2 bg-slate-900/95 text-white text-[11px] sm:text-xs rounded-md shadow-md select-none space-y-2">
+        <div className="absolute bottom-3 left-8 sm:left-9 right-8 md:right-auto max-w-md px-3 py-2 bg-slate-900/95 text-white text-[11px] sm:text-xs rounded-md shadow-md select-none space-y-2">
           <div>
             {routeEdit
               ? `Click open bed points for ${parts.find((part) => part.id === routeEdit.fromPartId)?.name ?? 'part'} → ${parts.find((part) => part.id === routeEdit.toPartId)?.name ?? 'part'} (${routeEdit.waypoints.length} pts)`

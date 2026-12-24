@@ -867,7 +867,7 @@ export default function App() {
   }, [updateProgressDist]);
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
+    <div className="h-dvh w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
       <TopBar
         activeView={activeView}
         onChangeView={setActiveView}

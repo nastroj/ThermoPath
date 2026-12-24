@@ -5,7 +5,8 @@ import { loadJob, loadMachineSettings, saveJob, saveMachineSettings } from '../c
 
 type Preset = { name: string; kerfWidthMm: number; feedRateMmPerSec: number; clearanceMm: number };
 const KEY = 'thermopath_material_presets_v1';
-const box = 'px-2 py-1 text-xs bg-white border border-slate-200 rounded';
+const box =
+  'px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-600';
 
 function loadPresets(): Preset[] {
   try {
@@ -52,37 +53,60 @@ export function ProjectAndPresets({ settings, onApply }: {
     <div className="space-y-2 text-[11px] text-slate-600">
       <span className="font-medium text-slate-700 block">Material presets</span>
       {presets.map((p) => (
-        <div key={p.name} className="flex gap-1">
-          <button type="button" className={`${box} flex-1 text-left`}
-            onClick={() => onApply({ kerfWidthMm: p.kerfWidthMm, feedRateMmPerSec: p.feedRateMmPerSec, clearanceMm: p.clearanceMm })}>
-            {p.name}: kerf {p.kerfWidthMm}, {p.feedRateMmPerSec} mm/s, gap {p.clearanceMm}
+        <div key={p.name} className="flex gap-1.5">
+          <button
+            type="button"
+            className={`${box} flex-1 text-left tabular-nums`}
+            onClick={() => onApply({ kerfWidthMm: p.kerfWidthMm, feedRateMmPerSec: p.feedRateMmPerSec, clearanceMm: p.clearanceMm })}
+          >
+            {p.name}: kerf {p.kerfWidthMm}, {Math.round(p.feedRateMmPerSec * 6)} cm/min, gap {p.clearanceMm}
           </button>
-          <button type="button" className={box} aria-label={`Delete preset ${p.name}`}
-            onClick={() => store(presets.filter((x) => x.name !== p.name))}>×</button>
+          <button
+            type="button"
+            className={`${box} px-2.5 text-slate-500 hover:text-red-700`}
+            aria-label={`Delete preset ${p.name}`}
+            onClick={() => store(presets.filter((x) => x.name !== p.name))}
+          >
+            ×
+          </button>
         </div>
       ))}
-      <div className="flex gap-1">
-        <input value={name} placeholder="Material name" className={`${box} flex-1 min-w-0`}
-          onChange={(e) => setName(e.target.value)} />
-        <button type="button" className={box} disabled={!name.trim()}
+      <div className="flex gap-1.5">
+        <input
+          value={name}
+          placeholder="Material name"
+          className="px-2 py-1.5 text-xs bg-white border border-slate-200 rounded flex-1 min-w-0 focus:outline-none focus:ring-1 focus:ring-blue-600"
+          onChange={(e) => setName(e.target.value)}
+        />
+        <button
+          type="button"
+          className={`${box} shrink-0 disabled:opacity-50`}
+          disabled={!name.trim()}
           onClick={() => {
             const { kerfWidthMm, feedRateMmPerSec, clearanceMm } = settings;
             store([...presets.filter((x) => x.name !== name.trim()), { name: name.trim(), kerfWidthMm, feedRateMmPerSec, clearanceMm }]);
             setName('');
-          }}>
+          }}
+        >
           Save preset
         </button>
       </div>
-      <span className="font-medium text-slate-700 block">Project</span>
-      <div className="flex gap-1">
-        <button type="button" className={box}
-          onClick={() => triggerTextDownload(JSON.stringify({ settings: loadMachineSettings(), parts: loadJob() }), 'thermopath_project.json', 'application/json')}>
+      <div className="flex items-center gap-1.5 pt-0.5">
+        <button
+          type="button"
+          className={`${box} flex-1 inline-flex items-center justify-center`}
+          onClick={() => triggerTextDownload(JSON.stringify({ settings: loadMachineSettings(), parts: loadJob() }), 'thermopath_project.json', 'application/json')}
+        >
           Save project
         </button>
-        <label className={`${box} cursor-pointer`}>
+        <label className={`${box} flex-1 inline-flex items-center justify-center cursor-pointer`}>
           Open project
-          <input type="file" accept=".json" className="hidden"
-            onChange={(e) => e.target.files?.[0] && openProject(e.target.files[0])} />
+          <input
+            type="file"
+            accept=".json"
+            className="hidden"
+            onChange={(e) => e.target.files?.[0] && openProject(e.target.files[0])}
+          />
         </label>
       </div>
       {error && <p className="text-red-700">{error}</p>}

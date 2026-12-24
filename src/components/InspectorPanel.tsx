@@ -13,7 +13,9 @@ import {
   X,
 } from 'lucide-react';
 import {
-  MAX_FEED_RATE_MM_PER_SEC,
+  DEFAULT_FEED_RATE_CM_PER_MIN,
+  MAX_FEED_RATE_CM_PER_MIN,
+  MIN_FEED_RATE_CM_PER_MIN,
   type ComputedToolpath,
   type CornerLoopMode,
   type ImportUnit,
@@ -88,6 +90,20 @@ export function InspectorPanel({
   const [groupTargetWidth, setGroupTargetWidth] = useState('');
   const [groupTargetHeight, setGroupTargetHeight] = useState('');
   const [keepGroupAspectRatio, setKeepGroupAspectRatio] = useState(true);
+  const [feedCmMinInput, setFeedCmMinInput] = useState(() =>
+    String(Math.round(settings.feedRateMmPerSec * 6 * 10) / 10),
+  );
+
+  useEffect(() => {
+    const formatted = String(Math.round(settings.feedRateMmPerSec * 6 * 10) / 10);
+    setFeedCmMinInput((prev) => {
+      const prevNum = Number(prev);
+      if (prev !== '' && Number.isFinite(prevNum) && Math.abs(prevNum - settings.feedRateMmPerSec * 6) < 0.05) {
+        return prev;
+      }
+      return formatted;
+    });
+  }, [settings.feedRateMmPerSec]);
 
   const selectedPart = parts.find((p) => p.id === selectedPartId) ?? null;
   const selectedPartSize = selectedPart ? getBoundingBox(selectedPart.localPoints) : null;
@@ -190,11 +206,6 @@ export function InspectorPanel({
               <X className="w-4 h-4" />
             </button>
           </div>
-          {settings.kerfWidthMm === 0 && (
-            <p className="text-[10px] text-amber-700 leading-snug">
-              Kerf compensation is off. Apply a saved material preset or enter your measured kerf.
-            </p>
-          )}
         </div>
       )}
       {/* File dropzone & import units */}
@@ -369,11 +380,11 @@ export function InspectorPanel({
       </section>
 
       {/* Plotter and optimizer settings */}
-      <section className="order-5 p-4 border-b border-slate-200 space-y-3">
+      <section className="order-5 p-4 border-b border-slate-200 space-y-4">
         <h2 className="text-xs font-semibold text-slate-900">Machine Settings</h2>
 
-        {/* Bed dimensions */}
-        <div className="space-y-1.5">
+        {/* Sheet dimensions */}
+        <div className="space-y-2">
           <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Sheet</h3>
           <div className="grid grid-cols-2 gap-2.5">
             <label className="block">
@@ -399,14 +410,14 @@ export function InspectorPanel({
               />
             </label>
           </div>
-          <div className="flex items-center gap-2 text-[10px] text-slate-500">
-            <span>Sheet:</span>
+          <div className="flex items-center gap-2 text-[11px] text-slate-500">
+            <span>Presets:</span>
             <button
               type="button"
               onClick={() => onUpdateSettings({ bedWidth: 1150, bedHeight: 550 })}
               className={`font-mono transition-colors ${
                 settings.bedWidth === 1150 && settings.bedHeight === 550
-                  ? 'text-blue-700 font-medium'
+                  ? 'text-blue-700 font-semibold'
                   : 'hover:text-slate-900'
               }`}
             >
@@ -418,7 +429,7 @@ export function InspectorPanel({
               onClick={() => onUpdateSettings({ bedWidth: 1250, bedHeight: 600 })}
               className={`font-mono transition-colors ${
                 settings.bedWidth === 1250 && settings.bedHeight === 600
-                  ? 'text-blue-700 font-medium'
+                  ? 'text-blue-700 font-semibold'
                   : 'hover:text-slate-900'
               }`}
             >
@@ -426,7 +437,9 @@ export function InspectorPanel({
             </button>
           </div>
         </div>
-        <div className="space-y-2">
+
+        {/* Nesting */}
+        <div className="space-y-2.5 border-t border-slate-200 pt-3">
           <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Nesting</h3>
           <div className="grid grid-cols-2 gap-2.5">
             <label className="block">
@@ -440,182 +453,133 @@ export function InspectorPanel({
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
-            <label className="block" title="Machine limit: 16.7 mm/s (1000 mm/min)">
+            <label className="block">
+              <span className="text-[11px] text-slate-500 block mb-1">Part rotation</span>
+              <select
+                value={settings.rotationMode}
+                onChange={(e) => onUpdateSettings({ rotationMode: e.target.value as RotationMode })}
+                className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+              >
+                <option value="free">Free 360°</option>
+                <option value="step15">15° steps</option>
+                <option value="step90">90° only</option>
+                <option value="locked">Keep angle</option>
+              </select>
+            </label>
+          </div>
+
+          <details className="rounded-md border border-slate-200 bg-white px-3 py-1">
+            <summary className="cursor-pointer text-xs font-medium text-slate-700 min-h-[34px] flex items-center select-none">
+              Advanced nesting
+            </summary>
+            <div className="space-y-3 pt-2 pb-2 border-t border-slate-100 mt-1">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[11px] text-slate-500">Min corner angle</span>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-700">
+                    {settings.minCornerAngleDeg}°
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={10}
+                  max={90}
+                  step={1}
+                  value={settings.minCornerAngleDeg}
+                  onChange={(e) => onUpdateSettings({ minCornerAngleDeg: Number(e.target.value) })}
+                  className="w-full accent-blue-700 h-1.5"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settings.allowMirroring}
+                      onChange={(e) => onUpdateSettings({ allowMirroring: e.target.checked })}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    Allow part mirroring
+                  </label>
+                  <p className="text-[10px] text-slate-500 leading-snug mt-0.5 pl-5">
+                    For flat parts you can flip over. Keep off for letters or one-sided faces.
+                  </p>
+                </div>
+                <div>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settings.balanceGravityRotation}
+                      onChange={(e) => onUpdateSettings({ balanceGravityRotation: e.target.checked })}
+                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                    />
+                    Balance rotation for Center of Gravity
+                  </label>
+                  <p className="text-[10px] text-slate-500 leading-snug mt-0.5 pl-5">
+                    Rotates unlocked parts so weight hangs cleanly under the final cut point.
+                  </p>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.respectPinnedCorners}
+                    onChange={(e) => onUpdateSettings({ respectPinnedCorners: e.target.checked })}
+                    className="accent-blue-700"
+                  />
+                  <span>Keep manually pinned corners</span>
+                </label>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        {/* Cutting & Precision */}
+        <div className="space-y-2.5 border-t border-slate-200 pt-3">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            Cutting &amp; Precision
+          </h3>
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="block" title={`Machine limit: ${MAX_FEED_RATE_CM_PER_MIN} cm/min`}>
               <span className="flex items-baseline justify-between gap-1 text-[11px] text-slate-500 mb-1">
-                <span>Feed (mm/s)</span>
-                <span className="text-[10px] text-slate-400 font-mono tabular-nums">≤{MAX_FEED_RATE_MM_PER_SEC}</span>
+                <span>Feed (cm/min)</span>
+                <span className="text-[10px] text-slate-400 font-mono tabular-nums">
+                  ≤{MAX_FEED_RATE_CM_PER_MIN}
+                </span>
               </span>
               <input
                 type="number"
-                min={1}
-                max={MAX_FEED_RATE_MM_PER_SEC}
-                step={0.1}
-                value={settings.feedRateMmPerSec}
+                min={MIN_FEED_RATE_CM_PER_MIN}
+                max={MAX_FEED_RATE_CM_PER_MIN}
+                step={1}
+                value={feedCmMinInput}
                 onChange={(e) => {
-                  const raw = Number(e.target.value);
-                  const next = Number.isFinite(raw) ? raw : 12;
+                  const text = e.target.value;
+                  setFeedCmMinInput(text);
+                  if (text.trim() === '') return;
+                  const raw = Number(text);
+                  if (!Number.isFinite(raw)) return;
+                  const clamped = Math.max(
+                    MIN_FEED_RATE_CM_PER_MIN,
+                    Math.min(MAX_FEED_RATE_CM_PER_MIN, raw),
+                  );
                   onUpdateSettings({
-                    feedRateMmPerSec: Math.max(1, Math.min(MAX_FEED_RATE_MM_PER_SEC, next)),
+                    feedRateMmPerSec: clamped / 6,
                   });
+                }}
+                onBlur={() => {
+                  const raw = Number(feedCmMinInput);
+                  const validCmMin =
+                    feedCmMinInput.trim() !== '' && Number.isFinite(raw)
+                      ? Math.max(MIN_FEED_RATE_CM_PER_MIN, Math.min(MAX_FEED_RATE_CM_PER_MIN, raw))
+                      : DEFAULT_FEED_RATE_CM_PER_MIN;
+                  const rounded = Math.round(validCmMin * 10) / 10;
+                  setFeedCmMinInput(String(rounded));
+                  onUpdateSettings({ feedRateMmPerSec: validCmMin / 6 });
                 }}
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
-          </div>
-        </div>
-
-        <details className="space-y-3">
-          <summary className="cursor-pointer text-xs font-medium text-slate-600 min-h-[36px] flex items-center">
-            Advanced nesting
-          </summary>
-        {/* Min sharp corner turning angle */}
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-[11px] text-slate-500">Min corner angle</span>
-            <span className="text-[11px] font-mono tabular-nums text-slate-700">
-              {settings.minCornerAngleDeg}°
-            </span>
-          </div>
-          <input
-            type="range"
-            min={10}
-            max={90}
-            step={1}
-            value={settings.minCornerAngleDeg}
-            onChange={(e) => onUpdateSettings({ minCornerAngleDeg: Number(e.target.value) })}
-            className="w-full accent-blue-700 h-1.5"
-          />
-        </div>
-
-        {/* Rotation mode */}
-        <label className="block">
-          <span className="text-[11px] text-slate-500 block mb-1">Part rotation</span>
-          <select
-            value={settings.rotationMode}
-            onChange={(e) => onUpdateSettings({ rotationMode: e.target.value as RotationMode })}
-            className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
-          >
-            <option value="free">Free 360°</option>
-            <option value="step15">15° steps</option>
-            <option value="step90">90° only</option>
-            <option value="locked">Keep angle</option>
-          </select>
-        </label>
-
-        {/* Allow mirroring during optimization */}
-        <div className="pt-0.5 space-y-1.5">
-          <div>
-            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.allowMirroring}
-                onChange={(e) => onUpdateSettings({ allowMirroring: e.target.checked })}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-              />
-              Allow part mirroring
-            </label>
-            <p className="text-[10px] text-slate-500 leading-snug mt-0.5 pl-5">
-              For flat parts you can flip over. Keep off for letters or one-sided faces.
-            </p>
-          </div>
-          <div>
-            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.balanceGravityRotation}
-                onChange={(e) => onUpdateSettings({ balanceGravityRotation: e.target.checked })}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-              />
-              Balance rotation for Center of Gravity
-            </label>
-            <p className="text-[10px] text-slate-500 leading-snug mt-0.5 pl-5">
-              Rotates unlocked parts so weight hangs cleanly under the final cut point.
-            </p>
-          </div>
-        </div>
-        </details>
-
-        <div>
-          <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Cutting</h3>
-        </div>
-        {/* Single-part top-down cutting rule */}
-        <div className="space-y-1">
-          <span className="text-[11px] text-slate-500 block">Cut order</span>
-          <p className="text-[11px] text-slate-600 leading-snug">
-            Upper parts first, each completed at its highest point with vertical hole slits from above.
-          </p>
-        </div>
-
-        <details className="space-y-3">
-          <summary className="cursor-pointer text-xs font-medium text-slate-600 min-h-[36px] flex items-center">
-            Advanced cutting
-          </summary>
-        <label className="block pt-0.5">
-          <span className="text-[11px] text-slate-500 block mb-1">Wire start point</span>
-          <select
-            value={settings.startEdge}
-            onChange={(e) => onUpdateSettings({ startEdge: e.target.value as StartEdge })}
-            className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
-          >
-            <option value="top-left">Top-Left (0, Height)</option>
-            <option value="bottom-left">Bottom-Left (0, 0)</option>
-            <option value="top-right">Top-Right (Width, Height)</option>
-            <option value="bottom-right">Bottom-Right (Width, 0)</option>
-          </select>
-        </label>
-
-        <div className="space-y-1.5 pt-0.5">
-          <div className={settings.cornerLoopMode !== 'none' ? 'grid grid-cols-[1fr_76px] gap-2 items-end' : ''}>
-            <label className="block">
-              <span className="text-[11px] text-slate-500 block mb-1">Corner loops</span>
-              <select
-                value={settings.cornerLoopMode}
-                onChange={(e) => onUpdateSettings({ cornerLoopMode: e.target.value as CornerLoopMode })}
-                className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
-              >
-                <option value="none">Off (no loops)</option>
-                <option value="all">All angles</option>
-                <option value="sharp">Sharp angles only (≤ 90°)</option>
-                <option value="flat">Flat angles only (&gt; 90°)</option>
-              </select>
-            </label>
-            {settings.cornerLoopMode !== 'none' && (
-              <label className="block">
-                <span className="text-[11px] text-slate-500 block mb-1">Size (mm)</span>
-                <input
-                  type="number"
-                  min={0.5}
-                  max={10}
-                  step={0.5}
-                  value={settings.cornerLoopSizeMm}
-                  onChange={(e) =>
-                    onUpdateSettings({
-                      cornerLoopSizeMm: Math.max(0.5, Math.min(10, Number(e.target.value) || 2.5)),
-                    })
-                  }
-                  className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-                />
-              </label>
-            )}
-          </div>
-          {settings.cornerLoopMode !== 'none' && (
-            <p className="text-[10px] text-slate-500 leading-snug">
-              {settings.cornerLoopMode === 'all'
-                ? 'Adds waste relief loops at all convex corners so bowed wire catches up.'
-                : settings.cornerLoopMode === 'sharp'
-                  ? 'Adds waste loops only at right and acute corners (interior angle ≤ 90°).'
-                  : 'Adds waste loops only at wide obtuse corners (interior angle > 90°).'}
-            </p>
-          )}
-        </div>
-        </details>
-
-        <ProjectAndPresets settings={settings} onApply={onUpdateSettings} />
-
-        {/* Precision cutting: Kerf compensation & Lead-in ramp */}
-        <div className="space-y-1.5 pt-0.5">
-          <span className="text-[11px] font-medium text-slate-700 block">Cut precision</span>
-          <div className="grid grid-cols-2 gap-2">
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Kerf (mm)</span>
               <input
@@ -633,6 +597,8 @@ export function InspectorPanel({
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5 items-end">
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Lead-in (mm)</span>
               <input
@@ -650,40 +616,115 @@ export function InspectorPanel({
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
+            <div className="text-[10px] leading-snug tabular-nums pb-1">
+              {settings.kerfWidthMm > 0 ? (
+                <span className="text-slate-600">
+                  +{(settings.kerfWidthMm * 0.5).toFixed(2)} mm/side ·{' '}
+                  {settings.leadInRampMm > 0 ? `${settings.leadInRampMm} mm lead-in` : 'Direct entry'}
+                </span>
+              ) : (
+                <span className="text-amber-700 font-medium">Kerf off (enter measured kerf)</span>
+              )}
+            </div>
           </div>
-          {(settings.kerfWidthMm > 0 || settings.leadInRampMm > 0) && (
-            <p className="text-[10px] text-slate-500 leading-snug tabular-nums">
-              {settings.kerfWidthMm > 0 ? `+${(settings.kerfWidthMm * 0.5).toFixed(2)} mm/side` : 'No kerf'}
-              {' · '}
-              {settings.leadInRampMm > 0 ? `${settings.leadInRampMm} mm approach` : 'Direct entry'}
-            </p>
-          )}
+
+          <details className="rounded-md border border-slate-200 bg-white px-3 py-1">
+            <summary className="cursor-pointer text-xs font-medium text-slate-700 min-h-[34px] flex items-center select-none">
+              Advanced cutting
+            </summary>
+            <div className="space-y-3 pt-2 pb-2 border-t border-slate-100 mt-1">
+              <label className="block">
+                <span className="text-[11px] text-slate-500 block mb-1">Wire start point</span>
+                <select
+                  value={settings.startEdge}
+                  onChange={(e) => onUpdateSettings({ startEdge: e.target.value as StartEdge })}
+                  className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
+                >
+                  <option value="top-left">Top-Left (0, Height)</option>
+                  <option value="bottom-left">Bottom-Left (0, 0)</option>
+                  <option value="top-right">Top-Right (Width, Height)</option>
+                  <option value="bottom-right">Bottom-Right (Width, 0)</option>
+                </select>
+              </label>
+
+              <div className="space-y-1.5">
+                <div className={settings.cornerLoopMode !== 'none' ? 'grid grid-cols-[1fr_76px] gap-2 items-end' : ''}>
+                  <label className="block">
+                    <span className="text-[11px] text-slate-500 block mb-1">Corner loops</span>
+                    <select
+                      value={settings.cornerLoopMode}
+                      onChange={(e) => onUpdateSettings({ cornerLoopMode: e.target.value as CornerLoopMode })}
+                      className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    >
+                      <option value="none">Off (no loops)</option>
+                      <option value="all">All angles</option>
+                      <option value="sharp">Sharp angles only (≤ 90°)</option>
+                      <option value="flat">Flat angles only (&gt; 90°)</option>
+                    </select>
+                  </label>
+                  {settings.cornerLoopMode !== 'none' && (
+                    <label className="block">
+                      <span className="text-[11px] text-slate-500 block mb-1">Size (mm)</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={10}
+                        step={0.5}
+                        value={settings.cornerLoopSizeMm}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            cornerLoopSizeMm: Math.max(0.5, Math.min(10, Number(e.target.value) || 2.5)),
+                          })
+                        }
+                        className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                      />
+                    </label>
+                  )}
+                </div>
+                {settings.cornerLoopMode !== 'none' && (
+                  <p className="text-[10px] text-slate-500 leading-snug">
+                    {settings.cornerLoopMode === 'all'
+                      ? 'Adds waste relief loops at all convex corners so bowed wire catches up.'
+                      : settings.cornerLoopMode === 'sharp'
+                        ? 'Adds waste loops only at right and acute corners (interior angle ≤ 90°).'
+                        : 'Adds waste loops only at wide obtuse corners (interior angle > 90°).'}
+                  </p>
+                )}
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.returnToStart}
+                  onChange={(e) => onUpdateSettings({ returnToStart: e.target.checked })}
+                  className="accent-blue-700"
+                />
+                <span>Return wire to start point</span>
+              </label>
+
+              <p className="text-[10px] text-slate-500 leading-snug">
+                Cut order: upper parts first, each finished at its top with vertical hole slits from above.
+              </p>
+            </div>
+          </details>
         </div>
 
-        <div className="flex flex-col gap-1.5 pt-0.5">
-          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={settings.returnToStart}
-              onChange={(e) => onUpdateSettings({ returnToStart: e.target.checked })}
-              className="accent-blue-700"
-            />
-            <span>Return wire to start point</span>
-          </label>
-          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={settings.respectPinnedCorners}
-              onChange={(e) => onUpdateSettings({ respectPinnedCorners: e.target.checked })}
-              className="accent-blue-700"
-            />
-            <span>Keep manually pinned corners</span>
-          </label>
+        {/* Saved material presets & project export/load */}
+        <div className="space-y-2 border-t border-slate-200 pt-3">
+          <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            Presets &amp; Project
+          </h3>
+          <ProjectAndPresets settings={settings} onApply={onUpdateSettings} />
         </div>
 
         {/* Optimization result summary (clean text, no pills) */}
-        {lastSummary && (
-          <div className="text-[11px] text-slate-600 leading-relaxed pt-0.5 tabular-nums">
+        {(lastSummary || parts.length > 0) && (
+          <div className="space-y-1.5 border-t border-slate-200 pt-3">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+              Path Status
+            </h3>
+            {lastSummary && (
+              <div className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
             <span className="text-slate-900 font-medium">Bridge travel:</span>{' '}
             <span className="font-mono">{lastSummary.beforeBridgeMm.toFixed(0)}</span>
             {' → '}
@@ -803,6 +844,8 @@ export function InspectorPanel({
                 {validation.unroutedTravelCount} transition(s) have no safe route
               </p>
             )}
+          </div>
+        )}
           </div>
         )}
       </section>

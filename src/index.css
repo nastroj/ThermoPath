@@ -124,8 +124,7 @@ input[type="range"].cad-slider::-moz-range-thumb {
 
 /* Larger touch targets on phones and tablets */
 @media (pointer: coarse) {
-  input[type='number'], select { min-height: 44px; }
-  input[type='checkbox'] { width: 22px; height: 22px; flex-shrink: 0; }
-  button { min-height: 44px; }
-  label:has(input[type='checkbox']) { min-height: 44px; }
+  input[type='number'], select { min-height: 40px; }
+  input[type='checkbox'] { width: 20px; height: 20px; flex-shrink: 0; }
+  label:has(input[type='checkbox']) { min-height: 40px; }
 }

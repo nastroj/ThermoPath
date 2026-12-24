@@ -164,7 +164,7 @@ export function TopBar({
   return (
     <header className="relative z-40 shrink-0 bg-white border-b border-slate-200 select-none">
       {/* Row 1: Wordmark and primary navigation */}
-      <div className="h-11 sm:h-12 flex items-center justify-between gap-3 sm:gap-6 px-3 sm:px-6">
+      <div className="h-10 sm:h-12 flex items-center justify-between gap-3 sm:gap-6 px-3 sm:px-6">
         <button
           type="button"
           onClick={() => {
@@ -204,7 +204,7 @@ export function TopBar({
       </div>
 
       {/* Row 2: Workspace & history action bar */}
-      <div className="flex flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible items-center gap-1 sm:gap-2 px-2.5 sm:px-6 py-1.5 bg-slate-50/90 border-t border-slate-200/80">
+      <div className="flex flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible items-center gap-1 sm:gap-2 px-2 sm:px-6 py-1 sm:py-1.5 bg-slate-50/90 border-t border-slate-200/80">
         {/* New file */}
         {confirmingNewFile ? (
           <div className="inline-flex items-center gap-1 shrink-0">
@@ -216,7 +216,7 @@ export function TopBar({
                 setSequenceOpen(false);
                 if (activeView !== 'workspace') onChangeView('workspace');
               }}
-              className="inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-0 px-2.5 py-1.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 min-h-[34px] sm:min-h-0 px-2.5 py-1.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors whitespace-nowrap"
               title="Confirm clearing the bed and starting a new file"
             >
               <Trash2 className="w-3.5 h-3.5 shrink-0" />
@@ -225,7 +225,7 @@ export function TopBar({
             <button
               type="button"
               onClick={() => setConfirmingNewFile(false)}
-              className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors"
+              className="min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors"
               title="Cancel"
               aria-label="Cancel clear bed"
             >
@@ -239,10 +239,10 @@ export function TopBar({
             onClick={() => setConfirmingNewFile(true)}
             title="Clear bed and start a new file"
             aria-label="New file"
-            className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
-            <span>New file</span>
+            <span className="hidden sm:inline">New file</span>
           </button>
         )}
 
@@ -253,10 +253,10 @@ export function TopBar({
           disabled={isOptimizing}
           title="Import SVG or DXF file"
           aria-label="Import SVG or DXF file"
-          className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Upload className="w-3.5 h-3.5 shrink-0" />
-          <span>Import</span>
+          <span className="hidden sm:inline">Import</span>
         </button>
         <input
           ref={fileInputRef}
@@ -282,10 +282,10 @@ export function TopBar({
           disabled={!canUndo || isOptimizing}
           title="Undo (Ctrl+Z)"
           aria-label="Undo"
-          className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Undo2 className="w-3.5 h-3.5 shrink-0" />
-          <span>Undo</span>
+          <span className="hidden sm:inline">Undo</span>
         </button>
 
         <button
@@ -294,10 +294,10 @@ export function TopBar({
           disabled={!canRedo || isOptimizing}
           title="Redo (Ctrl+Shift+Z)"
           aria-label="Redo"
-          className="inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Redo2 className="w-3.5 h-3.5 shrink-0" />
-          <span>Redo</span>
+          <span className="hidden sm:inline">Redo</span>
         </button>
 
         <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -312,14 +312,14 @@ export function TopBar({
           disabled={parts.length === 0}
           title="Export DXF / PLT cut file"
           aria-label="Export DXF / PLT cut file"
-          className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+          className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-2 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
             activeView === 'export'
               ? 'border-blue-600 bg-blue-50 text-blue-800'
               : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white'
           }`}
         >
           <Download className="w-3.5 h-3.5 shrink-0" />
-          <span>Export</span>
+          <span className="hidden sm:inline">Export</span>
         </button>
 
         <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -333,7 +333,7 @@ export function TopBar({
           }}
           disabled={parts.length === 0 || isOptimizing || Boolean(routeEdit)}
           title="Arrange parts and optimize cut path"
-          className="inline-flex items-center gap-1.5 min-h-[36px] sm:min-h-0 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 border border-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:border-slate-300 disabled:text-slate-500 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          className="inline-flex items-center gap-1.5 min-h-[34px] sm:min-h-0 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 border border-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:border-slate-300 disabled:text-slate-500 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
           <Sparkles className="w-3.5 h-3.5 shrink-0" />
           <span>{isOptimizing ? 'Optimizing…' : 'Optimize Path'}</span>
@@ -342,7 +342,7 @@ export function TopBar({
 
       {/* Row 3: CAD tool, snap & layer controls (Workspace only) */}
       {activeView === 'workspace' && (
-        <div className="flex flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible items-center gap-1 sm:gap-2 px-2 sm:px-6 py-1.5 bg-white border-t border-slate-200/80">
+        <div className="flex flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible items-center gap-1 sm:gap-2 px-2 sm:px-6 py-1 sm:py-1.5 bg-white border-t border-slate-200/80">
           {/* Cut Sequence */}
           <div ref={popoverRef} className="relative shrink-0">
             <button
@@ -354,14 +354,14 @@ export function TopBar({
               aria-expanded={sequenceOpen}
               aria-label={`Cut Sequence (${parts.length})`}
               title={`Cut Sequence (${parts.length} parts)`}
-              className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 sequenceOpen
                   ? 'border-blue-600 bg-blue-50 text-blue-800'
                   : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
               <ListOrdered className="w-3.5 h-3.5 shrink-0" />
-              <span>Sequence</span>
+              <span className="hidden sm:inline">Cut Sequence</span>
               <span className="hidden sm:inline font-mono tabular-nums text-[11px] text-slate-500">
                 ({parts.length})
               </span>
@@ -371,7 +371,7 @@ export function TopBar({
             </button>
 
             {sequenceOpen && (
-              <div className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto top-[8.75rem] sm:top-full sm:mt-1.5 sm:w-[372px] max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col max-h-[min(70vh,460px)]">
+              <div className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto top-[8rem] sm:top-full sm:mt-1.5 sm:w-[372px] max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col max-h-[min(70vh,460px)]">
                 <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-200 shrink-0">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-slate-900">Cut Sequence</span>
@@ -530,14 +530,14 @@ export function TopBar({
             title="Select & Move (V)"
             aria-label="Select and Move"
             aria-pressed={activeTool === 'select'}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               activeTool === 'select'
                 ? 'border-blue-600 bg-blue-50 text-blue-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
-            <span>Move</span>
+            <span className="hidden sm:inline">Move</span>
           </button>
 
           <button
@@ -550,14 +550,14 @@ export function TopBar({
             title="Pick Entry Corner (C)"
             aria-label="Pick Entry Corner"
             aria-pressed={activeTool === 'corner'}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               activeTool === 'corner'
                 ? 'border-blue-600 bg-blue-50 text-blue-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <Crosshair className="w-3.5 h-3.5 shrink-0" />
-            <span>Corner</span>
+            <span className="hidden sm:inline">Pick Corner</span>
           </button>
 
           <button
@@ -570,14 +570,14 @@ export function TopBar({
             title="Route Waypoints"
             aria-label="Route Waypoints"
             aria-pressed={activeTool === 'route'}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               activeTool === 'route'
                 ? 'border-orange-500 bg-orange-50 text-orange-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <Route className="w-3.5 h-3.5 shrink-0" />
-            <span>Route</span>
+            <span className="hidden sm:inline">Route</span>
           </button>
 
           <button
@@ -590,14 +590,14 @@ export function TopBar({
             title="Pan Bed (H / Space)"
             aria-label="Pan Bed"
             aria-pressed={activeTool === 'pan'}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               activeTool === 'pan'
                 ? 'border-blue-600 bg-blue-50 text-blue-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <Hand className="w-3.5 h-3.5 shrink-0" />
-            <span>Pan</span>
+            <span className="hidden sm:inline">Pan</span>
           </button>
 
           <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -612,14 +612,14 @@ export function TopBar({
             title={`Toggle ${gridSnapMm} mm grid snap`}
             aria-label="Toggle grid snap"
             aria-pressed={snapEnabled}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
               snapEnabled
                 ? 'border-blue-600 bg-blue-50 text-blue-800'
                 : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <Magnet className="w-3.5 h-3.5 shrink-0" />
-            <span>Snap</span>
+            <span className="hidden sm:inline">Snap</span>
           </button>
 
           <div ref={layersPopoverRef} className="relative shrink-0">
@@ -632,20 +632,20 @@ export function TopBar({
               aria-expanded={layersOpen}
               title="Layer visibility"
               aria-label="Layer visibility"
-              className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 px-1.5 sm:px-3 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 layersOpen
                   ? 'border-blue-600 bg-blue-50 text-blue-800'
                   : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
               <Layers className="w-3.5 h-3.5 shrink-0" />
-              <span>Layers</span>
+              <span className="hidden sm:inline">Layers</span>
               <ChevronDown
                 className={`hidden sm:inline w-3 h-3 text-slate-400 transition-transform ${layersOpen ? 'rotate-180' : ''}`}
               />
             </button>
             {layersOpen && (
-              <div className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto top-[8.75rem] sm:top-full sm:mt-1.5 sm:w-48 py-1.5 px-2 bg-white border border-slate-200 rounded-md shadow-xl z-50">
+              <div className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto top-[8rem] sm:top-full sm:mt-1.5 sm:w-48 py-1.5 px-2 bg-white border border-slate-200 rounded-md shadow-xl z-50">
                 {LAYER_ITEMS.map((item) => (
                   <label
                     key={item.key}
