@@ -659,6 +659,10 @@ export function parseSvgToParts(
 
   const baseName = fileName.replace(/\.[^.]+$/, '') || 'SVG';
   const warnings: string[] = [];
+  const skipped = doc.querySelectorAll("text, image").length;
+  if (skipped > 0) {
+    warnings.push(`Skipped ${skipped} text or image element(s). Convert text to paths before exporting the SVG.`);
+  }
 
   if (combinedBb.width > bedWidth || combinedBb.height > bedHeight) {
     warnings.push(

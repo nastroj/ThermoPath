@@ -158,6 +158,9 @@ export function parseDxfToParts(
   let section = '';
   let insunits = 4; // default mm
   const rawPaths: Point2D[][] = [];
+  const blocks = new Map<string, { paths: Point2D[][]; base: Point2D }>();
+  let block: { name: string; base: Point2D; start: number } | null = null;
+  const missingBlocks = new Set<string>();
 
   for (let i = 0; i < pairs.length; ) {
     const p = pairs[i];
@@ -182,7 +185,7 @@ export function parseDxfToParts(
       }
     }
 
-    if (section === 'ENTITIES' && p.code === 0) {
+    if ((section === 'ENTITIES' || section === 'BLOCKS') && p.code === 0) {
       const entityType = p.value.toUpperCase();
       i++;
 
@@ -193,7 +196,37 @@ export function parseDxfToParts(
       }
       const attrs = pairs.slice(entityStart, i);
 
-      if (entityType === 'LINE') {
+      const text = (code: number) => attrs.find((a) => a.code === code)?.value;
+      const num = (code: number, fallback = 0) => Number(text(code) ?? fallback);
+
+      if (entityType === 'BLOCK') {
+        block = { name: text(2) ?? '', base: { x: num(10), y: num(20) }, start: rawPaths.length };
+      } else if (entityType === 'ENDBLK') {
+        if (block) blocks.set(block.name, { base: block.base, paths: rawPaths.splice(block.start) });
+        block = null;
+      } else if (entityType === 'INSERT') {
+        const source = blocks.get(text(2) ?? '');
+        if (!source) {
+          missingBlocks.add(text(2) ?? '?');
+          continue;
+        }
+        const angle = (num(50) * Math.PI) / 180;
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        const columns = Math.max(1, num(70, 1));
+        const rows = Math.max(1, num(71, 1));
+        for (let c = 0; c < columns; c++) {
+          for (let r = 0; r < rows; r++) {
+            for (const path of source.paths) {
+              rawPaths.push(path.map((pt) => {
+                const x = (pt.x - source.base.x) * num(41, 1) + c * num(44);
+                const y = (pt.y - source.base.y) * num(42, 1) + r * num(45);
+                return { x: num(10) + x * cos - y * sin, y: num(20) + x * sin + y * cos };
+              }));
+            }
+          }
+        }
+      } else if (entityType === 'LINE') {
         let x1 = 0, y1 = 0, x2 = 0, y2 = 0;
         for (const a of attrs) {
           if (a.code === 10) x1 = Number(a.value);
@@ -371,7 +404,17 @@ export function parseDxfToParts(
   );
 
   const gaps: number[] = [];
-  const chained = chainOpenPathsIntoContours(scaledPaths, 1.0, (g) => gaps.push(g));
+  const seen = new Set<string>();
+  const uniquePaths = scaledPaths.filter((path) => {
+    const points = path.map((pt) => `${pt.x.toFixed(2)},${pt.y.toFixed(2)}`);
+    const forward = points.join(';');
+    const backward = [...points].reverse().join(';');
+    const key = forward < backward ? forward : backward;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const chained = chainOpenPathsIntoContours(uniquePaths, 1.0, (g) => gaps.push(g));
   const validContours = chained.filter((poly) => Math.abs(signedPolygonArea(poly)) > 1.0);
 
   if (validContours.length === 0) {
@@ -384,6 +427,9 @@ export function parseDxfToParts(
 
   const baseName = fileName.replace(/\.[^.]+$/, '') || 'DXF';
   const warnings: string[] = [];
+  const duplicates = scaledPaths.length - uniquePaths.length;
+  if (duplicates > 0) warnings.push(`Removed ${duplicates} duplicate line(s) or shape(s).`);
+  if (missingBlocks.size > 0) warnings.push(`Skipped missing block(s): ${[...missingBlocks].join(', ')}.`);
   if (gaps.length > 0) {
     warnings.push(
       `${gaps.length} open contour(s) were closed with a straight line (largest gap ${Math.max(...gaps).toFixed(1)} mm). Check the drawing before cutting.`,

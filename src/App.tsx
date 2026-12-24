@@ -290,7 +290,7 @@ export default function App() {
           const uniqueUnits = Array.from(new Set(unitNotes)).join(', ');
           const msg =
             warnings.length > 0
-              ? `Imported ${addedParts.length} contour(s) [${uniqueUnits}]. ${warnings[0]}`
+              ? `Imported ${addedParts.length} contour(s) [${uniqueUnits}]. ${warnings.join(' ')}`
               : `Imported ${addedParts.length} contour(s) [${uniqueUnits}].`;
           setImportStatus({ kind: warnings.length > 0 ? 'error' : 'ok', message: msg });
         }

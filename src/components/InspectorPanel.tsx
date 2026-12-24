@@ -1,3 +1,4 @@
+import { ProjectAndPresets } from './ProjectAndPresets';
 import { QuantityControl } from './QuantityControl';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -589,6 +590,8 @@ export function InspectorPanel({
             </p>
           )}
         </div>
+
+        <ProjectAndPresets settings={settings} onApply={onUpdateSettings} />
 
         {/* Precision cutting: Kerf compensation & Lead-in ramp */}
         <div className="space-y-1.5 pt-0.5">
