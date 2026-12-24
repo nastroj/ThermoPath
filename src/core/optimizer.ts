@@ -6,7 +6,7 @@ import {
   refinePartRotationsForBridges,
 } from './optimizerOrdering';
 import { packAsPairs } from './pairing';
-import { getBoundingBox, getWorldPoints } from './geometry';
+import { getBoundingBox, getWorldPoints, normalizeAngleDeg } from './geometry';
 import { computeToolpath, getStartAnchor } from './optimizerPath';
 import { validateLayoutAndToolpath } from './optimizerValidation';
 
@@ -81,6 +81,29 @@ export function autoOptimizeParts(
     Object.values(part.customTravelRoutes ?? {}).some((waypoints) => waypoints.length > 0),
   );
 
+  // When mirroring is disabled, return unlocked parts to canonical unmirrored orientation
+  // so disabling "Allow part mirroring" undoes prior mirrored optimization runs (even on copies).
+  const normalizeUnmirrored = (list: PartContour[], allowMirroring: boolean): PartContour[] =>
+    list.map((part) => {
+      if (part.locked || allowMirroring) {
+        return { ...part, transform: { ...part.transform } };
+      }
+      const isDoubleFlipped = part.transform.flipX && part.transform.flipY;
+      return {
+        ...part,
+        transform: {
+          ...part.transform,
+          rotationDeg: isDoubleFlipped
+            ? normalizeAngleDeg(part.transform.rotationDeg + 180)
+            : part.transform.rotationDeg,
+          flipX: false,
+          flipY: false,
+        },
+      };
+    });
+
+  const baseParts = normalizeUnmirrored(parts, settings.allowMirroring);
+
   const seenRepackedRotSigs = new Set<string>();
   const refineCandidate = (cand: PartContour[], varSettings: MachineSettings): {
     parts: PartContour[];
@@ -97,7 +120,8 @@ export function autoOptimizeParts(
     const changed = rotated.some(
       (part, i) =>
         Math.abs(part.transform.rotationDeg - ro[i].transform.rotationDeg) > 0.5 ||
-        part.transform.flipX !== ro[i].transform.flipX,
+        part.transform.flipX !== ro[i].transform.flipX ||
+        part.transform.flipY !== ro[i].transform.flipY,
     );
     if (!changed) {
       return { parts: bestParts, tp: bestTp, score: bestScore };
@@ -139,8 +163,9 @@ export function autoOptimizeParts(
     varSettings: MachineSettings,
     maxPackedCandidates = 4,
   ): { parts: PartContour[]; tp: ComputedToolpath; score: number } => {
+    const variantInput = normalizeUnmirrored(baseParts, varSettings.allowMirroring);
     if (preserveCustomRoutes) {
-      const kept = [...parts]
+      const kept = [...variantInput]
         .sort((a, b) => a.order - b.order)
         .map((part, order) => ({ ...part, transform: { ...part.transform }, order }));
       const keptTp = computeToolpath(kept, varSettings);
@@ -148,7 +173,7 @@ export function autoOptimizeParts(
     }
 
     const packedCandidates = packUnlockedCandidateLayouts(
-      parts,
+      variantInput,
       varSettings,
       varSettings.rotationMode === 'locked' ? 1 : maxPackedCandidates,
     );
@@ -178,8 +203,11 @@ export function autoOptimizeParts(
   }
 
   onProgress(0.65);
-  // Only check unmirrored fallback if mirroring actually flipped at least one part
-  if (settings.allowMirroring && bestResult.parts.some((p) => p.transform.flipX)) {
+  // Only check unmirrored fallback if mirroring actually flipped at least one unlocked part
+  if (
+    settings.allowMirroring &&
+    bestResult.parts.some((p) => !p.locked && p.transform.flipX !== p.transform.flipY)
+  ) {
     const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false }, 1);
     if (unmirroredCandidate.score + 1 < bestResult.score) {
       bestResult = unmirroredCandidate;
@@ -188,7 +216,7 @@ export function autoOptimizeParts(
 
   onProgress(0.8);
   // Try interlocking identical parts; keep if valid and better overall
-  const paired = preserveCustomRoutes ? null : packAsPairs(parts, settings);
+  const paired = preserveCustomRoutes ? null : packAsPairs(baseParts, settings);
   if (paired) {
     const candidate = optimizeSequenceOrder(paired, settings, true);
     const candidateTp = computeToolpath(candidate, settings);
@@ -218,7 +246,7 @@ export function autoOptimizeParts(
     (afterVal.outOfBoundsPartIds.length > 0 || afterVal.overlappingPairs.length > 0)
   ) {
     // Repacking couldn't fit an already-valid tight layout; optimize sequence & safe rotations in-place instead
-    const inPlaceOrder = optimizeSequenceOrder(parts, settings, true);
+    const inPlaceOrder = optimizeSequenceOrder(baseParts, settings, true);
     const inPlaceRot = refinePartRotationsForBridges(inPlaceOrder, settings);
     finalParts = optimizeSequenceOrder(inPlaceRot, settings, true);
     afterTp = computeToolpath(finalParts, settings);

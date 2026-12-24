@@ -243,9 +243,25 @@ export function refinePartRotationsForBridges(
   parts: PartContour[],
   settings: MachineSettings,
 ): PartContour[] {
-  if (settings.rotationMode === 'locked' && !settings.allowMirroring) return parts;
+  const working = parts.map((p) => {
+    const t = { ...p.transform };
+    if (!p.locked) {
+      if (!settings.allowMirroring) {
+        if (t.flipX && t.flipY) {
+          t.rotationDeg = normalizeAngleDeg(t.rotationDeg + 180);
+        }
+        t.flipX = false;
+        t.flipY = false;
+      } else if (t.flipY) {
+        t.flipY = false;
+        t.flipX = !t.flipX;
+        t.rotationDeg = normalizeAngleDeg(t.rotationDeg + 180);
+      }
+    }
+    return { ...p, transform: t };
+  });
+  if (settings.rotationMode === 'locked' && !settings.allowMirroring) return working;
 
-  const working = parts.map((p) => ({ ...p, transform: { ...p.transform } }));
   const gap = Math.max(1.5, settings.clearanceMm * 0.9);
 
   const evalGlobalCost = (list: PartContour[], useDetours: boolean) => {
@@ -300,7 +316,7 @@ export function refinePartRotationsForBridges(
       const originalAngle = part.transform.rotationDeg;
       const originalFlipX = part.transform.flipX;
       const baseAngles = getCandidateAngles(settings, originalAngle);
-      const flipOptions = settings.allowMirroring ? [originalFlipX, !originalFlipX] : [originalFlipX];
+      const flipOptions = settings.allowMirroring ? [false, true] : [originalFlipX];
 
       let bestX = originalX;
       let bestY = originalY;

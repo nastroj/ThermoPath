@@ -689,3 +689,55 @@ test('autoOptimizeParts prioritizes material remnant preservation over travel un
   assert.equal(tightVal.overlappingPairs.length, 0, 'must have zero overlapping parts');
   assert.equal(tightVal.bridgeCrossings.length, 0, 'must have zero bridge crossings');
 });
+
+test('disabling allowMirroring un-mirrors unlocked parts on re-optimization while respecting locks', () => {
+  const sample = SAMPLE_SETS.find((s) => s.id === 'letters_holes')!;
+  assert.ok(sample);
+  const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+
+  // 1) Optimize ABR with mirroring enabled (flips R horizontally)
+  const mirrorOnSettings = makeSettings({
+    bedWidth: sample.bedPreset.width,
+    bedHeight: sample.bedPreset.height,
+    allowMirroring: true,
+  });
+  const mirrored = autoOptimizeParts(parts, mirrorOnSettings);
+  assert.ok(
+    mirrored.parts.some((p) => p.transform.flipX !== p.transform.flipY),
+    'expected allowMirroring=true to mirror asymmetric letter R on ABR sample',
+  );
+
+  // 2) Turn mirroring off and re-optimize: all unlocked parts must return to unmirrored
+  const mirrorOffSettings = { ...mirrorOnSettings, allowMirroring: false };
+  const unmirrored = autoOptimizeParts(mirrored.parts, mirrorOffSettings);
+  for (const p of unmirrored.parts) {
+    assert.equal(p.transform.flipX, false, `${p.name} flipX must reset when allowMirroring is off`);
+    assert.equal(p.transform.flipY, false, `${p.name} flipY must reset when allowMirroring is off`);
+  }
+  const val = validateLayoutAndToolpath(
+    unmirrored.parts,
+    computeToolpath(unmirrored.parts, mirrorOffSettings),
+    mirrorOffSettings,
+  );
+  assert.equal(val.isValid, true, 'unmirrored ABR re-optimization must pass validation');
+
+  // 3) Also un-mirrors when rotationMode is locked, while preserving explicitly locked parts
+  const lockedFlipParts = mirrored.parts.map((p) =>
+    p.name.startsWith('Letter B')
+      ? { ...p, locked: true, transform: { ...p.transform, flipX: true } }
+      : p,
+  );
+  const lockedRotResult = autoOptimizeParts(lockedFlipParts, {
+    ...mirrorOffSettings,
+    rotationMode: 'locked',
+  });
+  for (const p of lockedRotResult.parts) {
+    if (p.locked) {
+      assert.equal(p.transform.flipX, true, 'explicitly locked part must keep manual flip');
+    } else {
+      assert.equal(p.transform.flipX, false, `${p.name} must un-mirror even with locked rotation`);
+      assert.equal(p.transform.flipY, false, `${p.name} flipY must reset even with locked rotation`);
+    }
+  }
+});
+

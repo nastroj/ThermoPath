@@ -10,6 +10,7 @@ import {
   getBoundingBox,
   getWorldPoints,
   isPolygonInBed,
+  normalizeAngleDeg,
   polygonsOverlapOrTooClose,
   signedPolygonArea,
 } from './geometry';
@@ -433,8 +434,22 @@ function runPackingPass(
           ? 'bottom'
           : 'top'
         : fillBias;
+    if (settings.allowMirroring) {
+      if (p.transform.flipY) {
+        // Canonicalize vertical flip into flipX + 180 deg rotation so flipX === false always means unmirrored
+        p.transform.flipY = false;
+        p.transform.flipX = !p.transform.flipX;
+        p.transform.rotationDeg = normalizeAngleDeg(p.transform.rotationDeg + 180);
+      }
+    } else {
+      if (p.transform.flipX && p.transform.flipY) {
+        p.transform.rotationDeg = normalizeAngleDeg(p.transform.rotationDeg + 180);
+      }
+      p.transform.flipX = false;
+      p.transform.flipY = false;
+    }
     const flipOptions =
-      settings.rotationMode !== 'locked' && settings.allowMirroring && !metrics.isMirrorSymmetric
+      settings.allowMirroring && !metrics.isMirrorSymmetric
         ? [false, true]
         : [p.transform.flipX];
 
