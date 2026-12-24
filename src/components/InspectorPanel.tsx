@@ -1,3 +1,4 @@
+import { QuantityControl } from './QuantityControl';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -47,7 +48,7 @@ interface InspectorPanelProps {
   onResizePart: (partId: string, width: number, height: number) => void;
   onResizeImportGroup: (importGroupId: string, width: number, height: number) => void;
   onResetPartTransform: (partId: string) => void;
-  onDuplicatePart: (partId: string) => void;
+  onDuplicatePart: (partId: string, count?: number) => void;
   onClearPin: (partId: string) => void;
   onSetPinnedCorner: (partId: string, cornerIndex: number | null) => void;
   onSetPinnedExitCorner: (partId: string, cornerIndex: number | null) => void;
@@ -990,6 +991,8 @@ export function InspectorPanel({
               <Copy className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          <QuantityControl key={selectedPart.id} onAdd={(n) => onDuplicatePart(selectedPart.id, n)} />
 
           {/* Entry corner selector */}
           <div>

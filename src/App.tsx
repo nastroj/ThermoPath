@@ -743,15 +743,15 @@ export default function App() {
   }, []);
 
   const handleDuplicatePart = useCallback(
-    (partId: string) => {
+    (partId: string, count = 1) => {
       const orig = parts.find((p) => p.id === partId);
       if (!orig) return;
       pushHistory(parts);
-      const copy: PartContour = {
+      const copies = Array.from({ length: count }, (_, n): PartContour => ({
         ...orig,
-        id: `${orig.id}_copy_${Date.now()}`,
+        id: `${orig.id}_copy_${Date.now()}_${n}`,
         name: `${orig.name} copy`,
-        order: parts.length,
+        order: parts.length + n,
         locked: false,
         customTravelRoutes: undefined,
         transform: {
@@ -760,9 +760,9 @@ export default function App() {
           y: Math.min(settings.bedHeight - 40, orig.transform.y + 30),
         },
         originalTransform: { ...orig.transform },
-      };
-      setParts((prev) => [...prev, copy]);
-      setSelectedPartId(copy.id);
+      }));
+      setParts((prev) => [...prev, ...copies]);
+      setSelectedPartId(copies[0].id);
     },
     [parts, settings.bedWidth, settings.bedHeight, pushHistory],
   );

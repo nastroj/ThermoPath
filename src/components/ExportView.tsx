@@ -8,6 +8,9 @@ import type {
 } from '../types/cad';
 import { generateDxfExport, generatePltExport, triggerTextDownload } from '../core/exporters';
 
+import { isExportBlocked } from '../core/sheets';
+import { SheetsPanel } from './SheetsPanel';
+
 interface ExportViewProps {
   parts: PartContour[];
   toolpath: ComputedToolpath;
@@ -87,13 +90,7 @@ export function ExportView({
     );
   }
 
-  const exportBlocked =
-    validation.outOfBoundsPartIds.length > 0 ||
-    validation.uncompletedPartWirePassViolations.length > 0 ||
-    validation.overlappingPairs.length > 0 ||
-    validation.bridgeCrossings.length > 0 ||
-    validation.cutPathClearanceIssues.length > 0 ||
-    validation.unroutedTravelCount > 0;
+  const exportBlocked = isExportBlocked(validation);
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto cad-scroll bg-slate-50">
@@ -131,6 +128,8 @@ export function ExportView({
         </div>
 
         {/* Styrodur safety blocker */}
+        {validation.outOfBoundsPartIds.length > 0 && <SheetsPanel parts={parts} settings={settings} />}
+
         {exportBlocked && (
           <div className="flex items-start gap-2.5 p-3.5 bg-red-50 border border-red-200 rounded-md text-xs text-red-800">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
