@@ -129,7 +129,8 @@ export function generatePltExport(
   const UNITS_PER_MM = 40;
   const toUnits = (mm: number) => Math.round(mm * UNITS_PER_MM);
 
-  const cmds: string[] = ['IN;', 'VS10;'];
+  // HPGL VS is in cm/s
+  const cmds: string[] = ['IN;', `VS${Number((settings.feedRateMmPerSec / 10).toFixed(2))};`];
 
   if (settings.includeBedBoundsInExport) {
     const w = toUnits(settings.bedWidth);

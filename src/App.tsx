@@ -28,8 +28,7 @@ import {
   validateLayoutAndToolpath,
 } from './core/optimizer';
 import { runOptimizeAsync } from './core/runOptimizeAsync';
-import { SAMPLE_SETS } from './core/samples';
-import { loadMachineSettings, saveMachineSettings } from './core/storage';
+import { loadJob, loadMachineSettings, saveJob, saveMachineSettings } from './core/storage';
 import { TopBar } from './components/TopBar';
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { SimulationBar } from './components/SimulationBar';
@@ -61,9 +60,7 @@ function cloneParts(parts: PartContour[]): PartContour[] {
 
 export default function App() {
   const [settings, setSettings] = useState<MachineSettings>(() => loadMachineSettings());
-  const [parts, setParts] = useState<PartContour[]>(() =>
-    SAMPLE_SETS[0].buildParts(loadMachineSettings().minCornerAngleDeg),
-  );
+  const [parts, setParts] = useState<PartContour[]>(() => loadJob());
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<AppView>('workspace');
   const [activeTool, setActiveTool] = useState<CanvasTool>('select');
@@ -99,6 +96,11 @@ export default function App() {
     progressDistRef.current = distMm;
     setProgressDistMm(distMm);
   }, []);
+
+  // Autosave the job so a reload does not lose it
+  useEffect(() => {
+    saveJob(parts);
+  }, [parts]);
 
   // Persist settings locally
   useEffect(() => {

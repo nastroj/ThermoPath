@@ -643,6 +643,7 @@ export function segmentCrossesPolygonInterior(
 export function chainOpenPathsIntoContours(
   paths: Point2D[][],
   tolerance = 0.75,
+  onGap?: (gapMm: number) => void,
 ): Point2D[][] {
   const closed: Point2D[][] = [];
   const open: Point2D[][] = [];
@@ -719,6 +720,7 @@ export function chainOpenPathsIntoContours(
       closed.push(chain.slice(0, -1));
     } else if (chain.length >= 3) {
       // Auto-close near-closed shapes if still reasonable
+      onGap?.(dist(chain[0], chain[chain.length - 1]));
       closed.push(chain);
     }
   }

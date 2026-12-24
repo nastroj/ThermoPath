@@ -88,6 +88,8 @@ export function ExportView({
   }
 
   const exportBlocked =
+    validation.outOfBoundsPartIds.length > 0 ||
+    validation.uncompletedPartWirePassViolations.length > 0 ||
     validation.overlappingPairs.length > 0 ||
     validation.bridgeCrossings.length > 0 ||
     validation.cutPathClearanceIssues.length > 0 ||

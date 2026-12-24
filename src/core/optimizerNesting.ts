@@ -311,6 +311,7 @@ function runPackingPass(
   let usedMaxX = lockedItems.reduce((m, o) => Math.max(m, o.bb.maxX), margin);
   let usedMaxY = lockedItems.reduce((m, o) => Math.max(m, o.bb.maxY), margin);
   let unplacedCount = 0;
+  let parkX = settings.bedWidth + 20;
   let rotChanges = 0;
 
   // Compact horizontally without undoing the vertical spread that preserves sheet width.
@@ -562,7 +563,14 @@ function runPackingPass(
       // Fine exact slide-to-contact compaction so parts sit snugly at exact clearanceMm
       compactTowardOrigin(p);
     } else {
+      // Does not fit: park it right of the bed so it is visible and blocks export.
       unplacedCount++;
+      const box = getBoundingBox(getWorldPoints(p));
+      p.transform.x += parkX - box.minX;
+      p.transform.y += margin - box.minY;
+      parkX += box.width + gap;
+      placed.push({ pts: getWorldPoints(p), fastPts: getWorldPoints(p), bb: getBoundingBox(getWorldPoints(p)) });
+      continue;
     }
 
     const finalPts = getWorldPoints(p);

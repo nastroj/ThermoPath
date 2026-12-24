@@ -2,6 +2,7 @@ import {
   DEFAULT_MACHINE_SETTINGS,
   MAX_FEED_RATE_MM_PER_SEC,
   type MachineSettings,
+  type PartContour,
 } from '../types/cad';
 
 const SETTINGS_KEY = 'thermopath_machine_settings_v3';
@@ -88,6 +89,25 @@ export function loadMachineSettings(): MachineSettings {
 export function saveMachineSettings(settings: MachineSettings): void {
   try {
     window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+const JOB_KEY = 'thermopath_job_v1';
+
+export function loadJob(): PartContour[] {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(JOB_KEY) ?? '[]');
+    return Array.isArray(parsed) && parsed.every((p) => p?.localPoints && p?.transform) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveJob(parts: PartContour[]): void {
+  try {
+    window.localStorage.setItem(JOB_KEY, JSON.stringify(parts));
   } catch {
     // Ignore storage quota errors
   }

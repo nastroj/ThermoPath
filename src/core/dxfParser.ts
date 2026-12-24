@@ -370,7 +370,8 @@ export function parseDxfToParts(
     path.map((pt) => ({ x: pt.x * scaleMm, y: pt.y * scaleMm })),
   );
 
-  const chained = chainOpenPathsIntoContours(scaledPaths, 1.0);
+  const gaps: number[] = [];
+  const chained = chainOpenPathsIntoContours(scaledPaths, 1.0, (g) => gaps.push(g));
   const validContours = chained.filter((poly) => Math.abs(signedPolygonArea(poly)) > 1.0);
 
   if (validContours.length === 0) {
@@ -383,6 +384,11 @@ export function parseDxfToParts(
 
   const baseName = fileName.replace(/\.[^.]+$/, '') || 'DXF';
   const warnings: string[] = [];
+  if (gaps.length > 0) {
+    warnings.push(
+      `${gaps.length} open contour(s) were closed with a straight line (largest gap ${Math.max(...gaps).toFixed(1)} mm). Check the drawing before cutting.`,
+    );
+  }
 
   if (combinedBb.width > bedWidth || combinedBb.height > bedHeight) {
     warnings.push(

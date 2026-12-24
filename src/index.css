@@ -121,3 +121,9 @@ input[type="range"].cad-slider::-moz-range-thumb {
   animation: cad-indeterminate 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+
+/* Larger touch targets on phones and tablets */
+@media (pointer: coarse) {
+  input[type='number'], select { min-height: 44px; }
+  input[type='checkbox'] { width: 22px; height: 22px; }
+}
