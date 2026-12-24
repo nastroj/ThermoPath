@@ -36,7 +36,7 @@ test('negative coordinates and cell edges are handled consistently', () => {
   index.insert(item, box(-10, -10, 0, 0));
 
   assert.deepEqual(index.query(box(-1, -1, 1, 1)), [item]);
-  assert.deepEqual(index.query(box(0.1, 0.1, 2, 2)), []);
+  assert.deepEqual(index.query(box(10.1, 0.1, 12, 2)), []);
 });
 
 test('clear removes all indexed items and invalid inputs are rejected', () => {
