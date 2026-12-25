@@ -6,7 +6,7 @@ import { loadJob, loadMachineSettings, saveJob, saveMachineSettings } from '../c
 type Preset = { name: string; kerfWidthMm: number; feedRateMmPerSec: number; clearanceMm: number };
 const KEY = 'thermopath_material_presets_v1';
 const box =
-  'px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded hover:bg-slate-100 transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue-600';
+  'inline-flex items-center justify-center min-h-[40px] sm:min-h-[34px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 hover:text-slate-900 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600';
 
 function loadPresets(): Preset[] {
   try {
@@ -54,34 +54,35 @@ export function ProjectAndPresets({ settings, onApply }: {
     <div className="space-y-2 text-[11px] text-slate-600">
       <span className="font-medium text-slate-700 block">Material presets</span>
       {presets.map((p) => (
-        <div key={p.name} className="flex gap-1.5">
+        <div key={p.name} className="flex items-stretch gap-1.5">
           <button
             type="button"
-            className={`${box} flex-1 text-left tabular-nums`}
+            className={`${box} flex-1 min-w-0 justify-start text-left font-normal leading-snug tabular-nums`}
             onClick={() => onApply({ kerfWidthMm: p.kerfWidthMm, feedRateMmPerSec: p.feedRateMmPerSec, clearanceMm: p.clearanceMm })}
           >
             {p.name}: kerf {p.kerfWidthMm}, {Math.round(p.feedRateMmPerSec * 6)} cm/min, gap {p.clearanceMm}
           </button>
           <button
             type="button"
-            className={`${box} px-2.5 text-slate-500 hover:text-red-700`}
+            className={`${box} w-10 sm:w-[34px] px-0 shrink-0 text-sm text-slate-500 hover:text-red-700 hover:border-red-200 hover:bg-red-50`}
             aria-label={`Delete preset ${p.name}`}
+            title={`Delete preset ${p.name}`}
             onClick={() => store(presets.filter((x) => x.name !== p.name))}
           >
             ×
           </button>
         </div>
       ))}
-      <div className="flex gap-1.5">
+      <div className="flex items-stretch gap-1.5">
         <input
           value={name}
           placeholder="Material name"
-          className="px-2 py-1.5 text-xs bg-white border border-slate-200 rounded flex-1 min-w-0 focus:outline-none focus:ring-1 focus:ring-blue-600"
+          className="min-h-[40px] sm:min-h-[34px] px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md flex-1 min-w-0 focus:outline-none focus:ring-2 focus:ring-blue-600"
           onChange={(e) => setName(e.target.value)}
         />
         <button
           type="button"
-          className={`${box} shrink-0 disabled:opacity-50`}
+          className={`${box} shrink-0 whitespace-nowrap disabled:opacity-50 disabled:hover:bg-white`}
           disabled={!name.trim()}
           onClick={() => {
             const { kerfWidthMm, feedRateMmPerSec, clearanceMm } = settings;
@@ -92,17 +93,17 @@ export function ProjectAndPresets({ settings, onApply }: {
           Save preset
         </button>
       </div>
-      <div className="flex items-center gap-1.5 pt-0.5">
+      <div className="flex items-stretch gap-1.5 pt-0.5">
         <button
           type="button"
-          className={`${box} flex-1 inline-flex items-center justify-center`}
+          className={`${box} flex-1 whitespace-nowrap`}
           onClick={() => triggerTextDownload(JSON.stringify({ settings: loadMachineSettings(), parts: loadJob() }), 'thermopath_project.json', 'application/json')}
         >
           Save project
         </button>
         <button
           type="button"
-          className={`${box} flex-1 inline-flex items-center justify-center min-h-[38px] sm:min-h-0`}
+          className={`${box} flex-1 whitespace-nowrap`}
           onClick={() => fileInputRef.current?.click()}
         >
           Open project

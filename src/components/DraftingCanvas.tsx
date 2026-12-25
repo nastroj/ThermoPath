@@ -2,7 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObje
 import {
   PanelRightClose,
   PanelRightOpen,
-  RotateCw,
 } from 'lucide-react';
 import type {
   CanvasTool,
@@ -52,6 +51,8 @@ interface DraftingCanvasProps {
   zoomActionsRef?: { current: { zoomIn: () => void; zoomOut: () => void; fitBed: () => void } | null };
   onZoomScaleChange?: (scale: number) => void;
   inspectorButtonRef?: RefObject<HTMLButtonElement | null>;
+  autoRotatePortrait?: boolean;
+  onIsPortraitChange?: (isPortrait: boolean) => void;
 }
 
 interface ViewState {
@@ -61,10 +62,11 @@ interface ViewState {
 }
 
 const RULER_SIZE = 26;
+const MIN_ZOOM_SCALE = 0.2;
 
 function pickGridStep(scalePxPerMm: number): { major: number; minor: number } {
   const targetPx = 90;
-  const rawMm = targetPx / Math.max(0.05, scalePxPerMm);
+  const rawMm = targetPx / Math.max(MIN_ZOOM_SCALE, scalePxPerMm);
   const candidates = [5, 10, 20, 25, 50, 100, 200, 250, 500];
   let major = 100;
   for (const c of candidates) {
@@ -120,6 +122,8 @@ export function DraftingCanvas({
   zoomActionsRef,
   onZoomScaleChange,
   inspectorButtonRef,
+  autoRotatePortrait = true,
+  onIsPortraitChange,
 }: DraftingCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -136,12 +140,15 @@ export function DraftingCanvas({
   } | null>(null);
   const [routeFeedback, setRouteFeedback] = useState<string | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
-  const [autoRotatePortrait, setAutoRotatePortrait] = useState(true);
   const hasUserAdjustedViewRef = useRef(false);
   const isPortraitPhone = size.width < 640 && size.height > size.width;
-  const rotatePortraitView = isPortraitPhone && autoRotatePortrait;
+  const rotatePortraitView = Boolean(autoRotatePortrait);
   const viewWidth = rotatePortraitView ? size.height : size.width;
   const viewHeight = rotatePortraitView ? size.width : size.height;
+
+  useEffect(() => {
+    onIsPortraitChange?.(isPortraitPhone);
+  }, [isPortraitPhone, onIsPortraitChange]);
 
   const activePointersRef = useRef<Map<number, Point2D>>(new Map());
   const dragRef = useRef<
@@ -173,7 +180,7 @@ export function DraftingCanvas({
 
   const fitBedToView = useCallback(() => {
     const isNarrow = size.width < 640;
-    const rotated = size.width < 640 && size.height > size.width && autoRotatePortrait;
+    const rotated = Boolean(autoRotatePortrait);
     const virtualWidth = rotated ? size.height : size.width;
     const virtualHeight = rotated ? size.width : size.height;
 
@@ -186,7 +193,7 @@ export function DraftingCanvas({
       const availW = Math.max(80, virtualWidth - RULER_SIZE - padScreenTop - padScreenBottom);
       const availH = Math.max(80, virtualHeight - RULER_SIZE - padSide);
       const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
-      const clampedScale = Math.max(0.05, Math.min(4, scale));
+      const clampedScale = Math.max(MIN_ZOOM_SCALE, Math.min(4, scale));
       const bedPxW = settings.bedWidth * clampedScale;
       const bedPxH = settings.bedHeight * clampedScale;
       const panX = RULER_SIZE + padScreenTop + (availW - bedPxW) * 0.5;
@@ -201,7 +208,7 @@ export function DraftingCanvas({
     const availW = Math.max(80, virtualWidth - RULER_SIZE - padX);
     const availH = Math.max(80, virtualHeight - RULER_SIZE - padTop - padBottom);
     const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
-    const clampedScale = Math.max(0.05, Math.min(4, scale));
+    const clampedScale = Math.max(MIN_ZOOM_SCALE, Math.min(4, scale));
     const bedPxW = settings.bedWidth * clampedScale;
     const bedPxH = settings.bedHeight * clampedScale;
     const panX = RULER_SIZE + (virtualWidth - RULER_SIZE - bedPxW) * 0.5;
@@ -213,6 +220,11 @@ export function DraftingCanvas({
     hasUserAdjustedViewRef.current = false;
     fitBedToView();
   }, [fitBedToView]);
+
+  useEffect(() => {
+    hasUserAdjustedViewRef.current = false;
+    fitBedToView();
+  }, [autoRotatePortrait, fitBedToView]);
 
   // Measure container size synchronously before paint and observe resizes
   useLayoutEffect(() => {
@@ -1285,7 +1297,7 @@ export function DraftingCanvas({
       const [p1, p2] = Array.from(activePointersRef.current.values());
       const curDist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
       const curMid = { x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 };
-      const nextScale = Math.max(0.05, Math.min(8, d.startScale * (curDist / d.startDist)));
+      const nextScale = Math.max(MIN_ZOOM_SCALE, Math.min(8, d.startScale * (curDist / d.startDist)));
       const worldX = (d.startMid.x - d.startPanX) / d.startScale;
       const worldY = (d.startPanY - d.startMid.y) / d.startScale;
       hasUserAdjustedViewRef.current = true;
@@ -1359,7 +1371,7 @@ export function DraftingCanvas({
     const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
     hasUserAdjustedViewRef.current = true;
     setView((prev) => {
-      const nextScale = Math.max(0.05, Math.min(8, prev.scale * factor));
+      const nextScale = Math.max(MIN_ZOOM_SCALE, Math.min(8, prev.scale * factor));
       const worldX = (sx - prev.panX) / prev.scale;
       const worldY = (prev.panY - sy) / prev.scale;
       return {
@@ -1376,7 +1388,7 @@ export function DraftingCanvas({
       const cy = RULER_SIZE + (viewHeight - RULER_SIZE) * 0.5;
       hasUserAdjustedViewRef.current = true;
       setView((prev) => {
-        const nextScale = Math.max(0.05, Math.min(8, prev.scale * multiplier));
+        const nextScale = Math.max(MIN_ZOOM_SCALE, Math.min(8, prev.scale * multiplier));
         const worldX = (cx - prev.panX) / prev.scale;
         const worldY = (prev.panY - cy) / prev.scale;
         return {
@@ -1431,28 +1443,12 @@ export function DraftingCanvas({
         onWheel={handleWheel}
       />
 
-      {/* Top-right inspector toggle & portrait orientation toggle */}
+      {/* Top-right inspector toggle */}
       <div
-        className={`absolute top-8 sm:top-9 ${rotatePortraitView ? 'right-8' : 'right-2.5'} sm:right-3 items-center gap-1.5 select-none ${
+        className={`absolute top-8 sm:top-9 right-2.5 sm:right-3 items-center gap-1.5 select-none ${
           isSidebarOpen ? 'hidden lg:flex' : 'flex'
         }`}
       >
-        {isPortraitPhone && (
-          <button
-            type="button"
-            onClick={() => {
-              hasUserAdjustedViewRef.current = false;
-              setAutoRotatePortrait((prev) => !prev);
-            }}
-            aria-pressed={autoRotatePortrait}
-            aria-label={autoRotatePortrait ? 'Show bed upright (disable 90° portrait rotation)' : 'Rotate bed 90° to fit portrait screen'}
-            title={autoRotatePortrait ? 'View rotated 90° for portrait — tap for upright' : 'Tap to rotate 90° for portrait'}
-            className="inline-flex items-center gap-1 min-h-[40px] px-2.5 py-1.5 text-[11px] font-medium border border-slate-300 bg-white/95 text-slate-700 hover:bg-slate-50 rounded-md shadow-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-          >
-            <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{autoRotatePortrait ? '90°' : '0°'}</span>
-          </button>
-        )}
         <button
           ref={inspectorButtonRef}
           type="button"

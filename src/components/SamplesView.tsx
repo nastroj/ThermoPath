@@ -1,4 +1,4 @@
-import { ArrowRight } from 'lucide-react';
+import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { SAMPLE_SETS } from '../core/samples';
 import { getWorldHoles, getWorldPoints } from '../core/geometry';
 import type { Point2D, SampleSet } from '../types/cad';
@@ -7,6 +7,7 @@ interface SamplesViewProps {
   minCornerAngleDeg: number;
   isOptimizing?: boolean;
   onLoadSample: (sample: SampleSet, autoOptimize: boolean) => void;
+  onBackToWorkspace?: () => void;
 }
 
 function SampleThumbnail({ sample, minCornerAngleDeg }: { sample: SampleSet; minCornerAngleDeg: number }) {
@@ -50,11 +51,26 @@ function SampleThumbnail({ sample, minCornerAngleDeg }: { sample: SampleSet; min
   );
 }
 
-export function SamplesView({ minCornerAngleDeg, isOptimizing = false, onLoadSample }: SamplesViewProps) {
+export function SamplesView({
+  minCornerAngleDeg,
+  isOptimizing = false,
+  onLoadSample,
+  onBackToWorkspace,
+}: SamplesViewProps) {
   return (
     <main className="flex-1 min-h-0 overflow-y-auto cad-scroll bg-slate-50">
       <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-8 pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
         <div className="border-b border-slate-200 pb-5 mb-6 sm:mb-8">
+          {onBackToWorkspace && (
+            <button
+              type="button"
+              onClick={onBackToWorkspace}
+              className="inline-flex items-center gap-1.5 mb-3 h-8 px-2.5 -ml-0.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+              Back to Workspace
+            </button>
+          )}
           <h1 className="text-xl font-semibold tracking-tight text-slate-900">Sample Job Library</h1>
           <p className="text-sm text-slate-500 mt-1">
             Load ready-made foam cutting layouts to test left-strip nesting and corner-to-corner chaining.

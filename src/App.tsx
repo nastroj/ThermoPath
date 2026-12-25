@@ -81,6 +81,38 @@ export default function App() {
     fitBed: () => void;
   } | null>(null);
   const inspectorButtonRef = useRef<HTMLButtonElement>(null);
+  const [autoRotatePortrait, setAutoRotatePortrait] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 && window.innerHeight > window.innerWidth : false,
+  );
+  const [isPortraitCanvas, setIsPortraitCanvas] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 && window.innerHeight > window.innerWidth : false,
+  );
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 || window.innerHeight < 600 : false,
+  );
+  const hasUserManuallyToggledOrientationRef = useRef(false);
+
+  const handleToggleRotatePortrait = useCallback(() => {
+    hasUserManuallyToggledOrientationRef.current = true;
+    setAutoRotatePortrait((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    const handleResize = () => {
+      const isNarrowMobile = window.innerWidth < 640 && window.innerHeight > window.innerWidth;
+      const isMobile = window.innerWidth < 1024 || window.innerHeight < 600;
+      setIsMobileViewport(isMobile);
+      if (!hasUserManuallyToggledOrientationRef.current) {
+        setAutoRotatePortrait(isNarrowMobile);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('orientationchange', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('orientationchange', handleResize);
+    };
+  }, []);
 
   // Undo / Redo stacks
   const [undoStack, setUndoStack] = useState<PartContour[][]>([]);
@@ -89,7 +121,7 @@ export default function App() {
   // Simulation playback state
   const [isPlaying, setIsPlaying] = useState(false);
   const [progressDistMm, setProgressDistMm] = useState(0);
-  const [speedMultiplier, setSpeedMultiplier] = useState(4);
+  const [speedMultiplier, setSpeedMultiplier] = useState(8);
   const lastFrameRef = useRef<number | null>(null);
   const progressDistRef = useRef(0);
 
@@ -904,6 +936,9 @@ export default function App() {
         onToggleLock={handleToggleLock}
         onDeletePart={handleDeletePart}
         onQuickExport={() => setActiveView('export')}
+        showPortraitRotate={isMobileViewport || isPortraitCanvas}
+        autoRotatePortrait={autoRotatePortrait}
+        onToggleRotatePortrait={handleToggleRotatePortrait}
       />
 
       {activeView === 'workspace' && (
@@ -941,6 +976,8 @@ export default function App() {
               zoomActionsRef={canvasZoomActionsRef}
               onZoomScaleChange={setCanvasZoomScale}
               inspectorButtonRef={inspectorButtonRef}
+              autoRotatePortrait={autoRotatePortrait}
+              onIsPortraitChange={setIsPortraitCanvas}
             />
             <SimulationBar
               toolpath={toolpath}
@@ -1008,6 +1045,7 @@ export default function App() {
           minCornerAngleDeg={settings.minCornerAngleDeg}
           isOptimizing={optimizingJob !== null}
           onLoadSample={handleLoadSample}
+          onBackToWorkspace={() => setActiveView('workspace')}
         />
       )}
 

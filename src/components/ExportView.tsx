@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, Copy, Download } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, Copy, Download } from 'lucide-react';
 import type {
   ComputedToolpath,
   MachineSettings,
@@ -157,6 +157,14 @@ export function ExportView({
         {/* Heading row */}
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
           <div>
+            <button
+              type="button"
+              onClick={onBackToWorkspace}
+              className="inline-flex items-center gap-1.5 mb-3 h-8 px-2.5 -ml-0.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+              Back to Workspace
+            </button>
             <h1 className="text-xl font-semibold tracking-tight text-slate-900">
               Export Continuous Toolpath
             </h1>
