@@ -139,6 +139,16 @@ function getPlayPauseButton(): HTMLButtonElement {
   return btn;
 }
 
+async function waitForSampleLibrary() {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (Array.from(container.querySelectorAll('button')).some((btn) => btn.textContent?.trim() === 'Load raw')) return;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  }
+  assert.fail('Sample library did not load');
+}
+
 describe('App simulation reset on loading samples and files', () => {
   beforeEach(() => {
     rafCallbacks.clear();
@@ -164,6 +174,7 @@ describe('App simulation reset on loading samples and files', () => {
     act(() => {
       (container.querySelector('button[aria-label="Sample job library"]') as HTMLButtonElement).click();
     });
+    await waitForSampleLibrary();
     const initialLoadButtons = Array.from(container.querySelectorAll('button')).filter(
       (btn) => btn.textContent?.trim() === 'Load raw',
     ) as HTMLButtonElement[];
@@ -194,6 +205,7 @@ describe('App simulation reset on loading samples and files', () => {
       samplesBtn.click();
     });
     assert.equal(rafCallbacks.size, 0, 'RAF playback loop should stop when leaving workspace');
+    await waitForSampleLibrary();
 
     // 3. Load a different sample with "Load raw"
     const loadRawButtons = Array.from(container.querySelectorAll('button')).filter(
@@ -221,6 +233,7 @@ describe('App simulation reset on loading samples and files', () => {
     act(() => {
       (container.querySelector('button[aria-label="Sample job library"]') as HTMLButtonElement).click();
     });
+    await waitForSampleLibrary();
     const optimizeButtons = Array.from(container.querySelectorAll('button')).filter(
       (btn) => btn.textContent?.trim() === 'Optimize',
     ) as HTMLButtonElement[];
@@ -259,8 +272,13 @@ describe('App simulation reset on loading samples and files', () => {
     });
     await act(async () => {
       fileInput.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
-      await new Promise((resolve) => setTimeout(resolve, 20));
     });
+    // Import parsers load on demand. Wait for the resulting UI update.
+    for (let attempt = 0; attempt < 100 && getPlayPauseButton().getAttribute('aria-label') !== 'Play simulation'; attempt++) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    }
 
     assert.equal(getPlayPauseButton().getAttribute('aria-label'), 'Play simulation');
     assert.equal(Number(getSlider().value), 0, 'Simulation slider must reset to 0 after file import');

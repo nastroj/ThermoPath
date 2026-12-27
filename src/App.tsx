@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_LAYERS,
   type AppView,
@@ -20,8 +20,6 @@ import {
   pointToSegmentDist,
   samplePointAtDistance,
 } from './core/geometry';
-import { parseSvgToParts } from './core/svgParser';
-import { parseDxfToParts } from './core/dxfParser';
 import { findImportPlacement } from './core/placement';
 import {
   computeToolpath,
@@ -33,9 +31,10 @@ import { TopBar } from './components/TopBar';
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { SimulationBar } from './components/SimulationBar';
 import { InspectorPanel } from './components/InspectorPanel';
-import { ExportView } from './components/ExportView';
-import { SamplesView } from './components/SamplesView';
 import { OptimizeProgressModal } from './components/OptimizeProgressModal';
+
+const ExportView = lazy(() => import('./components/ExportView').then((module) => ({ default: module.ExportView })));
+const SamplesView = lazy(() => import('./components/SamplesView').then((module) => ({ default: module.SamplesView })));
 
 const MAX_HISTORY = 30;
 
@@ -150,9 +149,15 @@ export default function App() {
     setActiveView(nextView);
   }, []);
 
-  // Autosave the job so a reload does not lose it
+  // Coalesce rapid edits, while still saving the latest job when leaving.
   useEffect(() => {
-    saveJob(parts);
+    const save = () => saveJob(parts);
+    const timer = window.setTimeout(save, 250);
+    window.addEventListener('pagehide', save);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pagehide', save);
+    };
   }, [parts]);
 
   // Persist settings locally
@@ -240,10 +245,20 @@ export default function App() {
     );
     let kind: SegmentKind | null = null;
     if (toolpath.segments.length > 0) {
-      const seg =
-        toolpath.segments.find(
-          (s) => progressDistMm >= s.startDistMm && progressDistMm <= s.endDistMm + 0.01,
-        ) ?? toolpath.segments[toolpath.segments.length - 1];
+      // Segments are emitted in cumulative distance order. Find the first
+      // matching segment without scanning the entire path on every frame.
+      const segments = toolpath.segments;
+      let lo = 0;
+      let hi = segments.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (segments[mid].endDistMm + 0.01 < progressDistMm) lo = mid + 1;
+        else hi = mid;
+      }
+      const candidate = segments[lo];
+      const seg = candidate && progressDistMm >= candidate.startDistMm
+        ? candidate
+        : segments[segments.length - 1];
       kind = seg.kind;
     }
     return { point: sample.point, kind };
@@ -282,6 +297,7 @@ export default function App() {
           const ext = file.name.toLowerCase().split('.').pop() ?? '';
           let res;
           if (ext === 'svg') {
+            const { parseSvgToParts } = await import('./core/svgParser');
             res = parseSvgToParts(
               text,
               file.name,
@@ -292,6 +308,7 @@ export default function App() {
               settings.bedHeight,
             );
           } else if (ext === 'dxf') {
+            const { parseDxfToParts } = await import('./core/dxfParser');
             res = parseDxfToParts(
               text,
               file.name,
@@ -1054,6 +1071,7 @@ export default function App() {
         </main>
       )}
 
+      <Suspense fallback={<div role="status" className="p-4">Loading view…</div>}>
       {activeView === 'export' && (
         <ExportView
           parts={parts}
@@ -1073,6 +1091,7 @@ export default function App() {
           onBackToWorkspace={() => setActiveView('workspace')}
         />
       )}
+      </Suspense>
 
       <OptimizeProgressModal
         open={optimizingJob !== null}

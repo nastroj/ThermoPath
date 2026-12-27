@@ -1,5 +1,4 @@
 import type { MachineSettings, OptimizationSummary, PartContour } from '../types/cad';
-import { autoOptimizeParts } from './optimizer';
 import type { OptimizeWorkerRequest, OptimizeWorkerResponse } from './optimizer.worker';
 
 export type OptimizeResult = {
@@ -34,8 +33,9 @@ function runOnMainThreadDeferred(
 ): Promise<OptimizeResult> {
   return new Promise((resolve, reject) => {
     const schedule = () => {
-      setTimeout(() => {
+      setTimeout(async () => {
         try {
+          const { autoOptimizeParts } = await import('./optimizer');
           resolve(autoOptimizeParts(parts, settings));
         } catch (err) {
           reject(err instanceof Error ? err : new Error('Optimization failed.'));

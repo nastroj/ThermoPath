@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   PanelRightClose,
   PanelRightOpen,
@@ -145,6 +145,32 @@ export function DraftingCanvas({
   const rotatePortraitView = Boolean(autoRotatePortrait);
   const viewWidth = rotatePortraitView ? size.height : size.width;
   const viewHeight = rotatePortraitView ? size.width : size.height;
+
+  // Playback and pointer movement redraw the canvas frequently. Reuse world
+  // geometry until the parts change, independently of the current view.
+  const partGeometry = useMemo(() => new Map(parts.map((part) => {
+    const points = getWorldPoints(part);
+    return [part, {
+      points,
+      holes: getWorldHoles(part),
+      bounds: getBoundingBox(points),
+      corners: getCandidateCorners(part),
+    }] as const;
+  })), [parts]);
+  const sortedParts = useMemo(() => [...parts].sort((a, b) => a.order - b.order), [parts]);
+  const drawingIndexes = useMemo(() => {
+    const overlap = new Set<string>();
+    for (const pair of validation.overlappingPairs) {
+      overlap.add(pair.partAId);
+      overlap.add(pair.partBId);
+    }
+    return {
+      overlap,
+      outOfBounds: new Set(validation.outOfBoundsPartIds),
+      crossings: new Set(validation.bridgeCrossings.map((c) => c.segmentIndex)),
+      reports: new Map(toolpath.partReports.map((r) => [r.partId, r])),
+    };
+  }, [validation, toolpath.partReports]);
 
   useEffect(() => {
     onIsPortraitChange?.(isPortraitPhone);
@@ -336,12 +362,11 @@ export function DraftingCanvas({
 
   const getRotateHandleScreen = useCallback(
     (part: PartContour): Point2D => {
-      const wPts = getWorldPoints(part);
-      const bb = getBoundingBox(wPts);
+      const bb = partGeometry.get(part)!.bounds;
       const topMid = mmToScreen({ x: (bb.minX + bb.maxX) * 0.5, y: bb.maxY });
       return { x: topMid.x, y: topMid.y - 26 };
     },
-    [mmToScreen],
+    [mmToScreen, partGeometry],
   );
 
   // Main High-DPI Canvas Render Loop
@@ -349,8 +374,10 @@ export function DraftingCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.floor(size.width * dpr);
-    canvas.height = Math.floor(size.height * dpr);
+    const width = Math.floor(size.width * dpr);
+    const height = Math.floor(size.height * dpr);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -429,7 +456,7 @@ export function DraftingCanvas({
     if (parts.length > 0) {
       let maxPartX = 0;
       for (const p of parts) {
-        const bb = getBoundingBox(getWorldPoints(p));
+        const bb = partGeometry.get(p)!.bounds;
         if (bb.maxX > maxPartX) maxPartX = bb.maxX;
       }
       const cutLineX = Math.min(
@@ -498,14 +525,7 @@ export function DraftingCanvas({
     }
     ctx.restore();
 
-    const oobSet = new Set(validation.outOfBoundsPartIds);
-    const overlapSet = new Set<string>();
-    for (const pair of validation.overlappingPairs) {
-      overlapSet.add(pair.partAId);
-      overlapSet.add(pair.partBId);
-    }
-    const crossingSegSet = new Set(validation.bridgeCrossings.map((c) => c.segmentIndex));
-    const reportByPart = new Map(toolpath.partReports.map((r) => [r.partId, r]));
+    const { outOfBounds: oobSet, overlap: overlapSet, crossings: crossingSegSet, reports: reportByPart } = drawingIndexes;
 
     // 3. Original unoptimized ghost outlines
     if (layers.ghostOriginal) {
@@ -534,11 +554,10 @@ export function DraftingCanvas({
 
     // 4. Parts geometry (with hollow inner holes via evenodd fill)
     if (layers.parts) {
-      const sortedParts = [...parts].sort((a, b) => a.order - b.order);
       for (const part of sortedParts) {
-        const wPts = getWorldPoints(part);
+        const { points: wPts, holes } = partGeometry.get(part)!;
         const sPts = wPts.map(mmToScreen);
-        const sHoles = getWorldHoles(part).map((h) => h.map(mmToScreen));
+        const sHoles = holes.map((h) => h.map(mmToScreen));
         const isSelected = part.id === selectedPartId;
         const hasError = oobSet.has(part.id) || overlapSet.has(part.id);
 
@@ -692,9 +711,8 @@ export function DraftingCanvas({
     // 6. Sharp corner markers & active entry/exit vertices
     if (layers.corners) {
       for (const part of parts) {
-        const wPts = getWorldPoints(part);
+        const { points: wPts, corners: candidates } = partGeometry.get(part)!;
         const report = reportByPart.get(part.id);
-        const candidates = getCandidateCorners(part);
 
         // Draw subtle candidate corner dots when Corner tool is active or part is selected
         if (activeTool === 'corner' || part.id === selectedPartId) {
@@ -905,7 +923,6 @@ export function DraftingCanvas({
 
     // 7. Sequence index labels on parts
     if (layers.labels) {
-      const sortedParts = [...parts].sort((a, b) => a.order - b.order);
       for (const part of sortedParts) {
         const sp = mmToScreen({ x: part.transform.x, y: part.transform.y });
         ctx.save();
@@ -939,8 +956,7 @@ export function DraftingCanvas({
     if (selectedPartId && activeTool === 'select') {
       const sel = parts.find((p) => p.id === selectedPartId);
       if (sel) {
-        const wPts = getWorldPoints(sel);
-        const bb = getBoundingBox(wPts);
+        const bb = partGeometry.get(sel)!.bounds;
         const tl = mmToScreen({ x: bb.minX, y: bb.maxY });
         const br = mmToScreen({ x: bb.maxX, y: bb.minY });
         const handle = getRotateHandleScreen(sel);
@@ -1137,6 +1153,9 @@ export function DraftingCanvas({
     rotatePortraitView,
     viewWidth,
     viewHeight,
+    partGeometry,
+    sortedParts,
+    drawingIndexes,
   ]);
 
   const findNearestCornerHit = (sx: number, sy: number, hitRadius = 15) => {
@@ -1149,8 +1168,8 @@ export function DraftingCanvas({
       d: number;
     } | null = null;
     for (const part of parts) {
-      const wPts = getWorldPoints(part);
-      const candidateByIndex = new Map(getCandidateCorners(part).map((corner) => [corner.index, corner]));
+      const { points: wPts, corners } = partGeometry.get(part)!;
+      const candidateByIndex = new Map(corners.map((corner) => [corner.index, corner]));
       for (let cornerIndex = 0; cornerIndex < wPts.length; cornerIndex++) {
         const corner = candidateByIndex.get(cornerIndex);
         const sp = mmToScreen(wPts[cornerIndex]);
@@ -1251,10 +1270,10 @@ export function DraftingCanvas({
     }
 
     // Hit-test parts in reverse order (topmost)
-    const revParts = [...parts].sort((a, b) => b.order - a.order);
     let hitPart: PartContour | null = null;
-    for (const part of revParts) {
-      if (isPointInPolygon(mm, getWorldPoints(part))) {
+    for (let i = sortedParts.length - 1; i >= 0; i--) {
+      const part = sortedParts[i];
+      if (isPointInPolygon(mm, partGeometry.get(part)!.points)) {
         hitPart = part;
         break;
       }

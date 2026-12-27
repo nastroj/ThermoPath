@@ -351,24 +351,37 @@ export function transformDirection(v: Point2D, t: PartTransform): Point2D {
   });
 }
 
+function transformPoints(points: Point2D[], t: PartTransform): Point2D[] {
+  const rad = t.rotationDeg * DEG_TO_RAD;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const sx = t.flipX ? -1 : 1;
+  const sy = t.flipY ? -1 : 1;
+  return points.map((p) => {
+    const x = p.x * sx;
+    const y = p.y * sy;
+    return { x: t.x + x * cos - y * sin, y: t.y + x * sin + y * cos };
+  });
+}
+
 export function getWorldPoints(part: PartContour, overrideTransform?: PartTransform): Point2D[] {
   const t = overrideTransform ?? part.transform;
-  return part.localPoints.map((p) => transformPoint(p, t));
+  return transformPoints(part.localPoints, t);
 }
 
 export function getOriginalWorldPoints(part: PartContour): Point2D[] {
-  return part.localPoints.map((p) => transformPoint(p, part.originalTransform));
+  return transformPoints(part.localPoints, part.originalTransform);
 }
 
 export function getWorldHoles(part: PartContour, overrideTransform?: PartTransform): Point2D[][] {
   if (!part.localHoles || part.localHoles.length === 0) return [];
   const t = overrideTransform ?? part.transform;
-  return part.localHoles.map((hole) => hole.map((p) => transformPoint(p, t)));
+  return part.localHoles.map((hole) => transformPoints(hole, t));
 }
 
 export function getOriginalWorldHoles(part: PartContour): Point2D[][] {
   if (!part.localHoles || part.localHoles.length === 0) return [];
-  return part.localHoles.map((hole) => hole.map((p) => transformPoint(p, part.originalTransform)));
+  return part.localHoles.map((hole) => transformPoints(hole, part.originalTransform));
 }
 
 /**
