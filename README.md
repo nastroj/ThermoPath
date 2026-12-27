@@ -75,6 +75,13 @@ GitHub Actions runs the type-check, focused placement tests, and production
 build for pushes and pull requests. See [CONTRIBUTING.md](./CONTRIBUTING.md)
 for the local workflow.
 
+## GitHub Pages
+
+In **Settings → Pages → Build and deployment**, set **Source** to
+**GitHub Actions**. The deploy workflow builds `dist/` and publishes it to
+Pages on pushes to `main` or `master`. It can also be run manually from the
+Actions tab.
+
 ## License
 
 No license has been selected for this repository yet.

@@ -29,6 +29,16 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Check Pages publishing source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source_type=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.build_type')
+          if [ "$source_type" != workflow ]; then
+            echo "Set Settings > Pages > Build and deployment > Source to GitHub Actions."
+            exit 1
+          fi
+
       - name: Install dependencies
         run: npm ci || npm install
 
@@ -59,3 +69,18 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verify published entry point
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          for attempt in {1..12}; do
+            html=$(curl -fsSL --max-time 15 "${PAGE_URL%/}/?deploy=${GITHUB_RUN_ID}-${attempt}" || true)
+            if printf '%s' "$html" | grep -Eq 'src="\./assets/[^" ]+\.js"'; then
+              echo "Published page references the compiled JavaScript."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "The published page does not reference the compiled JavaScript."
+          exit 1
