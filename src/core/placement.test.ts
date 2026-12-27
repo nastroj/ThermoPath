@@ -50,3 +50,14 @@ test('falls back to a free bed position when the preferred position is out of bo
   assert.ok(placedBounds.maxX <= 100.1);
   assert.ok(placedBounds.maxY <= 100.1);
 });
+
+test('prefers the highest available position without increasing the rightmost extent', () => {
+  const part = rectangle('new', 0, 0);
+  const obstacle = rectangle('existing', 0, 0, 20, 20);
+  assert.deepEqual(findImportPlacement([part], [obstacle], 100, 100, 2), { x: 0, y: 22 });
+});
+
+test('returns null when the group cannot fit in the bed', () => {
+  const part = rectangle('oversized', 0, 0, 120, 10);
+  assert.equal(findImportPlacement([part], [], 100, 100, 2), null);
+});

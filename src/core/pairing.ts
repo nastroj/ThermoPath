@@ -70,7 +70,9 @@ export function packAsPairs(parts: PartContour[], settings: MachineSettings): Pa
   const groups = new Map<string, PartContour[]>();
   for (const p of parts.filter((q) => !q.locked).sort((a, b) => a.id.localeCompare(b.id))) {
     const key = JSON.stringify([p.localPoints.map((v) => [Math.round(v.x), Math.round(v.y)]), p.transform.flipX, p.transform.flipY]);
-    groups.set(key, [...(groups.get(key) ?? []), p]);
+    const group = groups.get(key);
+    if (group) group.push(p);
+    else groups.set(key, [p]);
   }
   const members = new Map<string, { part: PartContour; offset: Point2D; deg: number }[]>();
   const units: PartContour[] = [];

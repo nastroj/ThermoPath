@@ -133,39 +133,28 @@ export function findImportPlacement(
   const validYs = Array.from(ySet);
   if (validXs.length === 0 || validYs.length === 0) return null;
 
-  const existingMaxX = Math.max(0, ...obstacleBounds.map((bounds) => bounds.maxX));
-  const existingMaxY = Math.max(0, ...obstacleBounds.map((bounds) => bounds.maxY));
-  const candidates: Array<{
-    x: number;
-    y: number;
-    rightmost: number;
-    topmost: number;
-  }> = [];
-
-  for (let xi = 0; xi < validXs.length; xi++) {
-    const x = validXs[xi];
-    const rightmost = Math.max(existingMaxX, groupBounds.maxX + x);
-    for (let yi = 0; yi < validYs.length; yi++) {
-      const y = validYs[yi];
-      candidates.push({
-        x,
-        y,
-        rightmost,
-        topmost: Math.max(existingMaxY, groupBounds.maxY + y),
-      });
-    }
+  let existingMaxX = 0;
+  let existingMaxY = 0;
+  for (const bounds of obstacleBounds) {
+    existingMaxX = Math.max(existingMaxX, bounds.maxX);
+    existingMaxY = Math.max(existingMaxY, bounds.maxY);
   }
+  const xs = validXs.map((x) => ({ x, rightmost: Math.max(existingMaxX, groupBounds.maxX + x) }));
+  const ys = validYs.map((y) => ({ y, topmost: Math.max(existingMaxY, groupBounds.maxY + y) }));
+  xs.sort((a, b) => a.rightmost - b.rightmost || a.x - b.x);
+  ys.sort((a, b) => b.topmost - a.topmost || a.y - b.y);
 
-  candidates.sort((a, b) =>
-    a.rightmost - b.rightmost ||
-    b.topmost - a.topmost ||
-    a.y - b.y ||
-    a.x - b.x,
-  );
-
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i];
-    if (canPlaceAt(candidate)) return { x: candidate.x, y: candidate.y };
+  // Visit the same priority order without materializing the Cartesian product.
+  for (let start = 0; start < xs.length;) {
+    let end = start + 1;
+    while (end < xs.length && xs[end].rightmost === xs[start].rightmost) end++;
+    for (const { y } of ys) {
+      for (let i = start; i < end; i++) {
+        const x = xs[i].x;
+        if (canPlaceAt({ x, y })) return { x, y };
+      }
+    }
+    start = end;
   }
 
   return null;

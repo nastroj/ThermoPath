@@ -117,8 +117,11 @@ export function optimizeSequenceOrderWithToolpath(
 
   const maxYById = new Map<string, number>();
   const minXById = new Map<string, number>();
+  const geometryById = new Map<string, { points: Point2D[]; holes: Point2D[][] }>();
   for (const p of parts) {
-    const bb = getBoundingBox(getWorldPoints(p));
+    const points = getWorldPoints(p);
+    geometryById.set(p.id, { points, holes: getWorldHoles(p) });
+    const bb = getBoundingBox(points);
     maxYById.set(p.id, bb.maxY);
     minXById.set(p.id, bb.minX);
   }
@@ -140,8 +143,7 @@ export function optimizeSequenceOrderWithToolpath(
   const anchor = getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight);
   const ordered: PartContour[] = [];
   const getEntryPoint = (part: PartContour, from: Point2D) => {
-    const worldPoints = getWorldPoints(part);
-    const holes = getWorldHoles(part);
+    const { points: worldPoints, holes } = geometryById.get(part.id)!;
     if (holes.length === 1) {
       const result = chooseBestHoleFirstEntry(
         part,
@@ -169,6 +171,7 @@ export function optimizeSequenceOrderWithToolpath(
     const minFrontierY = maxRemY - TOP_FINISH_TOLERANCE_MM;
     let bestIdx = 0;
     let bestScore = Infinity;
+    let bestEntry: Point2D | undefined;
     for (let i = 0; i < remaining.length; i++) {
       const my = maxYById.get(remaining[i].id) ?? -Infinity;
       if (my < minFrontierY) break;
@@ -177,11 +180,12 @@ export function optimizeSequenceOrderWithToolpath(
       if (d < bestScore) {
         bestScore = d;
         bestIdx = i;
+        bestEntry = entryPt;
       }
     }
     const next = remaining.splice(bestIdx, 1)[0];
     ordered.push(next);
-    currentPt = getEntryPoint(next, currentPt);
+    currentPt = bestEntry ?? getEntryPoint(next, currentPt);
   }
 
   const scoreOrderFast = (seq: PartContour[]) => {

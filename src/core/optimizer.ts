@@ -22,8 +22,8 @@ function scoreOptimizedLayout(
   parts: PartContour[],
   tp: ComputedToolpath,
   settings: MachineSettings,
+  val = validateLayoutAndToolpath(parts, tp, settings),
 ): number {
-  const val = validateLayoutAndToolpath(parts, tp, settings);
   const usedMaxX = parts.reduce(
     (maxX, p) => Math.max(maxX, getBoundingBox(getWorldPoints(p)).maxX),
     0,
@@ -237,7 +237,7 @@ export function autoOptimizeParts(
     const candidateTp = computeToolpath(candidate, settings);
     const next = validateLayoutAndToolpath(candidate, candidateTp, settings);
     const current = validateLayoutAndToolpath(bestResult.parts, bestResult.tp, settings);
-    const candidateScore = scoreOptimizedLayout(candidate, candidateTp, settings);
+    const candidateScore = scoreOptimizedLayout(candidate, candidateTp, settings, next);
     const fewerOut = next.outOfBoundsPartIds.length < current.outOfBoundsPartIds.length;
     if (
       (fewerOut || candidateScore + 1 < bestResult.score) &&
