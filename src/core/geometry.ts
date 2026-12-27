@@ -90,41 +90,47 @@ export function getPolygonCentroid(pts: Point2D[]): Point2D {
   return { x: cxAcc * inv3A, y: cyAcc * inv3A };
 }
 
+const localCogCache = new WeakMap<PartContour['localPoints'], Point2D>();
+
 /** Center of Gravity of a part in world coordinates (subtracting any inner cutout holes) */
 export function getPartCenterOfGravity(
   part: PartContour,
   overrideTransform?: PartTransform,
 ): Point2D {
-  const outer = getWorldPoints(part, overrideTransform);
-  const outerArea = Math.abs(signedPolygonArea(outer));
-  const outerCenter = getPolygonCentroid(outer);
+  let localCog = localCogCache.get(part.localPoints);
+  if (!localCog) {
+    const outer = part.localPoints;
+    const outerArea = Math.abs(signedPolygonArea(outer));
+    const outerCenter = getPolygonCentroid(outer);
 
-  const holes = getWorldHoles(part, overrideTransform);
-  if (holes.length === 0 || outerArea < 1e-6) {
-    return outerCenter;
+    if (!part.localHoles || part.localHoles.length === 0 || outerArea < 1e-6) {
+      localCog = outerCenter;
+    } else {
+      let netArea = outerArea;
+      let momentX = outerArea * outerCenter.x;
+      let momentY = outerArea * outerCenter.y;
+
+      for (const hole of part.localHoles) {
+        const hArea = Math.abs(signedPolygonArea(hole));
+        if (hArea < 1e-6) continue;
+        const hCenter = getPolygonCentroid(hole);
+        netArea -= hArea;
+        momentX -= hArea * hCenter.x;
+        momentY -= hArea * hCenter.y;
+      }
+
+      localCog =
+        netArea <= 1e-6
+          ? outerCenter
+          : {
+              x: momentX / netArea,
+              y: momentY / netArea,
+            };
+    }
+    localCogCache.set(part.localPoints, localCog);
   }
 
-  let netArea = outerArea;
-  let momentX = outerArea * outerCenter.x;
-  let momentY = outerArea * outerCenter.y;
-
-  for (const hole of holes) {
-    const hArea = Math.abs(signedPolygonArea(hole));
-    if (hArea < 1e-6) continue;
-    const hCenter = getPolygonCentroid(hole);
-    netArea -= hArea;
-    momentX -= hArea * hCenter.x;
-    momentY -= hArea * hCenter.y;
-  }
-
-  if (netArea <= 1e-6) {
-    return outerCenter;
-  }
-
-  return {
-    x: momentX / netArea,
-    y: momentY / netArea,
-  };
+  return transformPoint(localCog, overrideTransform ?? part.transform);
 }
 
 export function polygonPerimeter(pts: Point2D[]): number {
@@ -236,6 +242,34 @@ export function offsetClosedContour(
   } catch {
     return { points: pts.map((p) => ({ x: p.x, y: p.y })), vertexIndexMap: identityMap };
   }
+}
+
+const localOffsetContourCache = new WeakMap<
+  Point2D[],
+  Map<string, { points: Point2D[]; vertexIndexMap: number[] }>
+>();
+
+/** Memoized offsetClosedContour keyed by immutable local point-array reference and offset distance */
+export function getCachedOffsetClosedContour(
+  pts: Point2D[],
+  outwardOffsetMm: number,
+  miterLimitFactor = 2.2,
+): { points: Point2D[]; vertexIndexMap: number[] } {
+  if (pts.length < 3 || Math.abs(outwardOffsetMm) < 1e-6) {
+    return { points: pts, vertexIndexMap: pts.map((_, idx) => idx) };
+  }
+  let byOffset = localOffsetContourCache.get(pts);
+  if (!byOffset) {
+    byOffset = new Map();
+    localOffsetContourCache.set(pts, byOffset);
+  }
+  const key = `${Math.round(outwardOffsetMm * 10000)}:${Math.round(miterLimitFactor * 100)}`;
+  let hit = byOffset.get(key);
+  if (!hit) {
+    hit = offsetClosedContour(pts, outwardOffsetMm, miterLimitFactor);
+    byOffset.set(key, hit);
+  }
+  return hit;
 }
 
 /** Deduplicate near-coincident vertices and remove almost collinear mid-points along straight edges */
@@ -472,6 +506,127 @@ export function getCandidateCorners(part: PartContour): CornerInfo[] {
   });
 }
 
+/**
+ * Returns true if rotating `part` to `(rotationDeg, flipX)` places at least one
+ * detected sharp corner within `toleranceMm` of the part's highest Y coordinate,
+ * allowing gravity-safe top-edge-last wire entry/exit on a corner instead of a curve.
+ */
+export function hasTopSharpCornerAtAngle(
+  part: PartContour,
+  rotationDeg: number,
+  flipX = false,
+  toleranceMm = 1.5,
+): boolean {
+  if (part.corners.length === 0 || part.localPoints.length === 0) return false;
+  const rad = rotationDeg * DEG_TO_RAD;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const sx = flipX ? -1 : 1;
+  let maxY = -Infinity;
+  for (let i = 0; i < part.localPoints.length; i++) {
+    const p = part.localPoints[i];
+    const ry = p.x * sx * sin + p.y * cos;
+    if (ry > maxY) maxY = ry;
+  }
+  const threshold = maxY - toleranceMm;
+  for (let i = 0; i < part.corners.length; i++) {
+    const c = part.corners[i];
+    if (!c.isSharp) continue;
+    const p = part.localPoints[c.index];
+    if (!p) continue;
+    const ry = p.x * sx * sin + p.y * cos;
+    if (ry >= threshold) return true;
+  }
+  return false;
+}
+
+/**
+ * Computes rotation angles that place a sharp convex-hull corner at the exact top (maxY)
+ * of `part` so the hot wire enters and exits on a corner instead of a smooth rounded edge.
+ * Returns orthogonal angles (`0, 90, 180, 270`) that already qualify plus exact convex-hull
+ * supporting-normal bisector angles for asymmetric/slanted shapes.
+ */
+export function getSharpCornerTopAngles(
+  part: PartContour,
+  flipX = false,
+  toleranceMm = 1.5,
+): { ortho: number[]; exact: number[] } {
+  if (part.corners.length === 0 || part.localPoints.length < 3) {
+    return { ortho: [], exact: [] };
+  }
+  const sharpSet = new Set<number>();
+  for (const c of part.corners) {
+    if (c.isSharp) sharpSet.add(c.index);
+  }
+  if (sharpSet.size === 0) return { ortho: [], exact: [] };
+
+  const ortho: number[] = [];
+  for (const deg of [0, 90, 180, 270]) {
+    if (hasTopSharpCornerAtAngle(part, deg, flipX, toleranceMm)) {
+      ortho.push(deg);
+    }
+  }
+
+  // Transform vertices with flipX only to compute the exact convex hull
+  const sx = flipX ? -1 : 1;
+  const indexed = part.localPoints
+    .map((p, i) => ({ x: p.x * sx, y: p.y, i }))
+    .sort((a, b) => a.x - b.x || a.y - b.y);
+  const cross = (
+    o: { x: number; y: number },
+    a: { x: number; y: number },
+    b: { x: number; y: number },
+  ) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+
+  const lower: typeof indexed = [];
+  for (const p of indexed) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 1e-6) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: typeof indexed = [];
+  for (let k = indexed.length - 1; k >= 0; k--) {
+    const p = indexed[k];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 1e-6) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  const hull = lower.concat(upper);
+  const hLen = hull.length;
+  const exact: number[] = [];
+
+  for (let h = 0; h < hLen; h++) {
+    const cur = hull[h];
+    if (!sharpSet.has(cur.i)) continue;
+    const prev = hull[(h - 1 + hLen) % hLen];
+    const next = hull[(h + 1) % hLen];
+    const e1x = cur.x - prev.x;
+    const e1y = cur.y - prev.y;
+    const e2x = next.x - cur.x;
+    const e2y = next.y - cur.y;
+    const l1 = Math.hypot(e1x, e1y);
+    const l2 = Math.hypot(e2x, e2y);
+    if (l1 < 1e-6 || l2 < 1e-6) continue;
+    const n1x = e1y / l1;
+    const n1y = -e1x / l1;
+    const n2x = e2y / l2;
+    const n2y = -e2x / l2;
+    const mx = n1x + n2x;
+    const my = n1y + n2y;
+    if (Math.hypot(mx, my) < 1e-6) continue;
+    const deg = normalizeAngleDeg(90 - (Math.atan2(my, mx) * 180) / Math.PI);
+    if (!exact.some((a) => Math.min(Math.abs(a - deg), 360 - Math.abs(a - deg)) < 3)) {
+      exact.push(deg);
+    }
+  }
+
+  return { ortho, exact };
+}
+
 export function isPointInPolygon(p: Point2D, poly: Point2D[]): boolean {
   let inside = false;
   const n = poly.length;
@@ -520,7 +675,7 @@ export function segmentsIntersect(
   return t >= 0 && t <= 1 && u >= 0 && u <= 1;
 }
 
-function pointToSegmentDistSq(p: Point2D, a: Point2D, b: Point2D): number {
+export function pointToSegmentDistSq(p: Point2D, a: Point2D, b: Point2D): number {
   const abx = b.x - a.x;
   const aby = b.y - a.y;
   const lenSq = abx * abx + aby * aby;
@@ -631,51 +786,57 @@ export function segmentCrossesPolygonInterior(
   poly: Point2D[],
   bb?: BoundingBox,
 ): boolean {
-  const segBb: BoundingBox = {
-    minX: Math.min(a.x, b.x),
-    minY: Math.min(a.y, b.y),
-    maxX: Math.max(a.x, b.x),
-    maxY: Math.max(a.y, b.y),
-    width: Math.abs(b.x - a.x),
-    height: Math.abs(b.y - a.y),
+  const segMinX = a.x < b.x ? a.x : b.x;
+  const segMaxX = a.x > b.x ? a.x : b.x;
+  const segMinY = a.y < b.y ? a.y : b.y;
+  const segMaxY = a.y > b.y ? a.y : b.y;
+  if (
+    bb &&
+    (segMaxX + 0.01 < bb.minX ||
+      segMinX - 0.01 > bb.maxX ||
+      segMaxY + 0.01 < bb.minY ||
+      segMinY - 0.01 > bb.maxY)
+  ) {
+    return false;
+  }
+
+  const n = poly.length;
+  for (let i = 0; i < n; i++) {
+    const p1 = poly[i];
+    const p2 = poly[(i + 1) % n];
+    if ((p1.x < segMinX && p2.x < segMinX) || (p1.x > segMaxX && p2.x > segMaxX)) continue;
+    if ((p1.y < segMinY && p2.y < segMinY) || (p1.y > segMaxY && p2.y > segMaxY)) continue;
+    if (segmentsIntersect(a, b, p1, p2, true)) {
+      return true;
+    }
+  }
+
+  const isStrictlyInside = (pt: Point2D, edgePad: number): boolean => {
+    if (!isPointInPolygon(pt, poly)) return false;
+    const padSq = edgePad * edgePad;
+    const pMinX = pt.x - edgePad;
+    const pMaxX = pt.x + edgePad;
+    const pMinY = pt.y - edgePad;
+    const pMaxY = pt.y + edgePad;
+    for (let i = 0; i < n; i++) {
+      const p1 = poly[i];
+      const p2 = poly[(i + 1) % n];
+      if ((p1.x < pMinX && p2.x < pMinX) || (p1.x > pMaxX && p2.x > pMaxX)) continue;
+      if ((p1.y < pMinY && p2.y < pMinY) || (p1.y > pMaxY && p2.y > pMaxY)) continue;
+      if (pointToSegmentDistSq(pt, p1, p2) <= padSq) return false;
+    }
+    return true;
   };
-  if (bb && !bboxesOverlap(segBb, bb, 0.01)) return false;
 
   // Midpoint inside polygon
   const mid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
-  if (isPointInPolygon(mid, poly)) {
-    // Make sure midpoint isn't sitting directly on an edge
-    let minEdge = Infinity;
-    for (let i = 0; i < poly.length; i++) {
-      const d = pointToSegmentDist(mid, poly[i], poly[(i + 1) % poly.length]);
-      if (d < minEdge) minEdge = d;
-    }
-    if (minEdge > 0.25) return true;
-  }
-
-  let hitCount = 0;
-  for (let i = 0; i < poly.length; i++) {
-    const p1 = poly[i];
-    const p2 = poly[(i + 1) % poly.length];
-    if (segmentsIntersect(a, b, p1, p2, true)) {
-      hitCount++;
-      if (hitCount >= 1) return true;
-    }
-  }
+  if (isStrictlyInside(mid, 0.25)) return true;
 
   // Also test quarter points in case bridge enters and exits via two existing vertices
   const q1 = { x: a.x * 0.75 + b.x * 0.25, y: a.y * 0.75 + b.y * 0.25 };
+  if (isStrictlyInside(q1, 0.4)) return true;
   const q2 = { x: a.x * 0.25 + b.x * 0.75, y: a.y * 0.25 + b.y * 0.75 };
-  for (const qp of [q1, q2]) {
-    if (isPointInPolygon(qp, poly)) {
-      let minEdge = Infinity;
-      for (let i = 0; i < poly.length; i++) {
-        const d = pointToSegmentDist(qp, poly[i], poly[(i + 1) % poly.length]);
-        if (d < minEdge) minEdge = d;
-      }
-      if (minEdge > 0.4) return true;
-    }
-  }
+  if (isStrictlyInside(q2, 0.4)) return true;
 
   return false;
 }

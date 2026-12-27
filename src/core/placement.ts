@@ -4,6 +4,7 @@ import {
   getWorldPoints,
   polygonsOverlapOrTooClose,
 } from './geometry';
+import { FlatBoxRTree } from './spatialIndex';
 
 interface PlacementShape {
   points: Point2D[];
@@ -51,6 +52,7 @@ export function findImportPlacement(
     const points = getWorldPoints(part);
     return { points, bounds: getBoundingBox(points) };
   });
+  const obstacleIndex = FlatBoxRTree.fromItems(obstacles, (o) => o.bounds);
   const obstacleBounds = getPlacementBounds(existingParts);
   const clearance = Math.max(0, clearanceMm);
 
@@ -65,24 +67,32 @@ export function findImportPlacement(
       return false;
     }
 
-    const translatedShapes = newShapes.map((shape) => ({
-      points: shape.points.map((point) => ({ x: point.x + offset.x, y: point.y + offset.y })),
-      bounds: translateBounds(shape.bounds, offset.x, offset.y),
-    }));
-    for (const shape of translatedShapes) {
-      for (const obstacle of obstacles) {
-        if (
-          polygonsOverlapOrTooClose(
-            shape.points,
-            shape.bounds,
+    for (let i = 0; i < newShapes.length; i++) {
+      const shape = newShapes[i];
+      const movedBb = translateBounds(shape.bounds, offset.x, offset.y);
+      let movedPts: Point2D[] | null = null;
+      const blocked = obstacleIndex.someBoxHit(
+        movedBb.minX - clearance,
+        movedBb.minY - clearance,
+        movedBb.maxX + clearance,
+        movedBb.maxY + clearance,
+        (obstacle) => {
+          if (!movedPts) {
+            movedPts = shape.points.map((point) => ({
+              x: point.x + offset.x,
+              y: point.y + offset.y,
+            }));
+          }
+          return polygonsOverlapOrTooClose(
+            movedPts,
+            movedBb,
             obstacle.points,
             obstacle.bounds,
             clearance,
-          )
-        ) {
-          return false;
-        }
-      }
+          );
+        },
+      );
+      if (blocked) return false;
     }
     return true;
   };
@@ -91,34 +101,60 @@ export function findImportPlacement(
     return { ...preferredOffset };
   }
 
-  const xOffsets = new Set<number>([-groupBounds.minX]);
-  const yOffsets = new Set<number>([-groupBounds.minY]);
+  const minAllowedX = -0.1 - groupBounds.minX;
+  const maxAllowedX = bedWidth + 0.1 - groupBounds.maxX;
+  const minAllowedY = -0.1 - groupBounds.minY;
+  const maxAllowedY = bedHeight + 0.1 - groupBounds.maxY;
+
+  const xSet = new Set<number>();
+  const ySet = new Set<number>();
+  const addX = (x: number) => {
+    if (x >= minAllowedX && x <= maxAllowedX) xSet.add(x);
+  };
+  const addY = (y: number) => {
+    if (y >= minAllowedY && y <= maxAllowedY) ySet.add(y);
+  };
+
+  addX(-groupBounds.minX);
+  addY(-groupBounds.minY);
 
   for (const bounds of obstacleBounds) {
-    xOffsets.add(bounds.maxX + clearance - groupBounds.minX);
-    xOffsets.add(bounds.minX - clearance - groupBounds.maxX);
-    xOffsets.add(bounds.minX - groupBounds.minX);
-    xOffsets.add(bounds.maxX - groupBounds.maxX);
-    yOffsets.add(bounds.maxY + clearance - groupBounds.minY);
-    yOffsets.add(bounds.minY - clearance - groupBounds.maxY);
-    yOffsets.add(bounds.minY - groupBounds.minY);
-    yOffsets.add(bounds.maxY - groupBounds.maxY);
+    addX(bounds.maxX + clearance - groupBounds.minX);
+    addX(bounds.minX - clearance - groupBounds.maxX);
+    addX(bounds.minX - groupBounds.minX);
+    addX(bounds.maxX - groupBounds.maxX);
+    addY(bounds.maxY + clearance - groupBounds.minY);
+    addY(bounds.minY - clearance - groupBounds.maxY);
+    addY(bounds.minY - groupBounds.minY);
+    addY(bounds.maxY - groupBounds.maxY);
   }
+
+  const validXs = Array.from(xSet);
+  const validYs = Array.from(ySet);
+  if (validXs.length === 0 || validYs.length === 0) return null;
 
   const existingMaxX = Math.max(0, ...obstacleBounds.map((bounds) => bounds.maxX));
   const existingMaxY = Math.max(0, ...obstacleBounds.map((bounds) => bounds.maxY));
-  const candidates = Array.from(xOffsets).flatMap((x) =>
-    Array.from(yOffsets).map((y) => {
-      const bounds = translateBounds(groupBounds, x, y);
-      return {
+  const candidates: Array<{
+    x: number;
+    y: number;
+    rightmost: number;
+    topmost: number;
+  }> = [];
+
+  for (let xi = 0; xi < validXs.length; xi++) {
+    const x = validXs[xi];
+    const rightmost = Math.max(existingMaxX, groupBounds.maxX + x);
+    for (let yi = 0; yi < validYs.length; yi++) {
+      const y = validYs[yi];
+      candidates.push({
         x,
         y,
-        bounds,
-        rightmost: Math.max(existingMaxX, bounds.maxX),
-        topmost: Math.max(existingMaxY, bounds.maxY),
-      };
-    }),
-  );
+        rightmost,
+        topmost: Math.max(existingMaxY, groupBounds.maxY + y),
+      });
+    }
+  }
 
   candidates.sort((a, b) =>
     a.rightmost - b.rightmost ||
@@ -127,7 +163,8 @@ export function findImportPlacement(
     a.x - b.x,
   );
 
-  for (const candidate of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
     if (canPlaceAt(candidate)) return { x: candidate.x, y: candidate.y };
   }
 

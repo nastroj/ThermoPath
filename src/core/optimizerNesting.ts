@@ -6,9 +6,10 @@ import type {
   Point2D,
 } from '../types/cad';
 import {
-  bboxesOverlap,
   getBoundingBox,
+  getSharpCornerTopAngles,
   getWorldPoints,
+  hasTopSharpCornerAtAngle,
   isPolygonInBed,
   normalizeAngleDeg,
   polygonsOverlapOrTooClose,
@@ -44,6 +45,8 @@ interface PartNestingMetrics {
   isMirrorSymmetric: boolean;
   narrowAngleDeg: number;
   minAreaAngleDeg: number;
+  sharpTopNormal: { ortho: number[]; exact: number[] };
+  sharpTopFlipped: { ortho: number[]; exact: number[] };
 }
 
 interface PlacedItem {
@@ -54,6 +57,7 @@ interface PlacedItem {
 
 interface PackingScore {
   unplacedCount: number;
+  smoothTopCount: number;
   usedMaxX: number;
   usedMaxY: number;
   area: number;
@@ -64,7 +68,11 @@ function isBetterPackingScore(candidate: PackingScore, best: PackingScore): bool
   if (candidate.unplacedCount !== best.unplacedCount) {
     return candidate.unplacedCount < best.unplacedCount;
   }
-  // Primary objective: preserve the widest right-hand sheet remnant.
+  // Burn-mark prevention strictly beats material saving: fewer smooth-top entries always win.
+  if (candidate.smoothTopCount !== best.smoothTopCount) {
+    return candidate.smoothTopCount < best.smoothTopCount;
+  }
+  // Next objective: preserve the widest right-hand sheet remnant.
   if (candidate.usedMaxX < best.usedMaxX - 1.0) return true;
   if (candidate.usedMaxX > best.usedMaxX + 1.0) return false;
   // Secondary objective: tighter overall footprint area when strip width is essentially tied.
@@ -160,7 +168,19 @@ function computePartMetrics(part: PartContour): PartNestingMetrics {
     isMirrorSymmetric = symX || symY;
   }
 
-  return { localBb, absPolyArea, isCircular, isMirrorSymmetric, narrowAngleDeg, minAreaAngleDeg };
+  const sharpTopNormal = getSharpCornerTopAngles(part, false);
+  const sharpTopFlipped = isMirrorSymmetric ? sharpTopNormal : getSharpCornerTopAngles(part, true);
+
+  return {
+    localBb,
+    absPolyArea,
+    isCircular,
+    isMirrorSymmetric,
+    narrowAngleDeg,
+    minAreaAngleDeg,
+    sharpTopNormal,
+    sharpTopFlipped,
+  };
 }
 
 function getNestingAngles(
@@ -169,47 +189,101 @@ function getNestingAngles(
   settings: MachineSettings,
   angleMode: NestingAngleMode,
   partIdx: number,
+  flipX = false,
 ): number[] {
   if (settings.rotationMode === 'locked') return [part.transform.rotationDeg];
   if (metrics.isCircular) return [0];
 
-  if (settings.rotationMode === 'step90') {
-    if (angleMode === 'rotated90') return [90, 270, 0, 180];
-    if (angleMode === 'inverted180') return [180, 0, 270, 90];
-    if (angleMode === 'alternating') {
-      return partIdx % 2 === 0 ? [0, 180, 90, 270] : [180, 0, 270, 90];
+  const sharpTop = flipX ? metrics.sharpTopFlipped : metrics.sharpTopNormal;
+  const prioritizeSharpTop = (base: number[]): number[] => {
+    const hasSharp = sharpTop.ortho.length > 0 || sharpTop.exact.length > 0;
+    if (!hasSharp) return base;
+    const isSharpAngle = (deg: number) => hasTopSharpCornerAtAngle(part, deg, flipX);
+    const preferred: number[] = [];
+    const fallback: number[] = [];
+    const addUnique = (list: number[], ang: number, minDiff = 1.5) => {
+      const a = normalizeAngleDeg(ang);
+      if (!list.some((x) => Math.min(Math.abs(x - a), 360 - Math.abs(x - a)) < minDiff)) {
+        list.push(a);
+      }
+    };
+    for (const a of base) {
+      if (isSharpAngle(a)) addUnique(preferred, a);
+      else addUnique(fallback, a);
     }
-    return [0, 90, 180, 270];
+    // Guarantee every orthogonal sharp-top option is tried first.
+    for (const a of sharpTop.ortho) addUnique(preferred, a);
+    if (settings.rotationMode === 'free') {
+      // Always include distinct non-orthogonal sharp-top angles when fewer than 2 ortho sharp angles exist
+      // (e.g., lowercase a, e, or cams/ribs), or on the min-area / diagonal pass; otherwise keep up to 2 distinct exact angles.
+      const maxExact =
+        sharpTop.ortho.length < 2 || angleMode === 'min-area' || angleMode === 'diagonal' ? 4 : 0;
+      let addedExact = 0;
+      for (const a of sharpTop.exact) {
+        if (addedExact >= maxExact) break;
+        const normA = normalizeAngleDeg(a);
+        if (
+          !preferred.some((x) => Math.min(Math.abs(x - normA), 360 - Math.abs(x - normA)) < 8)
+        ) {
+          preferred.push(normA);
+          addedExact++;
+        }
+      }
+    } else if (settings.rotationMode === 'step15' && preferred.length === 0) {
+      for (let a = 0; a < 360; a += 15) {
+        if (isSharpAngle(a)) addUnique(preferred, a);
+      }
+    }
+    return [...preferred, ...fallback];
+  };
+
+  if (settings.rotationMode === 'step90') {
+    if (angleMode === 'rotated90') return prioritizeSharpTop([90, 270, 0, 180]);
+    if (angleMode === 'inverted180') return prioritizeSharpTop([180, 0, 270, 90]);
+    if (angleMode === 'alternating') {
+      return prioritizeSharpTop(partIdx % 2 === 0 ? [0, 180, 90, 270] : [180, 0, 270, 90]);
+    }
+    return prioritizeSharpTop([0, 90, 180, 270]);
   }
 
   if (angleMode === 'rotated90') {
-    return [90, 270, 0, 180];
+    return prioritizeSharpTop([90, 270, 0, 180]);
   }
 
   if (angleMode === 'inverted180') {
-    return Array.from(
-      new Set<number>([180, 0, 270, 90, (metrics.narrowAngleDeg + 180) % 360, metrics.narrowAngleDeg]),
-    );
+    return prioritizeSharpTop([
+      180,
+      0,
+      270,
+      90,
+      (metrics.narrowAngleDeg + 180) % 360,
+      metrics.narrowAngleDeg,
+    ]);
   }
 
   if (angleMode === 'alternating') {
-    return partIdx % 2 === 0 ? [0, 180, 90, 270] : [180, 0, 270, 90];
+    return prioritizeSharpTop(partIdx % 2 === 0 ? [0, 180, 90, 270] : [180, 0, 270, 90]);
   }
 
   if (angleMode === 'min-area') {
     const a = metrics.minAreaAngleDeg;
-    return Array.from(new Set<number>([a, (a + 90) % 360, (a + 180) % 360, (a + 270) % 360, 0, 180]));
+    return prioritizeSharpTop([a, (a + 90) % 360, (a + 180) % 360, (a + 270) % 360, 0, 180]);
   }
 
   if (angleMode === 'diagonal') {
     const a = metrics.minAreaAngleDeg;
-    return Array.from(new Set<number>([45, 135, 225, 315, a, (a + 180) % 360]));
+    return prioritizeSharpTop([45, 135, 225, 315, a, (a + 180) % 360]);
   }
 
   // Default ('narrow'): orthogonal set + narrowest horizontal width for tight vertical columns
-  return Array.from(
-    new Set<number>([0, 90, 180, 270, metrics.narrowAngleDeg, (metrics.narrowAngleDeg + 180) % 360]),
-  );
+  return prioritizeSharpTop([
+    0,
+    90,
+    180,
+    270,
+    metrics.narrowAngleDeg,
+    (metrics.narrowAngleDeg + 180) % 360,
+  ]);
 }
 
 function sortUnlockedParts(
@@ -268,14 +342,14 @@ function buildNestingStrategies(
   const canRotate90 = hasNonCircular && settings.rotationMode === 'step90';
   const maxPasses =
     settings.rotationMode === 'locked'
-      ? 4
+      ? 2
       : unlockedCount <= 8
-        ? 8
+        ? 5
         : unlockedCount <= 20
-          ? 6
+          ? 4
           : unlockedCount <= 50
-            ? 4
-            : 3;
+            ? 3
+            : 2;
 
   const strategies: NestingStrategy[] = [
     // Pass 1 is always the baseline (largest bounding-box area first, narrow angles, top-fill).
@@ -287,9 +361,9 @@ function buildNestingStrategies(
       { order: 'concavity', angleMode: 'inverted180', fillBias: 'bottom' },
       { order: 'concavity', angleMode: 'alternating', fillBias: 'bottom' },
       { order: 'bbox-area', angleMode: 'alternating', fillBias: 'top' },
+      { order: 'poly-area', angleMode: 'min-area', fillBias: 'bottom' },
       { order: 'poly-area', angleMode: 'inverted180', fillBias: 'bottom' },
       { order: 'max-dim', angleMode: 'narrow', fillBias: 'top' },
-      { order: 'poly-area', angleMode: 'min-area', fillBias: 'bottom' },
       { order: 'width', angleMode: 'inverted180', fillBias: 'top' },
       { order: 'bbox-area', angleMode: 'diagonal', fillBias: 'bottom' },
       { order: 'height', angleMode: 'narrow', fillBias: 'bottom' },
@@ -347,21 +421,35 @@ function runPackingPass(
   }));
   const clonedById = new Map(cloned.map((p) => [p.id, p]));
   const placed: PlacedItem[] = [...lockedItems];
-  // Broad-phase index: exact AABB and polygon tests remain authoritative below.
-  const placedIndex = new BoundingBoxSpatialIndex<PlacedItem>(64);
+  // Adaptive broad-phase grid cell size based on typical part dimension
+  let dimSum = 0;
+  let dimCount = 0;
+  for (const item of placed) {
+    dimSum += Math.max(item.bb.width, item.bb.height);
+    dimCount++;
+  }
+  for (const u of orderedUnlocked) {
+    const bb = metricsById.get(u.id)!.localBb;
+    dimSum += Math.max(bb.width, bb.height);
+    dimCount++;
+  }
+  const avgDim = dimCount > 0 ? dimSum / dimCount : 64;
+  const adaptiveCellSize = Math.max(32, Math.min(180, Math.round(avgDim + gap)));
+  const placedIndex = new BoundingBoxSpatialIndex<PlacedItem>(adaptiveCellSize);
   for (const item of placed) placedIndex.insert(item, item.bb);
 
   const isFreeExact = (candidatePts: Point2D[], candidateBb: BoundingBox) => {
-    if (!isPolygonInBed(candidatePts, settings.bedWidth, settings.bedHeight, margin - 0.5)) {
+    if (
+      candidateBb.minX < margin - 0.6 ||
+      candidateBb.minY < margin - 0.6 ||
+      candidateBb.maxX > settings.bedWidth - margin + 0.6 ||
+      candidateBb.maxY > settings.bedHeight - margin + 0.6
+    ) {
       return false;
     }
-    for (const other of placedIndex.query(candidateBb, gap)) {
-      if (!bboxesOverlap(candidateBb, other.bb, gap)) continue;
-      if (polygonsOverlapOrTooClose(candidatePts, candidateBb, other.pts, other.bb, gap)) {
-        return false;
-      }
-    }
-    return true;
+    return !placedIndex.some(candidateBb, gap, (other) =>
+      polygonsOverlapOrTooClose(candidatePts, candidateBb, other.pts, other.bb, gap),
+    );
   };
 
   const isFreeTranslatedFast = (
@@ -389,14 +477,11 @@ function runPackingPass(
       return null;
     }
     let movedPts: Point2D[] | null = null;
-    for (const other of placedIndex.query(bb, gap)) {
-      if (!bboxesOverlap(bb, other.bb, gap)) continue;
+    const blocked = placedIndex.some(bb, gap, (other) => {
       if (!movedPts) movedPts = zeroFastPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
-      if (polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb, fastGap)) {
-        return null;
-      }
-    }
-    return bb;
+      return polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb, fastGap);
+    });
+    return blocked ? null : bb;
   };
 
   let usedMaxX = lockedItems.reduce((m, o) => Math.max(m, o.bb.maxX), margin);
@@ -405,22 +490,31 @@ function runPackingPass(
   let parkX = settings.bedWidth + 20;
   let rotChanges = 0;
 
-  // Compact horizontally without undoing the vertical spread that preserves sheet width.
+  // Compact horizontally by shifting precomputed world points in place (no trig recomputation).
   const compactTowardOrigin = (part: PartContour) => {
+    const curPts = getWorldPoints(part);
+    const curBb = getBoundingBox(curPts);
     for (const step of [12, 4, 1]) {
       let moved = true;
       let guard = 0;
       while (moved && guard < 20) {
         moved = false;
         guard++;
-        const testT: PartTransform = {
-          ...part.transform,
-          x: part.transform.x - step,
+        const nextBb: BoundingBox = {
+          minX: curBb.minX - step,
+          maxX: curBb.maxX - step,
+          minY: curBb.minY,
+          maxY: curBb.maxY,
+          width: curBb.width,
+          height: curBb.height,
         };
-        const pts = getWorldPoints(part, testT);
-        const bb = getBoundingBox(pts);
-        if (isFreeExact(pts, bb)) {
-          part.transform.x = testT.x;
+        if (nextBb.minX < margin - 0.6) break;
+        const shiftedPts = curPts.map((pt) => ({ x: pt.x - step, y: pt.y }));
+        if (isFreeExact(shiftedPts, nextBb)) {
+          part.transform.x -= step;
+          for (let i = 0; i < curPts.length; i++) curPts[i].x -= step;
+          curBb.minX = nextBb.minX;
+          curBb.maxX = nextBb.maxX;
           moved = true;
         }
       }
@@ -431,7 +525,6 @@ function runPackingPass(
     const sourcePart = orderedUnlocked[uIdx];
     const p = clonedById.get(sourcePart.id)!;
     const metrics = metricsById.get(p.id)!;
-    const angles = getNestingAngles(p, metrics, settings, angleMode, uIdx);
     const partFillBias: NestingFillBias =
       angleMode === 'alternating' && uIdx % 2 === 1
         ? fillBias === 'top'
@@ -462,14 +555,22 @@ function runPackingPass(
     let bestX = margin;
     let bestY = margin;
     let hasBestCandidate = false;
+    let bestIsTopSharp = false;
     let bestRightmost = Infinity;
     let bestPrimaryY = partFillBias === 'top' ? -Infinity : Infinity;
     let bestTieBreak = Infinity;
 
     for (let flipIdx = 0; flipIdx < flipOptions.length; flipIdx++) {
       const flipX = flipOptions[flipIdx];
-      for (let angIdx = 0; angIdx < angles.length; angIdx++) {
-        const ang = angles[angIdx];
+      const baseAngles = getNestingAngles(p, metrics, settings, angleMode, uIdx, flipX);
+      const sharpTop = flipX ? metrics.sharpTopFlipped : metrics.sharpTopNormal;
+      const evalAngle = (ang: number, angIdx: number) => {
+        const isTopSharp =
+          settings.rotationMode === 'locked' ||
+          hasTopSharpCornerAtAngle(p, ang, flipX);
+        // Once any sharp-corner-at-top orientation fits inside the sheet, skip smooth-top
+        // orientations so rounded parts (like lowercase e, a, t, p) avoid burn marks on curves.
+        if (hasBestCandidate && bestIsTopSharp && !isTopSharp) return;
         const zeroT: PartTransform = { ...p.transform, rotationDeg: ang, flipX, x: 0, y: 0 };
         const zeroPts = getWorldPoints(p, zeroT);
         const zeroFastPts = simplifyLoop(zeroPts, 28);
@@ -478,7 +579,7 @@ function runPackingPass(
         const maxCenterX = settings.bedWidth - margin - zeroBb.maxX;
         const minCenterY = margin - zeroBb.minY;
         const maxCenterY = settings.bedHeight - margin - zeroBb.maxY;
-        if (minCenterX > maxCenterX || minCenterY > maxCenterY) continue;
+        if (minCenterX > maxCenterX || minCenterY > maxCenterY) return;
 
         // Scan full sheet height on the left columns so parts stack vertically before moving right
         const searchMaxX = Math.min(
@@ -487,44 +588,47 @@ function runPackingPass(
         );
         const searchMaxY = maxCenterY;
 
-        const stepX = Math.max(8, Math.min(16, zeroBb.width * 0.12));
+        const stepX = Math.max(10, Math.min(20, zeroBb.width * 0.14));
         const ySpan = Math.max(1, maxCenterY - minCenterY);
-        const stepY = Math.max(5, Math.min(12, ySpan / 14));
+        const stepY = Math.max(8, Math.min(18, ySpan / 11));
 
-        const candidateYs: number[] = [];
-        for (let cy = minCenterY; cy <= searchMaxY; cy += stepY) candidateYs.push(cy);
-        if (candidateYs[candidateYs.length - 1] !== searchMaxY) candidateYs.push(searchMaxY);
+        const rawYs: number[] = [];
+        for (let cy = minCenterY; cy <= searchMaxY; cy += stepY) rawYs.push(cy);
+        if (rawYs[rawYs.length - 1] !== searchMaxY) rawYs.push(searchMaxY);
 
-        const candidateXs: number[] = [];
-        for (let cx = minCenterX; cx <= searchMaxX; cx += stepX) candidateXs.push(cx);
-        if (candidateXs[candidateXs.length - 1] !== searchMaxX) candidateXs.push(searchMaxX);
+        const rawXs: number[] = [];
+        for (let cx = minCenterX; cx <= searchMaxX; cx += stepX) rawXs.push(cx);
+        if (rawXs[rawXs.length - 1] !== searchMaxX) rawXs.push(searchMaxX);
 
-        const addCandidate = (values: number[], value: number, min: number, max: number) => {
-          if (value < min || value > max) return;
-          if (!values.some((existing) => Math.abs(existing - value) < 0.01)) values.push(value);
+        const pushIfInRange = (values: number[], value: number, min: number, max: number) => {
+          if (value >= min && value <= max) values.push(value);
         };
-        for (const other of placed) {
-          addCandidate(candidateXs, other.bb.maxX + gap - zeroBb.minX, minCenterX, maxCenterX);
-          addCandidate(candidateXs, other.bb.minX - gap - zeroBb.maxX, minCenterX, maxCenterX);
-          addCandidate(candidateXs, other.bb.minX - zeroBb.minX, minCenterX, maxCenterX);
-          addCandidate(candidateXs, other.bb.maxX - zeroBb.maxX, minCenterX, maxCenterX);
+        for (let i = 0; i < placed.length; i++) {
+          const obb = placed[i].bb;
+          pushIfInRange(rawXs, obb.maxX + gap - zeroBb.minX, minCenterX, maxCenterX);
+          pushIfInRange(rawXs, obb.minX - gap - zeroBb.maxX, minCenterX, maxCenterX);
+          pushIfInRange(rawXs, obb.minX - zeroBb.minX, minCenterX, maxCenterX);
+          pushIfInRange(rawXs, obb.maxX - zeroBb.maxX, minCenterX, maxCenterX);
+          pushIfInRange(rawYs, obb.maxY + gap - zeroBb.minY, minCenterY, maxCenterY);
+          pushIfInRange(rawYs, obb.minY - gap - zeroBb.maxY, minCenterY, maxCenterY);
+          pushIfInRange(rawYs, obb.minY - zeroBb.minY, minCenterY, maxCenterY);
+          pushIfInRange(rawYs, obb.maxY - zeroBb.maxY, minCenterY, maxCenterY);
         }
 
-        for (const other of placed) {
-          addCandidate(candidateYs, other.bb.maxY + gap - zeroBb.minY, minCenterY, maxCenterY);
-          addCandidate(candidateYs, other.bb.minY - gap - zeroBb.maxY, minCenterY, maxCenterY);
-          addCandidate(candidateYs, other.bb.minY - zeroBb.minY, minCenterY, maxCenterY);
-          addCandidate(candidateYs, other.bb.maxY - zeroBb.maxY, minCenterY, maxCenterY);
-        }
-        candidateXs.sort((a, b) => a - b);
-        candidateYs.sort((a, b) => {
-          if (partFillBias === 'top') {
-            const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a);
-            const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b);
-            return bTopmost - aTopmost || b - a;
+        const dedupSorted = (arr: number[]): number[] => {
+          arr.sort((a, b) => a - b);
+          const out: number[] = [];
+          for (let i = 0; i < arr.length; i++) {
+            const v = arr[i];
+            if (out.length === 0 || v - out[out.length - 1] >= 0.01) {
+              out.push(v);
+            }
           }
-          return a - b;
-        });
+          return out;
+        };
+        const candidateXs = dedupSorted(rawXs);
+        const candidateYs = dedupSorted(rawYs);
+        if (partFillBias === 'top') candidateYs.reverse();
 
         const bedPad = margin - 0.5;
         const flipMargin = settings.allowMirroring && !metrics.isMirrorSymmetric ? flipIdx * 0.25 : 0;
@@ -535,6 +639,8 @@ function runPackingPass(
 
         const wouldAcceptCandidate = (cx: number, cy: number): boolean => {
           if (!hasBestCandidate) return true;
+          if (isTopSharp && !bestIsTopSharp) return true;
+          if (!isTopSharp && bestIsTopSharp) return false;
           const bbMaxX = zeroBb.maxX + cx;
           const bbMinX = zeroBb.minX + cx;
           const bbMinY = zeroBb.minY + cy;
@@ -559,6 +665,7 @@ function runPackingPass(
           const primaryY = partFillBias === 'top' ? bbMaxY : bbMinY;
           const tieBreak = bbMinY * 0.25 + bbMinX * 0.25 + flipMargin + rotPrefMargin;
           hasBestCandidate = true;
+          bestIsTopSharp = isTopSharp;
           bestRightmost = bbMaxX;
           bestPrimaryY = primaryY;
           bestTieBreak = tieBreak;
@@ -630,35 +737,51 @@ function runPackingPass(
         };
 
         let foundForAngle = false;
-        for (const cy of candidateYs) {
-          for (const cx of candidateXs) {
-            if (hasBestCandidate && zeroBb.maxX + cx > bestRightmost + stepX + 2.0) break;
-            if (!isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy, gap)) continue;
-            const tightCx = refineFastLeftX(cx, cy);
-            if (!wouldAcceptCandidate(tightCx, cy)) {
-              // candidateXs is ascending: first collision-free cx slid to contact is leftmost for this cy
+        if (placed.length === 0) {
+          const optimalY = partFillBias === 'top' ? maxCenterY : minCenterY;
+          if (wouldAcceptCandidate(minCenterX, optimalY)) {
+            acceptCandidate(minCenterX, optimalY);
+            foundForAngle = true;
+          }
+        } else {
+          const minPossibleRight = zeroBb.maxX + minCenterX;
+          for (const cy of candidateYs) {
+            if (
+              hasBestCandidate &&
+              isTopSharp === bestIsTopSharp &&
+              minPossibleRight >= bestRightmost - 1.0 &&
+              !wouldAcceptCandidate(minCenterX, cy)
+            ) {
+              continue;
+            }
+            for (const cx of candidateXs) {
+              if (hasBestCandidate && isTopSharp === bestIsTopSharp && zeroBb.maxX + cx > bestRightmost + stepX + 2.0) break;
+              if (!isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy, gap)) continue;
+              const tightCx = refineFastLeftX(cx, cy);
+              if (!wouldAcceptCandidate(tightCx, cy)) {
+                // candidateXs is ascending: first collision-free cx slid to contact is leftmost for this cy
+                break;
+              }
+              const verifiedCx = verifyExactWithBackoff(tightCx, cy);
+              if (
+                verifiedCx !== null &&
+                wouldAcceptCandidate(verifiedCx, cy) &&
+                acceptCandidate(verifiedCx, cy)
+              ) {
+                foundForAngle = true;
+              }
               break;
             }
-            const verifiedCx = verifyExactWithBackoff(tightCx, cy);
-            if (
-              verifiedCx !== null &&
-              wouldAcceptCandidate(verifiedCx, cy) &&
-              acceptCandidate(verifiedCx, cy)
-            ) {
-              foundForAngle = true;
-            }
-            break;
           }
         }
 
-        if (placed.length < 12) {
+        if (placed.length < 8 && (angIdx < 4 || !foundForAngle)) {
           const alignedPositions = new Map<string, Point2D>();
           const shifts: Point2D[] = [
             { x: gap, y: 0 },
             { x: -gap, y: 0 },
             { x: 0, y: gap },
             { x: 0, y: -gap },
-            { x: 0, y: 0 },
           ];
 
           const pickFeatures = (pts: Point2D[], corners: { index: number }[] = []) => {
@@ -674,8 +797,8 @@ function runPackingPass(
               if (pts[i].y > pts[iMaxY].y) iMaxY = i;
             }
             const idxs = new Set<number>([iMinX, iMaxX, iMinY, iMaxY]);
-            for (const c of corners) {
-              if (c.index < pts.length) idxs.add(c.index);
+            for (let c = 0; c < Math.min(4, corners.length); c++) {
+              if (corners[c].index < pts.length) idxs.add(corners[c].index);
             }
             for (const idx of idxs) feats.push(pts[idx]);
             return feats;
@@ -692,7 +815,7 @@ function runPackingPass(
                   const x = baseX + shift.x;
                   const y = baseY + shift.y;
                   if (x < minCenterX || x > maxCenterX || y < minCenterY || y > maxCenterY) continue;
-                  if (hasBestCandidate && zeroBb.maxX + x >= bestRightmost - 0.1) continue;
+                  if (!wouldAcceptCandidate(x, y)) continue;
                   const key = `${Math.round(x)},${Math.round(y)}`;
                   if (!alignedPositions.has(key)) {
                     alignedPositions.set(key, { x, y });
@@ -703,17 +826,19 @@ function runPackingPass(
           }
 
           if (alignedPositions.size > 0) {
-            const sortedAlignedPositions = Array.from(alignedPositions.values()).sort((a, b) => {
-              const aRightmost = Math.max(usedMaxX, zeroBb.maxX + a.x);
-              const bRightmost = Math.max(usedMaxX, zeroBb.maxX + b.x);
-              if (aRightmost !== bRightmost) return aRightmost - bRightmost;
-              if (partFillBias === 'top') {
-                const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a.y);
-                const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b.y);
-                if (aTopmost !== bTopmost) return bTopmost - aTopmost;
-              }
-              return a.y - b.y || a.x - b.x;
-            });
+            const sortedAlignedPositions = Array.from(alignedPositions.values())
+              .sort((a, b) => {
+                const aRightmost = Math.max(usedMaxX, zeroBb.maxX + a.x);
+                const bRightmost = Math.max(usedMaxX, zeroBb.maxX + b.x);
+                if (aRightmost !== bRightmost) return aRightmost - bRightmost;
+                if (partFillBias === 'top') {
+                  const aTopmost = Math.max(usedMaxY, zeroBb.maxY + a.y);
+                  const bTopmost = Math.max(usedMaxY, zeroBb.maxY + b.y);
+                  if (aTopmost !== bTopmost) return bTopmost - aTopmost;
+                }
+                return a.y - b.y || a.x - b.x;
+              })
+              .slice(0, 40);
             for (const candidate of sortedAlignedPositions) {
               if (tryCandidate(candidate.x, candidate.y)) foundForAngle = true;
             }
@@ -726,6 +851,25 @@ function runPackingPass(
             for (let gy = minCenterY; gy <= maxCenterY; gy += fbStep) {
               tryCandidate(gx, gy);
             }
+          }
+        }
+      };
+
+      for (let angIdx = 0; angIdx < baseAngles.length; angIdx++) {
+        evalAngle(baseAngles[angIdx], angIdx);
+      }
+      // If free mode skipped sharpTop.exact above because ortho.length >= 2, still fall back to exact
+      // sharp-top orientations whenever ortho angles failed to place the part on a sharp corner.
+      if (
+        settings.rotationMode === 'free' &&
+        (!hasBestCandidate || !bestIsTopSharp) &&
+        sharpTop.exact.length > 0
+      ) {
+        let extraIdx = baseAngles.length;
+        for (const a of sharpTop.exact) {
+          const normA = normalizeAngleDeg(a);
+          if (!baseAngles.some((b) => Math.min(Math.abs(b - normA), 360 - Math.abs(b - normA)) < 2)) {
+            evalAngle(normA, extraIdx++);
           }
         }
       }
@@ -763,10 +907,21 @@ function runPackingPass(
     usedMaxY = Math.max(usedMaxY, finalBb.maxY);
   }
 
+  const smoothTopCount = cloned.reduce((count, part) => {
+    if (
+      part.corners.some((c) => c.isSharp) &&
+      !hasTopSharpCornerAtAngle(part, part.transform.rotationDeg, part.transform.flipX)
+    ) {
+      return count + 1;
+    }
+    return count;
+  }, 0);
+
   return {
     parts: cloned,
     score: {
       unplacedCount,
+      smoothTopCount,
       usedMaxX,
       usedMaxY,
       area: usedMaxX * usedMaxY,
@@ -779,6 +934,7 @@ export function packUnlockedCandidateLayouts(
   parts: PartContour[],
   settings: MachineSettings,
   maxCandidates = 4,
+  maxPassesOverride?: number,
 ): PartContour[][] {
   const gap = Math.max(1, settings.clearanceMm + Math.max(0, settings.kerfWidthMm || 0));
   const margin = Math.max(4, Math.min(10, gap));
@@ -811,11 +967,12 @@ export function packUnlockedCandidateLayouts(
     if (!m.isCircular) hasNonCircular = true;
   }
 
-  const { strategies, maxPasses } = buildNestingStrategies(
+  const { strategies, maxPasses: baseMaxPasses } = buildNestingStrategies(
     unlocked.length,
     settings,
     hasNonCircular,
   );
+  const maxPasses = maxPassesOverride ? Math.min(baseMaxPasses, maxPassesOverride) : baseMaxPasses;
   const seenConfigs = new Set<string>();
   const orderCache = new Map<NestingOrderKey, { list: PartContour[]; sig: string }>();
   const results: Array<{ parts: PartContour[]; score: PackingScore; sig: string }> = [];
@@ -875,6 +1032,7 @@ export function packUnlockedCandidateLayouts(
   const filtered = results.filter(
     (r) =>
       r.score.unplacedCount === bestScore.unplacedCount &&
+      r.score.smoothTopCount === bestScore.smoothTopCount &&
       r.score.usedMaxX <= bestScore.usedMaxX + 45,
   );
   return (filtered.length > 0 ? filtered : results)

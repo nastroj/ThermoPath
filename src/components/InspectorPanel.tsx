@@ -1,3 +1,4 @@
+import { NumericInput } from './NumericInput';
 import { ProjectAndPresets } from './ProjectAndPresets';
 import { QuantityControl } from './QuantityControl';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -90,13 +91,14 @@ export function InspectorPanel({
   const [groupTargetWidth, setGroupTargetWidth] = useState('');
   const [groupTargetHeight, setGroupTargetHeight] = useState('');
   const [keepGroupAspectRatio, setKeepGroupAspectRatio] = useState(true);
-  const [feedCmMinInput, setFeedCmMinInput] = useState(() =>
-    String(Math.round(settings.feedRateMmPerSec * 6 * 10) / 10),
-  );
   const [isMobileDrawer, setIsMobileDrawer] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
   );
+  const asideRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const pushTransformHistoryRef = useRef(false);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -108,28 +110,23 @@ export function InspectorPanel({
   }, []);
 
   useEffect(() => {
-    if (!isMobileDrawer || !onClose) return;
-    closeBtnRef.current?.focus();
+    if (!isMobileDrawer || !onCloseRef.current) return;
+    if (!asideRef.current?.contains(document.activeElement)) {
+      closeBtnRef.current?.focus();
+    }
+  }, [isMobileDrawer]);
+
+  useEffect(() => {
+    if (!isMobileDrawer) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && onCloseRef.current) {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isMobileDrawer, onClose]);
-
-  useEffect(() => {
-    const formatted = String(Math.round(settings.feedRateMmPerSec * 6 * 10) / 10);
-    setFeedCmMinInput((prev) => {
-      const prevNum = Number(prev);
-      if (prev !== '' && Number.isFinite(prevNum) && Math.abs(prevNum - settings.feedRateMmPerSec * 6) < 0.05) {
-        return prev;
-      }
-      return formatted;
-    });
-  }, [settings.feedRateMmPerSec]);
+  }, [isMobileDrawer]);
 
   const selectedPart = parts.find((p) => p.id === selectedPartId) ?? null;
   const selectedPartSize = selectedPart ? getBoundingBox(selectedPart.localPoints) : null;
@@ -194,8 +191,8 @@ export function InspectorPanel({
     lastSummary && lastSummary.beforeBridgeMm > 0.5
       ? ((lastSummary.afterBridgeMm - lastSummary.beforeBridgeMm) / lastSummary.beforeBridgeMm) * 100
       : null;
-  const parsedTargetWidth = Number(targetWidth);
-  const parsedTargetHeight = Number(targetHeight);
+  const parsedTargetWidth = Number(targetWidth.replace(',', '.'));
+  const parsedTargetHeight = Number(targetHeight.replace(',', '.'));
   const canResizePart =
     Number.isFinite(parsedTargetWidth) &&
     parsedTargetWidth > 0 &&
@@ -203,8 +200,8 @@ export function InspectorPanel({
     Number.isFinite(parsedTargetHeight) &&
     parsedTargetHeight > 0 &&
     parsedTargetHeight <= settings.bedHeight;
-  const parsedGroupTargetWidth = Number(groupTargetWidth);
-  const parsedGroupTargetHeight = Number(groupTargetHeight);
+  const parsedGroupTargetWidth = Number(groupTargetWidth.replace(',', '.'));
+  const parsedGroupTargetHeight = Number(groupTargetHeight.replace(',', '.'));
   const canResizeImportGroup =
     Number.isFinite(parsedGroupTargetWidth) &&
     parsedGroupTargetWidth > 0 &&
@@ -215,6 +212,7 @@ export function InspectorPanel({
 
   return (
     <aside
+      ref={asideRef}
       role={isMobileDrawer ? 'dialog' : undefined}
       aria-modal={isMobileDrawer ? true : undefined}
       aria-label="Inspector and settings"
@@ -344,15 +342,14 @@ export function InspectorPanel({
               <label className="block">
                 <span className="text-[11px] text-slate-500 block mb-1">Width (mm)</span>
                 <input
-                  type="number"
-                  min="0.01"
-                  max={settings.bedWidth}
-                  step="any"
+                  type="text"
+                  inputMode="decimal"
                   value={groupTargetWidth}
                   onChange={(e) => {
                     const value = e.target.value;
+                    if (value !== '' && !/^\d*(?:[.,]\d*)?$/.test(value)) return;
                     setGroupTargetWidth(value);
-                    const width = Number(value);
+                    const width = Number(value.replace(',', '.'));
                     if (keepGroupAspectRatio && selectedImportGroup && width > 0) {
                       setGroupTargetHeight(
                         (width * selectedImportGroup.bounds.height / selectedImportGroup.bounds.width).toFixed(2),
@@ -365,15 +362,14 @@ export function InspectorPanel({
               <label className="block">
                 <span className="text-[11px] text-slate-500 block mb-1">Height (mm)</span>
                 <input
-                  type="number"
-                  min="0.01"
-                  max={settings.bedHeight}
-                  step="any"
+                  type="text"
+                  inputMode="decimal"
                   value={groupTargetHeight}
                   onChange={(e) => {
                     const value = e.target.value;
+                    if (value !== '' && !/^\d*(?:[.,]\d*)?$/.test(value)) return;
                     setGroupTargetHeight(value);
-                    const height = Number(value);
+                    const height = Number(value.replace(',', '.'));
                     if (keepGroupAspectRatio && selectedImportGroup && height > 0) {
                       setGroupTargetWidth(
                         (height * selectedImportGroup.bounds.width / selectedImportGroup.bounds.height).toFixed(2),
@@ -430,38 +426,59 @@ export function InspectorPanel({
           <div className="grid grid-cols-3 gap-2">
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">X (mm)</span>
-              <input
-                type="number"
-                value={Number(selectedPart.transform.x.toFixed(1))}
-                onChange={(e) =>
-                  onUpdatePartTransform(selectedPart.id, { x: Number(e.target.value) || 0 }, true)
-                }
+              <NumericInput
+                key={`x-${selectedPart.id}`}
+                decimals={1}
+                step={1}
+                fallbackValue={0}
+                value={selectedPart.transform.x}
+                onFirstEditInFocus={() => {
+                  pushTransformHistoryRef.current = true;
+                }}
+                onCommit={(x) => {
+                  const record = pushTransformHistoryRef.current;
+                  pushTransformHistoryRef.current = false;
+                  onUpdatePartTransform(selectedPart.id, { x }, record);
+                }}
                 className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Y (mm)</span>
-              <input
-                type="number"
-                value={Number(selectedPart.transform.y.toFixed(1))}
-                onChange={(e) =>
-                  onUpdatePartTransform(selectedPart.id, { y: Number(e.target.value) || 0 }, true)
-                }
+              <NumericInput
+                key={`y-${selectedPart.id}`}
+                decimals={1}
+                step={1}
+                fallbackValue={0}
+                value={selectedPart.transform.y}
+                onFirstEditInFocus={() => {
+                  pushTransformHistoryRef.current = true;
+                }}
+                onCommit={(y) => {
+                  const record = pushTransformHistoryRef.current;
+                  pushTransformHistoryRef.current = false;
+                  onUpdatePartTransform(selectedPart.id, { y }, record);
+                }}
                 className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Angle (°)</span>
-              <input
-                type="number"
-                value={Number(selectedPart.transform.rotationDeg.toFixed(1))}
-                onChange={(e) =>
-                  onUpdatePartTransform(
-                    selectedPart.id,
-                    { rotationDeg: normalizeAngleDeg(Number(e.target.value) || 0) },
-                    true,
-                  )
-                }
+              <NumericInput
+                key={`rot-${selectedPart.id}`}
+                decimals={1}
+                step={1}
+                fallbackValue={0}
+                normalize={normalizeAngleDeg}
+                value={selectedPart.transform.rotationDeg}
+                onFirstEditInFocus={() => {
+                  pushTransformHistoryRef.current = true;
+                }}
+                onCommit={(rotationDeg) => {
+                  const record = pushTransformHistoryRef.current;
+                  pushTransformHistoryRef.current = false;
+                  onUpdatePartTransform(selectedPart.id, { rotationDeg }, record);
+                }}
                 className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
@@ -487,15 +504,14 @@ export function InspectorPanel({
               <label className="block">
                 <span className="text-[11px] text-slate-500 block mb-1">Width</span>
                 <input
-                  type="number"
-                  min="0.01"
-                  max={settings.bedWidth}
-                  step="any"
+                  type="text"
+                  inputMode="decimal"
                   value={targetWidth}
                   onChange={(e) => {
                     const value = e.target.value;
+                    if (value !== '' && !/^\d*(?:[.,]\d*)?$/.test(value)) return;
                     setTargetWidth(value);
-                    const width = Number(value);
+                    const width = Number(value.replace(',', '.'));
                     if (keepPartAspectRatio && selectedPartSize && width > 0) {
                       setTargetHeight(
                         (width * selectedPartSize.height / selectedPartSize.width).toFixed(2),
@@ -508,15 +524,14 @@ export function InspectorPanel({
               <label className="block">
                 <span className="text-[11px] text-slate-500 block mb-1">Height</span>
                 <input
-                  type="number"
-                  min="0.01"
-                  max={settings.bedHeight}
-                  step="any"
+                  type="text"
+                  inputMode="decimal"
                   value={targetHeight}
                   onChange={(e) => {
                     const value = e.target.value;
+                    if (value !== '' && !/^\d*(?:[.,]\d*)?$/.test(value)) return;
                     setTargetHeight(value);
-                    const height = Number(value);
+                    const height = Number(value.replace(',', '.'));
                     if (keepPartAspectRatio && selectedPartSize && height > 0) {
                       setTargetWidth(
                         (height * selectedPartSize.width / selectedPartSize.height).toFixed(2),
@@ -711,23 +726,27 @@ export function InspectorPanel({
           <div className="grid grid-cols-2 gap-2.5">
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Bed X (mm)</span>
-              <input
-                type="number"
+              <NumericInput
                 min={100}
                 max={5000}
+                step={1}
+                round
+                fallbackValue={1150}
                 value={settings.bedWidth}
-                onChange={(e) => onUpdateSettings({ bedWidth: Math.max(100, Number(e.target.value) || 1150) })}
+                onCommit={(bedWidth) => onUpdateSettings({ bedWidth })}
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Bed Y (mm)</span>
-              <input
-                type="number"
+              <NumericInput
                 min={100}
                 max={3000}
+                step={1}
+                round
+                fallbackValue={550}
                 value={settings.bedHeight}
-                onChange={(e) => onUpdateSettings({ bedHeight: Math.max(100, Number(e.target.value) || 550) })}
+                onCommit={(bedHeight) => onUpdateSettings({ bedHeight })}
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
@@ -768,12 +787,13 @@ export function InspectorPanel({
           <div className="grid grid-cols-2 gap-2.5">
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Clearance (mm)</span>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
                 max={150}
+                step={0.5}
+                fallbackValue={0}
                 value={settings.clearanceMm}
-                onChange={(e) => onUpdateSettings({ clearanceMm: Math.max(0, Number(e.target.value) || 0) })}
+                onCommit={(clearanceMm) => onUpdateSettings({ clearanceMm })}
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
@@ -871,53 +891,26 @@ export function InspectorPanel({
                   ≤{MAX_FEED_RATE_CM_PER_MIN}
                 </span>
               </span>
-              <input
-                type="number"
+              <NumericInput
                 min={MIN_FEED_RATE_CM_PER_MIN}
                 max={MAX_FEED_RATE_CM_PER_MIN}
                 step={1}
-                value={feedCmMinInput}
-                onChange={(e) => {
-                  const text = e.target.value;
-                  setFeedCmMinInput(text);
-                  if (text.trim() === '') return;
-                  const raw = Number(text);
-                  if (!Number.isFinite(raw)) return;
-                  const clamped = Math.max(
-                    MIN_FEED_RATE_CM_PER_MIN,
-                    Math.min(MAX_FEED_RATE_CM_PER_MIN, raw),
-                  );
-                  onUpdateSettings({
-                    feedRateMmPerSec: clamped / 6,
-                  });
-                }}
-                onBlur={() => {
-                  const raw = Number(feedCmMinInput);
-                  const validCmMin =
-                    feedCmMinInput.trim() !== '' && Number.isFinite(raw)
-                      ? Math.max(MIN_FEED_RATE_CM_PER_MIN, Math.min(MAX_FEED_RATE_CM_PER_MIN, raw))
-                      : DEFAULT_FEED_RATE_CM_PER_MIN;
-                  const rounded = Math.round(validCmMin * 10) / 10;
-                  setFeedCmMinInput(String(rounded));
-                  onUpdateSettings({ feedRateMmPerSec: validCmMin / 6 });
-                }}
+                decimals={1}
+                fallbackValue={DEFAULT_FEED_RATE_CM_PER_MIN}
+                value={Math.round(settings.feedRateMmPerSec * 6 * 10) / 10}
+                onCommit={(cmMin) => onUpdateSettings({ feedRateMmPerSec: cmMin / 6 })}
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Kerf (mm)</span>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
                 max={6}
                 step={0.1}
+                fallbackValue={0}
                 value={settings.kerfWidthMm}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  onUpdateSettings({
-                    kerfWidthMm: Math.max(0, Math.min(6, Number.isFinite(val) ? val : 0)),
-                  });
-                }}
+                onCommit={(kerfWidthMm) => onUpdateSettings({ kerfWidthMm })}
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
@@ -925,18 +918,13 @@ export function InspectorPanel({
           <div className="grid grid-cols-2 gap-2.5 items-end">
             <label className="block">
               <span className="text-[11px] text-slate-500 block mb-1">Lead-in (mm)</span>
-              <input
-                type="number"
+              <NumericInput
                 min={0}
                 max={40}
                 step={1}
+                fallbackValue={0}
                 value={settings.leadInRampMm}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  onUpdateSettings({
-                    leadInRampMm: Math.max(0, Math.min(40, Number.isFinite(val) ? val : 0)),
-                  });
-                }}
+                onCommit={(leadInRampMm) => onUpdateSettings({ leadInRampMm })}
                 className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </label>
@@ -989,17 +977,13 @@ export function InspectorPanel({
                   {settings.cornerLoopMode !== 'none' && (
                     <label className="block">
                       <span className="text-[11px] text-slate-500 block mb-1">Size (mm)</span>
-                      <input
-                        type="number"
+                      <NumericInput
                         min={0.5}
                         max={10}
                         step={0.5}
+                        fallbackValue={2.5}
                         value={settings.cornerLoopSizeMm}
-                        onChange={(e) =>
-                          onUpdateSettings({
-                            cornerLoopSizeMm: Math.max(0.5, Math.min(10, Number(e.target.value) || 2.5)),
-                          })
-                        }
+                        onCommit={(cornerLoopSizeMm) => onUpdateSettings({ cornerLoopSizeMm })}
                         className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                       />
                     </label>

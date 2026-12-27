@@ -3,6 +3,7 @@ import { packUnlockedCandidateLayouts, packUnlockedParts } from './optimizerNest
 import {
   computeGravityBalancePenalty,
   optimizeSequenceOrder,
+  optimizeSequenceOrderWithToolpath,
   refinePartRotationsForBridges,
 } from './optimizerOrdering';
 import { packAsPairs } from './pairing';
@@ -31,11 +32,12 @@ function scoreOptimizedLayout(
     val.outOfBoundsPartIds.length * 500_000 +
     val.overlappingPairs.length * 500_000 +
     val.unroutedTravelCount * 1_000_000 +
-    val.bridgeCrossings.length * 25_000 +
-    val.cutPathClearanceIssues.length * 25_000 +
-    val.upperPartFirstViolations.length * 40_000 +
-    val.uncompletedPartWirePassViolations.length * 40_000;
-  const smoothPenalty = Math.max(0, parts.length - tp.sharpEntryCount) * 800;
+    val.bridgeCrossings.length * 60_000 +
+    val.cutPathClearanceIssues.length * 60_000 +
+    val.upperPartFirstViolations.length * 100_000 +
+    val.uncompletedPartWirePassViolations.length * 100_000;
+  // Burn-mark prevention strictly beats material saving (usedMaxX), travel distance, and gravity balance.
+  const smoothPenalty = Math.max(0, parts.length - tp.sharpEntryCount) * 30_000;
   const gravityWeight = parts.length === 1 ? 5.0 : 0.15;
   const gravityCost = settings.balanceGravityRotation
     ? computeGravityBalancePenalty(tp) * gravityWeight
@@ -109,9 +111,11 @@ export function autoOptimizeParts(
     parts: PartContour[];
     tp: ComputedToolpath;
     score: number;
+    rotatedForRepack: PartContour[] | null;
   } => {
-    const ro = optimizeSequenceOrder(cand, varSettings, true);
-    const roTp = computeToolpath(ro, varSettings);
+    const roRes = optimizeSequenceOrderWithToolpath(cand, varSettings, true);
+    const ro = roRes.parts;
+    const roTp = roRes.toolpath ?? computeToolpath(ro, varSettings);
     let bestParts = ro;
     let bestTp = roTp;
     let bestScore = scoreOptimizedLayout(ro, roTp, varSettings);
@@ -124,11 +128,12 @@ export function autoOptimizeParts(
         part.transform.flipY !== ro[i].transform.flipY,
     );
     if (!changed) {
-      return { parts: bestParts, tp: bestTp, score: bestScore };
+      return { parts: bestParts, tp: bestTp, score: bestScore, rotatedForRepack: null };
     }
 
-    const rf = optimizeSequenceOrder(rotated, varSettings, true);
-    const rfTp = computeToolpath(rf, varSettings);
+    const rfRes = optimizeSequenceOrderWithToolpath(rotated, varSettings, true);
+    const rf = rfRes.parts;
+    const rfTp = rfRes.toolpath ?? computeToolpath(rf, varSettings);
     const rfScore = scoreOptimizedLayout(rf, rfTp, varSettings);
     if (rfScore + 1 < bestScore) {
       bestParts = rf;
@@ -136,32 +141,19 @@ export function autoOptimizeParts(
       bestScore = rfScore;
     }
 
-    // Re-pack once with the refined rotations locked so newly opened pockets pull parts tighter together
-    if (varSettings.rotationMode !== 'locked' && cand.some((p) => !p.locked)) {
-      const rotSig = [...rotated]
-        .sort((a, b) => a.id.localeCompare(b.id))
-        .map((p) => `${p.id}:${Math.round(p.transform.rotationDeg)}:${p.transform.flipX ? 1 : 0}`)
-        .join('|');
-      if (!seenRepackedRotSigs.has(rotSig)) {
-        seenRepackedRotSigs.add(rotSig);
-        const repacked = packUnlockedParts(rotated, { ...varSettings, rotationMode: 'locked' });
-        const repackedSeq = optimizeSequenceOrder(repacked, varSettings, true);
-        const repackedTp = computeToolpath(repackedSeq, varSettings);
-        const repackedScore = scoreOptimizedLayout(repackedSeq, repackedTp, varSettings);
-        if (repackedScore + 1 < bestScore) {
-          bestParts = repackedSeq;
-          bestTp = repackedTp;
-          bestScore = repackedScore;
-        }
-      }
-    }
-
-    return { parts: bestParts, tp: bestTp, score: bestScore };
+    return {
+      parts: bestParts,
+      tp: bestTp,
+      score: bestScore,
+      rotatedForRepack:
+        varSettings.rotationMode !== 'locked' && cand.some((p) => !p.locked) ? rotated : null,
+    };
   };
 
   const optimizeVariant = (
     varSettings: MachineSettings,
-    maxPackedCandidates = 4,
+    maxPackedCandidates = 3,
+    maxPassesOverride?: number,
   ): { parts: PartContour[]; tp: ComputedToolpath; score: number } => {
     const variantInput = normalizeUnmirrored(baseParts, varSettings.allowMirroring);
     if (preserveCustomRoutes) {
@@ -176,6 +168,7 @@ export function autoOptimizeParts(
       variantInput,
       varSettings,
       varSettings.rotationMode === 'locked' ? 1 : maxPackedCandidates,
+      maxPassesOverride,
     );
     let best = refineCandidate(packedCandidates[0], varSettings);
     for (let i = 1; i < packedCandidates.length; i++) {
@@ -184,11 +177,33 @@ export function autoOptimizeParts(
         best = candResult;
       }
     }
-    return best;
+
+    // Re-pack once on the winning rotated layout so newly opened pockets pull parts tighter together
+    if (best.rotatedForRepack) {
+      const rotSig = [...best.rotatedForRepack]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((p) => `${p.id}:${Math.round(p.transform.rotationDeg)}:${p.transform.flipX ? 1 : 0}`)
+        .join('|');
+      if (!seenRepackedRotSigs.has(rotSig)) {
+        seenRepackedRotSigs.add(rotSig);
+        const repacked = packUnlockedParts(best.rotatedForRepack, {
+          ...varSettings,
+          rotationMode: 'locked',
+        });
+        const repackedRes = optimizeSequenceOrderWithToolpath(repacked, varSettings, true);
+        const repackedSeq = repackedRes.parts;
+        const repackedTp = repackedRes.toolpath ?? computeToolpath(repackedSeq, varSettings);
+        const repackedScore = scoreOptimizedLayout(repackedSeq, repackedTp, varSettings);
+        if (repackedScore + 1 < best.score) {
+          best = { ...best, parts: repackedSeq, tp: repackedTp, score: repackedScore };
+        }
+      }
+    }
+    return { parts: best.parts, tp: best.tp, score: best.score };
   };
 
   onProgress(0.05);
-  let bestResult = optimizeVariant(settings, 4);
+  let bestResult = optimizeVariant(settings, 3);
   onProgress(0.45);
 
   // Only check 90°-aligned orientations if free/15° rotation actually tilted any unlocked part off-axis
@@ -196,7 +211,7 @@ export function autoOptimizeParts(
     (settings.rotationMode === 'free' || settings.rotationMode === 'step15') &&
     bestResult.parts.some((p) => !p.locked && Math.round(p.transform.rotationDeg) % 90 !== 0)
   ) {
-    const orthoCandidate = optimizeVariant({ ...settings, rotationMode: 'step90' }, 2);
+    const orthoCandidate = optimizeVariant({ ...settings, rotationMode: 'step90' }, 1, 2);
     if (orthoCandidate.score + 1 < bestResult.score) {
       bestResult = orthoCandidate;
     }
@@ -208,7 +223,7 @@ export function autoOptimizeParts(
     settings.allowMirroring &&
     bestResult.parts.some((p) => !p.locked && p.transform.flipX !== p.transform.flipY)
   ) {
-    const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false }, 1);
+    const unmirroredCandidate = optimizeVariant({ ...settings, allowMirroring: false }, 1, 2);
     if (unmirroredCandidate.score + 1 < bestResult.score) {
       bestResult = unmirroredCandidate;
     }

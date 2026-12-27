@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_MACHINE_SETTINGS, type MachineSettings } from '../types/cad';
+import { DEFAULT_MACHINE_SETTINGS, type MachineSettings, type PartContour } from '../types/cad';
 import {
   createPartContour,
   dist,
@@ -20,6 +20,7 @@ import {
   packUnlockedParts,
   validateLayoutAndToolpath,
 } from './optimizer';
+import { findImportPlacement } from './placement';
 import { SAMPLE_SETS } from './samples';
 
 function makeSettings(patch: Partial<MachineSettings>): MachineSettings {
@@ -509,7 +510,7 @@ test('validator catches reversed top-down order, low finish, diagonal hole slit,
   assert.ok(diagVal.verticalSlitViolations.length > 0, 'must flag diagonal hole slit');
 });
 
-test('all 24 samples pass validation with 1 mm kerf and sharp corner loops enabled', () => {
+test('all samples pass validation with 1 mm kerf and sharp corner loops enabled', () => {
   for (const sample of SAMPLE_SETS) {
     const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
     const settings = makeSettings({
@@ -522,6 +523,62 @@ test('all 24 samples pass validation with 1 mm kerf and sharp corner loops enabl
     const tp = computeToolpath(opt.parts, settings);
     const validation = validateLayoutAndToolpath(opt.parts, tp, settings);
     assert.equal(validation.isValid, true, `${sample.id} must be valid with kerf=1 and sharp corner loops`);
+  }
+});
+
+test('lowercase sample letters resolve to distinct lowercase contours with expected holes', () => {
+  const core = SAMPLE_SETS.find((s) => s.id === 'lower_epnmtra');
+  assert.ok(core, 'expected lower_epnmtra sample');
+  const parts = core.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+  assert.equal(parts.length, 7);
+
+  const byChar = new Map(parts.map((p) => [p.name.replace('Lower ', '').charAt(0), p]));
+  for (const holed of ['e', 'p', 'a']) {
+    const p = byChar.get(holed);
+    assert.ok(p, `missing lowercase ${holed}`);
+    assert.equal(getWorldHoles(p).length, 1, `lowercase ${holed} must have 1 inner hole`);
+  }
+  for (const solid of ['n', 'm', 't', 'r']) {
+    const p = byChar.get(solid);
+    assert.ok(p, `missing lowercase ${solid}`);
+    assert.equal(getWorldHoles(p).length, 0, `lowercase ${solid} must have 0 inner holes`);
+  }
+  // Descender 'p' should be noticeably taller than x-height 'a'
+  const bbA = getBoundingBox(getWorldPoints(byChar.get('a')!));
+  const bbP = getBoundingBox(getWorldPoints(byChar.get('p')!));
+  assert.ok(bbP.height > bbA.height + 40, `expected p (${bbP.height.toFixed(1)}) taller than a (${bbA.height.toFixed(1)})`);
+});
+
+test('autoOptimizeParts rotates rounded letter shapes to enter and exit at sharp corners when possible', () => {
+  const cases = [
+    { id: 'lower_pattern', expectedSharp: 7 },
+    { id: 'lower_epnmtra', expectedSharp: 7 },
+    { id: 'lower_counters_all', expectedSharp: 7 }, // only 'o' has zero corners
+  ];
+  for (const cutStrategy of ['single_corner', 'split_pass'] as const) {
+    for (const rotationMode of ['free', 'step15', 'step90'] as const) {
+      for (const { id, expectedSharp } of cases) {
+        const sample = SAMPLE_SETS.find((s) => s.id === id);
+        assert.ok(sample, `missing sample ${id}`);
+        const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+        const settings = makeSettings({
+          bedWidth: sample.bedPreset.width,
+          bedHeight: sample.bedPreset.height,
+          cutStrategy,
+          rotationMode,
+          kerfWidthMm: 1,
+        });
+        const opt = autoOptimizeParts(parts, settings);
+        const tp = computeToolpath(opt.parts, settings);
+        const val = validateLayoutAndToolpath(opt.parts, tp, settings);
+        assert.equal(val.isValid, true, `${id} (${cutStrategy}/${rotationMode}) optimized layout must be valid`);
+        assert.equal(
+          tp.sharpEntryCount,
+          expectedSharp,
+          `${id} (${cutStrategy}/${rotationMode}) should achieve ${expectedSharp}/${parts.length} sharp entries, got ${tp.sharpEntryCount}`,
+        );
+      }
+    }
   }
 });
 
@@ -739,5 +796,87 @@ test('disabling allowMirroring un-mirrors unlocked parts on re-optimization whil
       assert.equal(p.transform.flipY, false, `${p.name} flipY must reset even with locked rotation`);
     }
   }
+});
+
+test('disabling allowMirroring still enters cornered lowercase letters at sharp corners', () => {
+  const cases = [
+    { id: 'lower_pattern', expectedSharp: 7 },
+    { id: 'lower_epnmtra', expectedSharp: 7 },
+    { id: 'lower_counters_all', expectedSharp: 7 }, // only 'o' has zero corners
+  ];
+
+  for (const { id, expectedSharp } of cases) {
+    const sample = SAMPLE_SETS.find((s) => s.id === id);
+    assert.ok(sample, `missing sample ${id}`);
+    const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+
+    const mirrorOn = makeSettings({
+      bedWidth: sample.bedPreset.width,
+      bedHeight: sample.bedPreset.height,
+      allowMirroring: true,
+      rotationMode: 'free',
+      balanceGravityRotation: true,
+      kerfWidthMm: 1,
+      cornerLoopMode: 'sharp',
+    });
+    const mirrorOff = { ...mirrorOn, allowMirroring: false };
+
+    const afterOn = autoOptimizeParts(parts, mirrorOn);
+    const afterOff = autoOptimizeParts(afterOn.parts, mirrorOff);
+
+    for (const p of afterOff.parts) {
+      assert.equal(p.transform.flipX, false, `${id}/${p.name} flipX must be false when mirroring is off`);
+      assert.equal(p.transform.flipY, false, `${id}/${p.name} flipY must be false when mirroring is off`);
+    }
+
+    const tp = computeToolpath(afterOff.parts, mirrorOff);
+    const val = validateLayoutAndToolpath(afterOff.parts, tp, mirrorOff);
+    assert.equal(val.isValid, true, `${id} unmirrored layout must pass validation`);
+    assert.equal(
+      tp.sharpEntryCount,
+      expectedSharp,
+      `${id} with allowMirroring=false must keep ${expectedSharp} sharp-corner entries, got ${tp.sharpEntryCount}`,
+    );
+  }
+});
+
+test('spatial acceleration scales cleanly across 64 mixed parts for placement and full optimization', () => {
+  const parts: PartContour[] = [];
+  for (let i = 0; i < 64; i++) {
+    const p =
+      i % 3 === 0
+        ? lShape(120 + (i % 8) * 120, 100 + Math.floor(i / 8) * 110)
+        : rectangle(120 + (i % 8) * 120, 100 + Math.floor(i / 8) * 110, 46, 34);
+    p.id = `bulk_${i}`;
+    p.name = `Bulk-${i + 1}`;
+    p.order = i;
+    parts.push(p);
+  }
+
+  const settings = makeSettings({
+    bedWidth: 1600,
+    bedHeight: 900,
+    clearanceMm: 6,
+    rotationMode: 'step90',
+    cutStrategy: 'single_corner',
+  });
+
+  // Incremental import placement into dense bed
+  const placedViaImport = parts.slice(0, 48);
+  const extra = lShape(0, 0);
+  extra.id = 'bulk_extra';
+  const offset = findImportPlacement([extra], placedViaImport, 1600, 900, 6);
+  assert.ok(offset !== null, 'findImportPlacement should locate space on 1600x900 sheet');
+
+  // Full pack + sequence order + routing + validation
+  const t0 = performance.now();
+  const opt = autoOptimizeParts(parts, settings);
+  const tp = computeToolpath(opt.parts, settings);
+  const val = validateLayoutAndToolpath(opt.parts, tp, settings);
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(opt.parts.length, 64);
+  assert.equal(val.isValid, true, '64-part optimized layout must pass all validation rules');
+  assert.ok(elapsedMs < 10_000, `64-part optimization should finish quickly, took ${elapsedMs.toFixed(0)}ms`);
 });
 

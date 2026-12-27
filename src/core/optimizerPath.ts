@@ -12,13 +12,13 @@ import type {
 import {
   dist,
   getBoundingBox,
+  getCachedOffsetClosedContour,
   getCandidateCorners,
   getPartCenterOfGravity,
   getWorldHoles,
   getWorldPoints,
   isPointInPolygon,
   normalizeVec,
-  offsetClosedContour,
   pointToSegmentDist,
   polygonPerimeter,
   polylineLength,
@@ -26,9 +26,10 @@ import {
   segmentsIntersect,
   signedPolygonArea,
   transformDirection,
-  bboxesOverlap,
+  transformPoint,
 } from './geometry';
-import { routeSafeBridge, type ObstaclePoly } from './router';
+import { getObstacleRTree, routeSafeBridge, type ObstaclePoly } from './router';
+import { BoundingBoxSpatialIndex, type FlatBoxRTree } from './spatialIndex';
 
 export const MIN_CUT_PATH_CLEARANCE_MM = 2;
 
@@ -208,28 +209,36 @@ export function chooseBestHoleFirstEntry(
   const sharpMap = new Map(part.corners.map((c) => [c.index, c]));
 
   const findBestHoleVertForPoint = (oPt: Point2D) => {
-    let minHv = 0;
-    let minD = Infinity;
-    for (let hv = 0; hv < hole.length; hv++) {
-      const d = dist(oPt, hole[hv]);
-      if (d < minD) {
-        minD = d;
-        minHv = hv;
-      }
-    }
-    if (!slitPenalizesGeometry(oPt, hole[minHv], worldPts, holes, 0)) {
-      return { hv: minHv, d: minD, blocked: false };
-    }
+    const isVerticalFromAbove = (hPt: Point2D) => {
+      const dy = oPt.y - hPt.y;
+      const dx = Math.abs(oPt.x - hPt.x);
+      return dy > 0.1 && dx <= Math.max(1.5, dy * 0.15);
+    };
+
     const ranked = hole
-      .map((hPt, hv) => ({ hv, d: dist(oPt, hPt) }))
-      .sort((a, b) => a.d - b.d);
-    for (let r = 1; r < ranked.length; r++) {
-      const cand = ranked[r];
+      .map((hPt, hv) => ({
+        hv,
+        d: dist(oPt, hPt),
+        vert: isVerticalFromAbove(hPt),
+        above: oPt.y >= hPt.y,
+      }))
+      .sort((a, b) => {
+        if (a.vert !== b.vert) return a.vert ? -1 : 1;
+        if (a.above !== b.above) return a.above ? -1 : 1;
+        return a.d - b.d;
+      });
+
+    for (const cand of ranked) {
       if (!slitPenalizesGeometry(oPt, hole[cand.hv], worldPts, holes, 0)) {
-        return { hv: cand.hv, d: cand.d, blocked: false };
+        return { hv: cand.hv, d: cand.d, blocked: false, isVertical: cand.vert };
       }
     }
-    return { hv: minHv, d: minD, blocked: true };
+    return {
+      hv: ranked[0]?.hv ?? 0,
+      d: ranked[0]?.d ?? 0,
+      blocked: true,
+      isVertical: ranked[0]?.vert ?? false,
+    };
   };
 
   if (respectPinned && part.pinnedEntryCornerIndex !== null && part.pinnedEntryCornerIndex < nOut) {
@@ -253,6 +262,7 @@ export function chooseBestHoleFirstEntry(
     hv: number;
     wallDist: number;
     blocked: boolean;
+    isVertical: boolean;
     isSharp: boolean;
     turnAngleDeg: number;
     outDir: Point2D;
@@ -270,7 +280,7 @@ export function chooseBestHoleFirstEntry(
 
   for (const idx of vertexIndices) {
     const pt = worldPts[idx];
-    const { hv, d: wallDist, blocked } = findBestHoleVertForPoint(pt);
+    const { hv, d: wallDist, blocked, isVertical } = findBestHoleVertForPoint(pt);
     const sharpMeta = sharpMap.get(idx);
     const outDir = sharpMeta
       ? transformDirection(sharpMeta.outwardNormal, part.transform)
@@ -281,6 +291,7 @@ export function chooseBestHoleFirstEntry(
       hv,
       wallDist,
       blocked,
+      isVertical,
       isSharp: Boolean(sharpMeta),
       turnAngleDeg: sharpMeta?.turnAngleDeg ?? 0,
       outDir,
@@ -320,6 +331,7 @@ export function chooseBestHoleFirstEntry(
         hv,
         wallDist: proj.d,
         blocked: false,
+        isVertical: proj.pt.y > hPt.y + 0.1 && Math.abs(proj.pt.x - hPt.x) <= Math.max(1.5, (proj.pt.y - hPt.y) * 0.15),
         isSharp: false,
         turnAngleDeg: 0,
         outDir,
@@ -344,32 +356,41 @@ export function chooseBestHoleFirstEntry(
     if (worldPts[i].y > maxY) maxY = worldPts[i].y;
   }
 
-  let best = candidates[0];
+  // Prioritize unblocked candidates near maxY, and lock onto sharp convex corners whenever available
+  const unblocked = candidates.filter((c) => !c.blocked);
+  const availPool = unblocked.length > 0 ? unblocked : candidates;
+  const topPool = availPool.filter((c) => c.pt.y >= maxY - TOP_FINISH_TOLERANCE_MM);
+  const gravityPool = topPool.length > 0 ? topPool : availPool;
+  const sharpInPool = gravityPool.filter((c) => c.isSharp && !c.customOuterPt);
+  const evalPool = sharpInPool.length > 0 ? sharpInPool : gravityPool;
+  const hasAnySharp = availPool.some((c) => c.isSharp && !c.customOuterPt);
+
+  let best = evalPool[0];
   let bestScore = Infinity;
 
-  for (const c of candidates) {
+  for (const c of evalPool) {
     const dPrev = dist(prevPt, c.pt);
     const dNext = nextPt ? dist(c.pt, nextPt) : 0;
 
     // Count the complete in-and-out slit together with travel to and from this entry.
     const slitLength = c.wallDist * 2;
-    const sharpTieBreak = part.corners.length > 0 && c.isSharp ? -0.25 : 0;
+    const smoothPenalty = hasAnySharp && (!c.isSharp || c.customOuterPt) ? 2000 : 0;
 
     // Gravity preference: reward entries at or above the hole (vertical slit from above) and highest part corner
-    const verticalSlitBonus = c.pt.y >= hole[c.hv].y ? -2.0 : 2.0;
+    const verticalSlitPenalty = c.isVertical ? -6.0 : c.pt.y >= hole[c.hv].y ? 4.0 : 25.0;
     const topHoleMatchBonus = c.hv === highestHoleV ? -1.5 : 0;
-    const heightPenalty = (maxY - c.pt.y) * 0.35;
+    const heightPenalty = (maxY - c.pt.y) * 8.0;
 
     const toPrev = normalizeVec({ x: prevPt.x - c.pt.x, y: prevPt.y - c.pt.y });
     const alignPrev = toPrev.x * c.outDir.x + toPrev.y * c.outDir.y;
     const alignPenalty = (1 - alignPrev) * 16;
 
     const score =
-      slitLength +
+      slitLength * 0.25 +
       dPrev +
       dNext * 0.15 +
-      sharpTieBreak +
-      verticalSlitBonus +
+      smoothPenalty +
+      verticalSlitPenalty +
       topHoleMatchBonus +
       heightPenalty +
       alignPenalty * 0.1 +
@@ -409,10 +430,14 @@ function chooseSplitCorners(
   let entryIsSharp = false;
   let pinnedUsed = false;
 
-  let maxY = -Infinity;
-  for (const c of candidates) {
-    if (worldPts[c.index].y > maxY) maxY = worldPts[c.index].y;
+  let worldMaxY = -Infinity;
+  for (let i = 0; i < worldPts.length; i++) {
+    if (worldPts[i].y > worldMaxY) worldMaxY = worldPts[i].y;
   }
+
+  // entryIdx is also the final breakout corner on the return pass, so constrain it to the top zone
+  const topCandidates = candidates.filter((c) => worldPts[c.index].y >= worldMaxY - TOP_FINISH_TOLERANCE_MM);
+  const entryPool = topCandidates.length > 0 ? topCandidates : candidates;
 
   if (respectPinned && part.pinnedEntryCornerIndex !== null && part.pinnedEntryCornerIndex < worldPts.length) {
     entryIdx = part.pinnedEntryCornerIndex;
@@ -422,13 +447,13 @@ function chooseSplitCorners(
     pinnedUsed = true;
   } else {
     let bestIn = Infinity;
-    for (const c of candidates) {
+    for (const c of entryPool) {
       const pt = worldPts[c.index];
       const outDir = transformDirection(c.outwardNormal, part.transform);
       const toPrev = normalizeVec({ x: prevPt.x - pt.x, y: prevPt.y - pt.y });
       const align = toPrev.x * outDir.x + toPrev.y * outDir.y;
-      const heightPenalty = (maxY - pt.y) * 2.5;
-      const score = dist(prevPt, pt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5) + heightPenalty;
+      const heightPenalty = (worldMaxY - pt.y) * 8.0;
+      const score = dist(prevPt, pt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 2000) + heightPenalty;
       if (score < bestIn) {
         bestIn = score;
         entryIdx = c.index;
@@ -448,8 +473,8 @@ function chooseSplitCorners(
       const outDir = transformDirection(c.outwardNormal, part.transform);
       const toNext = normalizeVec({ x: nextPt.x - pt.x, y: nextPt.y - pt.y });
       const align = toNext.x * outDir.x + toNext.y * outDir.y;
-      const heightPenalty = (maxY - pt.y) * 2.5;
-      const score = dist(pt, nextPt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 0.5) + heightPenalty;
+      const heightPenalty = (worldMaxY - pt.y) * 2.5;
+      const score = dist(pt, nextPt) + (1 - align) * 0.25 + (c.isSharp ? 0 : 2000) + heightPenalty;
       if (score < bestOut) {
         bestOut = score;
         exitIdx = c.index;
@@ -880,9 +905,9 @@ function buildCornerLoopPoints(
   outerPoly: Point2D[],
   holes: Point2D[][],
   partId: string,
-  obstacles: ObstaclePoly[],
+  obstacleTree: FlatBoxRTree<ObstaclePoly>,
   settings: MachineSettings,
-  existingLoops: Array<{ partId: string; pts: Point2D[]; bb: BoundingBox }> = [],
+  existingLoopIndex?: BoundingBoxSpatialIndex<{ partId: string; pts: Point2D[]; bb: BoundingBox }>,
 ): Point2D[] | null {
   if (settings.cornerLoopMode === 'none') return null;
 
@@ -972,45 +997,55 @@ function buildCornerLoopPoints(
       }
     }
 
-    for (const obs of obstacles) {
-      if (obs.id === partId) continue;
-      if (!bboxesOverlap(loopBb, obs.bb, minClear)) continue;
-      for (let i = 1; i < pts.length - 1; i++) {
-        const p = pts[i];
-        if (isPointInPolygon(p, obs.pts)) return null;
-        for (let e = 0; e < obs.pts.length; e++) {
-          if (pointToSegmentDist(p, obs.pts[e], obs.pts[(e + 1) % obs.pts.length]) < minClear) {
-            return null;
+    const obsBlocked = obstacleTree.someBoxHit(
+      loopBb.minX - minClear,
+      loopBb.minY - minClear,
+      loopBb.maxX + minClear,
+      loopBb.maxY + minClear,
+      (obs) => {
+        if (obs.id === partId) return false;
+        for (let i = 1; i < pts.length - 1; i++) {
+          const p = pts[i];
+          if (isPointInPolygon(p, obs.pts)) return true;
+          for (let e = 0; e < obs.pts.length; e++) {
+            if (pointToSegmentDist(p, obs.pts[e], obs.pts[(e + 1) % obs.pts.length]) < minClear) {
+              return true;
+            }
           }
         }
-      }
-      for (let j = 0; j < pts.length - 1; j++) {
-        if (segmentCrossesPolygonInterior(pts[j], pts[j + 1], obs.pts, obs.bb)) {
-          return null;
+        for (let j = 0; j < pts.length - 1; j++) {
+          if (segmentCrossesPolygonInterior(pts[j], pts[j + 1], obs.pts, obs.bb)) {
+            return true;
+          }
         }
-      }
-    }
+        return false;
+      },
+    );
+    if (obsBlocked) return null;
 
     // Keep relief loops clear of already-emitted loops on neighboring parts
-    for (const other of existingLoops) {
-      if (other.partId === partId) continue;
-      if (!bboxesOverlap(loopBb, other.bb, MIN_CUT_PATH_CLEARANCE_MM)) continue;
-      for (let i = 0; i < pts.length - 1; i++) {
-        const a = pts[i];
-        const b = pts[i + 1];
-        for (let j = 0; j < other.pts.length - 1; j++) {
-          const c = other.pts[j];
-          const d = other.pts[j + 1];
-          if (segmentsIntersect(a, b, c, d, true)) return null;
-          const dMin = Math.min(
-            pointToSegmentDist(a, c, d),
-            pointToSegmentDist(b, c, d),
-            pointToSegmentDist(c, a, b),
-            pointToSegmentDist(d, a, b),
-          );
-          if (dMin < MIN_CUT_PATH_CLEARANCE_MM) return null;
+    if (existingLoopIndex && existingLoopIndex.size > 0) {
+      const loopBlocked = existingLoopIndex.some(loopBb, MIN_CUT_PATH_CLEARANCE_MM, (other) => {
+        if (other.partId === partId) return false;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i];
+          const b = pts[i + 1];
+          for (let j = 0; j < other.pts.length - 1; j++) {
+            const c = other.pts[j];
+            const d = other.pts[j + 1];
+            if (segmentsIntersect(a, b, c, d, true)) return true;
+            const dMin = Math.min(
+              pointToSegmentDist(a, c, d),
+              pointToSegmentDist(b, c, d),
+              pointToSegmentDist(c, a, b),
+              pointToSegmentDist(d, a, b),
+            );
+            if (dMin < MIN_CUT_PATH_CLEARANCE_MM) return true;
+          }
         }
-      }
+        return false;
+      });
+      if (loopBlocked) return null;
     }
 
     return pts;
@@ -1170,17 +1205,13 @@ export function computeToolpath(
   let holeCount = 0;
 
   for (const p of ordered) {
-    const rawPts = getWorldPoints(p);
-    const rawHoles = getWorldHoles(p);
-    holeCount += rawHoles.length;
-
-    let cutPts = rawPts;
-    let cutHoles = rawHoles;
+    let cutPts: Point2D[];
+    let cutHoles: Point2D[][];
     let cutPart = p;
 
     if (kerfOffsetMm > 1e-4) {
-      const outerOff = offsetClosedContour(rawPts, kerfOffsetMm);
-      cutPts = outerOff.points;
+      const outerOff = getCachedOffsetClosedContour(p.localPoints, kerfOffsetMm);
+      cutPts = outerOff.points.map((pt) => transformPoint(pt, p.transform));
       const idxMap = outerOff.vertexIndexMap;
       const reverseMap = new Map<number, number>();
       for (let origIdx = 0; origIdx < idxMap.length; origIdx++) {
@@ -1209,9 +1240,17 @@ export function computeToolpath(
             : null,
         corners: mappedCorners,
       };
-      cutHoles = rawHoles.map((h) => offsetClosedContour(h, -kerfOffsetMm).points);
+      cutHoles = (p.localHoles ?? []).map((lh) =>
+        getCachedOffsetClosedContour(lh, -kerfOffsetMm).points.map((pt) =>
+          transformPoint(pt, p.transform),
+        ),
+      );
+    } else {
+      cutPts = getWorldPoints(p);
+      cutHoles = getWorldHoles(p);
     }
 
+    holeCount += cutHoles.length;
     worldMap.set(p.id, cutPts);
     holesMap.set(p.id, cutHoles);
     cutPartMap.set(p.id, cutPart);
@@ -1310,6 +1349,12 @@ export function computeToolpath(
     return { x: areaSign * u.y, y: -areaSign * u.x };
   };
 
+  let cachedObstacleTree: FlatBoxRTree<ObstaclePoly> | null = null;
+  const getObstacleTree = () => {
+    if (!cachedObstacleTree) cachedObstacleTree = getObstacleRTree(obstacles);
+    return cachedObstacleTree;
+  };
+
   const resolveLeadInApproach = (
     partId: string,
     entryPt: Point2D,
@@ -1317,6 +1362,9 @@ export function computeToolpath(
   ): Point2D | null => {
     const rampMm = Math.max(0, settings.leadInRampMm || 0);
     if (rampMm <= 1e-4) return null;
+
+    const minPad = 0.8;
+    const tree = getObstacleTree();
 
     for (const scale of [1, 0.6, 0.3]) {
       const d = rampMm * scale;
@@ -1334,18 +1382,15 @@ export function computeToolpath(
         continue;
       }
 
-      let blocked = false;
-      for (const obs of obstacles) {
-        if (isPointInPolygon(cand, obs.pts)) {
-          blocked = true;
-          break;
-        }
-        if (segmentCrossesPolygonInterior(cand, entryPt, obs.pts, obs.bb)) {
-          blocked = true;
-          break;
-        }
+      const qMinX = Math.min(cand.x, entryPt.x) - minPad;
+      const qMinY = Math.min(cand.y, entryPt.y) - minPad;
+      const qMaxX = Math.max(cand.x, entryPt.x) + minPad;
+      const qMaxY = Math.max(cand.y, entryPt.y) + minPad;
+
+      const blocked = tree.someBoxHit(qMinX, qMinY, qMaxX, qMaxY, (obs) => {
+        if (isPointInPolygon(cand, obs.pts)) return true;
+        if (segmentCrossesPolygonInterior(cand, entryPt, obs.pts, obs.bb)) return true;
         if (obs.id !== partId) {
-          const minPad = 0.8;
           if (
             cand.x >= obs.bb.minX - minPad &&
             cand.x <= obs.bb.maxX + minPad &&
@@ -1354,14 +1399,13 @@ export function computeToolpath(
           ) {
             for (let i = 0; i < obs.pts.length; i++) {
               if (pointToSegmentDist(cand, obs.pts[i], obs.pts[(i + 1) % obs.pts.length]) < minPad) {
-                blocked = true;
-                break;
+                return true;
               }
             }
           }
         }
-        if (blocked) break;
-      }
+        return false;
+      });
 
       if (!blocked) return cand;
     }
@@ -1428,7 +1472,7 @@ export function computeToolpath(
     return true;
   };
 
-  const emittedLoops: Array<{ partId: string; pts: Point2D[]; bb: BoundingBox }> = [];
+  const emittedLoopIndex = new BoundingBoxSpatialIndex<{ partId: string; pts: Point2D[]; bb: BoundingBox }>(48);
 
   const emitOuterPerimeter = (
     arcPts: Point2D[],
@@ -1441,6 +1485,7 @@ export function computeToolpath(
     }
     const outerPoly = worldMap.get(part.id)!;
     const wHoles = holesMap.get(part.id)!;
+    const obstacleTree = getObstacleTree();
     let currentRun: Point2D[] = [arcPts[0]];
     for (let k = 1; k < arcPts.length - 1; k++) {
       const prevPt = arcPts[k - 1];
@@ -1453,15 +1498,16 @@ export function computeToolpath(
         outerPoly,
         wHoles,
         part.id,
-        obstacles,
+        obstacleTree,
         settings,
-        emittedLoops,
+        emittedLoopIndex,
       );
       currentRun.push(currPt);
       if (loopPts) {
         emitFn('perimeter', currentRun, part);
         emitFn('loop', loopPts, part);
-        emittedLoops.push({ partId: part.id, pts: loopPts, bb: getBoundingBox(loopPts) });
+        const loopBb = getBoundingBox(loopPts);
+        emittedLoopIndex.insert({ partId: part.id, pts: loopPts, bb: loopBb }, loopBb);
         currentRun = [currPt];
       }
     }
@@ -1683,29 +1729,9 @@ export function computeToolpath(
           const fwdArc = fwdIndices.map((idx) => wPts[idx]);
           forwardDirs.push(true);
 
-          if (emitToOutput && withDetours && wHoles.length === 1) {
-            const { holeVertexIdx } = chooseBestHoleFirstEntry(
-              cutPart,
-              wPts,
-              wHoles,
-              localCursor,
-              nextCenter,
-              settings.respectPinnedCorners,
-            );
-            const hole = wHoles[0];
-            const holeEntry = hole[holeVertexIdx];
-            localEmit('slit', [entryPt, holeEntry], cutPart);
-            const holeLoop: Point2D[] = [];
-            for (let m = 0; m <= hole.length; m++) {
-              holeLoop.push(hole[(holeVertexIdx + m) % hole.length]);
-            }
-            localEmit('perimeter', holeLoop, cutPart);
-            localEmit('slit', [holeEntry, entryPt], cutPart);
-            emitOuterPerimeter(fwdArc, cutPart, localEmit);
-            remainingHolesByPart.set(part.id, []);
-          } else if (emitToOutput && withDetours && wHoles.length > 0) {
+          if (emitToOutput && withDetours && wHoles.length > 0) {
             const allHoles = wHoles.map((_, h) => h);
-            const fwdAtt = computeHoleAttachmentsForArc(cutPart, wPts, wHoles, allHoles, fwdArc, fwdIndices, true);
+            const fwdAtt = computeVerticalHoleAttachments(wPts, wHoles, allHoles, fwdArc);
             emitArcWithHoleSlits(fwdArc, fwdAtt, cutPart, localEmit, (pts, p) => emitOuterPerimeter(pts, p, localEmit));
             remainingHolesByPart.set(part.id, []);
           } else if (emitToOutput) {
@@ -1799,44 +1825,18 @@ export function computeToolpath(
           localCursor = cursor;
         } else {
           const wPts = worldMap.get(part.id)!;
-          const wHoles = holesMap.get(part.id)!;
-          if (withDetours && wHoles.length === 1) {
-            const { choice: ch, customOuterPt, edgeStartIdx } = chooseBestHoleFirstEntry(
-              cutPart,
-              wPts,
-              wHoles,
-              localCursor,
-              nextTarget,
-              settings.respectPinnedCorners,
-            );
-            const pt = customOuterPt ?? wPts[ch.entryIdx];
-            const outDir =
-              customOuterPt && edgeStartIdx !== undefined
-                ? computeEdgeOutwardDir(wPts, edgeStartIdx)
-                : computePolygonVertexOutwardDir(wPts, ch.entryIdx);
-            localTravelToEntry(
-              i === 0 ? 'lead_in' : 'bridge',
-              cutPart,
-              pt,
-              outDir,
-              getCustomTravelWaypoints(i > 0 ? ordered[i - 1].id : undefined, part.id),
-            );
-            if (localRouteFailed) break;
-            localCursor = { ...pt };
-          } else {
-            const ch = chooseBestSingleCorner(cutPart, wPts, localCursor, nextTarget, settings.respectPinnedCorners);
-            const pt = wPts[ch.entryIdx];
-            const outDir = computePolygonVertexOutwardDir(wPts, ch.entryIdx);
-            localTravelToEntry(
-              i === 0 ? 'lead_in' : 'bridge',
-              cutPart,
-              pt,
-              outDir,
-              getCustomTravelWaypoints(i > 0 ? ordered[i - 1].id : undefined, part.id),
-            );
-            if (localRouteFailed) break;
-            localCursor = { ...pt };
-          }
+          const ch = chooseBestSingleCorner(cutPart, wPts, localCursor, nextTarget, settings.respectPinnedCorners);
+          const pt = wPts[ch.entryIdx];
+          const outDir = computePolygonVertexOutwardDir(wPts, ch.entryIdx);
+          localTravelToEntry(
+            i === 0 ? 'lead_in' : 'bridge',
+            cutPart,
+            pt,
+            outDir,
+            getCustomTravelWaypoints(i > 0 ? ordered[i - 1].id : undefined, part.id),
+          );
+          if (localRouteFailed) break;
+          localCursor = { ...pt };
         }
       }
 
@@ -1913,8 +1913,70 @@ export function computeToolpath(
       });
     }
 
-    let bestK = Math.max(minPinnedStemCount, n - 1);
-    let bestKScore = Infinity;
+    // Ensure any dry-run split stem does not route wire beneath uncompleted stem parts
+    // or produce non-vertical hole slits on split holed stem parts.
+    const isValidSplitStem = (stemCount: number): boolean => {
+      if (stemCount === 0) return true;
+      const savedLen = segments.length;
+      const savedRep = partReports.length;
+      const savedDist = totalDist;
+      const savedCur = cursor;
+      const savedUnrouted = unroutedTravelCount;
+      const savedBlocked = pathBlocked;
+      runSplitPassWithK(stemCount, true, allowDetours);
+      const emitted = segments.slice(savedLen);
+      // Restore state
+      segments.length = savedLen;
+      partReports.length = savedRep;
+      totalDist = savedDist;
+      cursor = savedCur;
+      unroutedTravelCount = savedUnrouted;
+      pathBlocked = savedBlocked;
+
+      const lastSegByPart = new Map<string, number>();
+      emitted.forEach((seg, sIdx) => {
+        if (seg.partId && (seg.kind === 'perimeter' || seg.kind === 'loop' || seg.kind === 'slit')) {
+          lastSegByPart.set(seg.partId, sIdx);
+        }
+      });
+      for (let sIdx = 0; sIdx < emitted.length; sIdx++) {
+        const seg = emitted[sIdx];
+        if (seg.blocked) return false;
+        if (seg.points.length < 2) continue;
+        if (seg.kind === 'slit') {
+          const p0 = seg.points[0];
+          const p1 = seg.points[seg.points.length - 1];
+          const dy = Math.abs(p0.y - p1.y);
+          const dx = Math.abs(p0.x - p1.x);
+          if (dy <= 0.1 || dx > Math.max(1.5, dy * 0.15)) {
+            return false;
+          }
+        }
+        if (seg.kind !== 'lead_in' && seg.kind !== 'bridge' && seg.kind !== 'return' && seg.kind !== 'slit') {
+          continue;
+        }
+        for (let k = 0; k + 1 < seg.points.length; k++) {
+          const a = seg.points[k];
+          const b = seg.points[k + 1];
+          const segMinX = Math.min(a.x, b.x);
+          const segMaxX = Math.max(a.x, b.x);
+          const segMinY = Math.min(a.y, b.y);
+          for (let stemIdx = 0; stemIdx < stemCount; stemIdx++) {
+            const stemPart = ordered[stemIdx];
+            if (seg.partId === stemPart.id) continue;
+            const finishIdx = lastSegByPart.get(stemPart.id) ?? -1;
+            if (finishIdx >= 0 && sIdx >= finishIdx) continue;
+            const stemBb = obstacles[stemIdx].bb;
+            if (segMaxX > stemBb.minX + 0.5 && segMinX < stemBb.maxX - 0.5 && segMinY < stemBb.minY - 0.5) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
+
+    let bestK = minPinnedStemCount;
     const kCandidates: number[] = allowDetours || n <= 2
       ? Array.from({ length: n - minPinnedStemCount + 1 }, (_, offset) => minPinnedStemCount + offset)
       : Array.from(
@@ -1925,11 +1987,14 @@ export function computeToolpath(
             n,
           ]),
         );
-    for (const k of kCandidates) {
-      const travelLength = runSplitPassWithK(k, false, false);
-      if (travelLength < bestKScore) {
-        bestKScore = travelLength;
+    const rankedK = kCandidates
+      .map((k) => ({ k, len: runSplitPassWithK(k, false, false) }))
+      .sort((a, b) => a.len - b.len);
+    for (const { k, len } of rankedK) {
+      if (!Number.isFinite(len)) continue;
+      if (!allowDetours || isValidSplitStem(k)) {
         bestK = k;
+        break;
       }
     }
 

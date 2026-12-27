@@ -1,5 +1,5 @@
 import type { MachineSettings, PartContour, Point2D } from '../types/cad';
-import { createPartContour, getBoundingBox, getWorldPoints } from './geometry';
+import { createPartContour, getBoundingBox, getWorldPoints, hasTopSharpCornerAtAngle } from './geometry';
 import { packUnlockedParts, simplifyLoop } from './optimizerNesting';
 
 const rotate = (p: Point2D, deg: number): Point2D => {
@@ -76,7 +76,19 @@ export function packAsPairs(parts: PartContour[], settings: MachineSettings): Pa
   const units: PartContour[] = [];
   for (const group of groups.values()) {
     const pair = group.length > 1 ? findPair(group[0], gap) : null;
-    const usable = pair && (settings.rotationMode !== 'step90' || Math.abs(pair.deg / 90 - Math.round(pair.deg / 90)) < 0.01);
+    const sharpMemberCount = group[0].corners.some((c) => c.isSharp);
+    const pairHasValidSharpTop =
+      !pair ||
+      !sharpMemberCount ||
+      [0, 90, 180, 270].some(
+        (uDeg) =>
+          hasTopSharpCornerAtAngle(group[0], pair.deg + uDeg, group[0].transform.flipX) &&
+          hasTopSharpCornerAtAngle(group[1], pair.deg + 180 + uDeg, group[1].transform.flipX),
+      );
+    const usable =
+      pair &&
+      pairHasValidSharpTop &&
+      (settings.rotationMode !== 'step90' || Math.abs(pair.deg / 90 - Math.round(pair.deg / 90)) < 0.01);
     for (let i = 0; i < group.length; i += 2) {
       if (!pair || !usable || i + 1 >= group.length) {
         units.push(...group.slice(i, i + 2));
@@ -107,7 +119,7 @@ export function packAsPairs(parts: PartContour[], settings: MachineSettings): Pa
     [...units, ...parts.filter((p) => p.locked)],
     { ...settings, rotationMode: 'step90', allowMirroring: false },
   );
-  return packed.flatMap((unit) => {
+  const result = packed.flatMap((unit) => {
     const list = members.get(unit.id);
     if (!list) return [unit];
     return list.map((m) => {
@@ -123,4 +135,9 @@ export function packAsPairs(parts: PartContour[], settings: MachineSettings): Pa
       };
     });
   });
+  // If orthogonal rotation of a paired hull left any cornered member on a smooth curve top, skip pairing.
+  const lostSharpTop = result.some(
+    (p) => p.corners.some((c) => c.isSharp) && !hasTopSharpCornerAtAngle(p, p.transform.rotationDeg, p.transform.flipX),
+  );
+  return lostSharpTop ? null : result;
 }

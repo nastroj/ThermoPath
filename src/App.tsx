@@ -99,6 +99,12 @@ export default function App() {
 
   useEffect(() => {
     const handleResize = () => {
+      const activeEl = document.activeElement;
+      const isEditingInput =
+        activeEl instanceof HTMLElement &&
+        (activeEl.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName));
+      if (isEditingInput) return;
+
       const isNarrowMobile = window.innerWidth < 640 && window.innerHeight > window.innerWidth;
       const isMobile = window.innerWidth < 1024 || window.innerHeight < 600;
       setIsMobileViewport(isMobile);
@@ -128,6 +134,20 @@ export default function App() {
   const updateProgressDist = useCallback((distMm: number) => {
     progressDistRef.current = distMm;
     setProgressDistMm(distMm);
+  }, []);
+
+  const resetSimulation = useCallback(() => {
+    lastFrameRef.current = null;
+    setIsPlaying(false);
+    updateProgressDist(0);
+  }, [updateProgressDist]);
+
+  const handleChangeView = useCallback((nextView: AppView) => {
+    if (nextView !== 'workspace') {
+      lastFrameRef.current = null;
+      setIsPlaying(false);
+    }
+    setActiveView(nextView);
   }, []);
 
   // Autosave the job so a reload does not lose it
@@ -175,7 +195,9 @@ export default function App() {
     }
 
     let rafId = 0;
+    let cancelled = false;
     const step = (now: number) => {
+      if (cancelled) return;
       if (lastFrameRef.current === null) {
         lastFrameRef.current = now;
       }
@@ -196,7 +218,11 @@ export default function App() {
     };
 
     rafId = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelled = true;
+      lastFrameRef.current = null;
+      cancelAnimationFrame(rafId);
+    };
   }, [
     isPlaying,
     toolpath.totalLengthMm,
@@ -318,8 +344,7 @@ export default function App() {
           setParts((prev) => [...prev, ...addedParts]);
           setSelectedPartId(addedParts[0].id);
           setLastSummary(null);
-          setProgressDistMm(0);
-          setIsPlaying(false);
+          resetSimulation();
           const uniqueUnits = Array.from(new Set(unitNotes)).join(', ');
           const msg =
             warnings.length > 0
@@ -340,12 +365,14 @@ export default function App() {
       settings.bedHeight,
       settings.clearanceMm,
       pushHistory,
+      resetSimulation,
     ],
   );
 
   const handleOptimize = useCallback(async () => {
     if (parts.length === 0 || isOptimizingRef.current) return;
     isOptimizingRef.current = true;
+    resetSimulation();
     const prevParts = cloneParts(parts);
     const activeSettings = settings;
     setOptimizingJob({
@@ -360,8 +387,7 @@ export default function App() {
       pushHistory(prevParts);
       setParts(result.parts);
       setLastSummary(result.summary);
-      setProgressDistMm(0);
-      setIsPlaying(false);
+      resetSimulation();
       setImportStatus(null);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Path optimization failed.';
@@ -370,7 +396,7 @@ export default function App() {
       isOptimizingRef.current = false;
       setOptimizingJob(null);
     }
-  }, [parts, settings, pushHistory]);
+  }, [parts, settings, pushHistory, resetSimulation]);
 
   const handleUndo = useCallback(() => {
     setUndoStack((prev) => {
@@ -834,14 +860,14 @@ export default function App() {
     setActiveTool('select');
     setSelectedPartId(null);
     setLastSummary(null);
-    setProgressDistMm(0);
-    setIsPlaying(false);
+    resetSimulation();
     setImportStatus({ kind: 'ok', message: 'Cleared bed for new file. Press Undo (Ctrl+Z) to restore.' });
-  }, [parts, pushHistory]);
+  }, [parts, pushHistory, resetSimulation]);
 
   const handleLoadSample = useCallback(
     async (sample: SampleSet, shouldOptimize: boolean) => {
       if (isOptimizingRef.current) return;
+      resetSimulation();
       setRouteEdit(null);
       setActiveTool('select');
       const prevParts = cloneParts(parts);
@@ -852,8 +878,7 @@ export default function App() {
         setParts(loaded);
         setLastSummary(null);
         setSelectedPartId(null);
-        setProgressDistMm(0);
-        setIsPlaying(false);
+        resetSimulation();
         setImportStatus({ kind: 'ok', message: `Loaded "${sample.title}" (${sample.partCount} parts).` });
         setActiveView('workspace');
         return;
@@ -870,8 +895,7 @@ export default function App() {
         setParts(result.parts);
         setLastSummary(result.summary);
         setSelectedPartId(null);
-        setProgressDistMm(0);
-        setIsPlaying(false);
+        resetSimulation();
         setImportStatus({ kind: 'ok', message: `Loaded "${sample.title}" (${sample.partCount} parts).` });
         setActiveView('workspace');
       } catch (err) {
@@ -882,7 +906,7 @@ export default function App() {
         setOptimizingJob(null);
       }
     },
-    [parts, settings, pushHistory],
+    [parts, settings, pushHistory, resetSimulation],
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -895,15 +919,21 @@ export default function App() {
   }, [toolpath.totalLengthMm, updateProgressDist]);
 
   const handleRestartSim = useCallback(() => {
-    setIsPlaying(false);
-    updateProgressDist(0);
-  }, [updateProgressDist]);
+    resetSimulation();
+  }, [resetSimulation]);
+
+  const handleCloseSidebar = useCallback(() => {
+    setSidebarOpen(false);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      requestAnimationFrame(() => inspectorButtonRef.current?.focus());
+    }
+  }, []);
 
   return (
     <div className="h-dvh w-full flex flex-col overflow-hidden bg-slate-50 text-slate-900">
       <TopBar
         activeView={activeView}
-        onChangeView={setActiveView}
+        onChangeView={handleChangeView}
         activeTool={activeTool}
         snapEnabled={settings.snapEnabled}
         gridSnapMm={settings.gridSnapMm}
@@ -935,7 +965,7 @@ export default function App() {
         onEditTravelRoute={handleEditTravelRoute}
         onToggleLock={handleToggleLock}
         onDeletePart={handleDeletePart}
-        onQuickExport={() => setActiveView('export')}
+        onQuickExport={() => handleChangeView('export')}
         showPortraitRotate={isMobileViewport || isPortraitCanvas}
         autoRotatePortrait={autoRotatePortrait}
         onToggleRotatePortrait={handleToggleRotatePortrait}
@@ -1018,12 +1048,7 @@ export default function App() {
               onClearPin={(id) => handleSetPinnedCorner(id, null)}
               onSetPinnedCorner={handleSetPinnedCorner}
               onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
-              onClose={() => {
-                setSidebarOpen(false);
-                if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-                  requestAnimationFrame(() => inspectorButtonRef.current?.focus());
-                }
-              }}
+              onClose={handleCloseSidebar}
             />
           )}
         </main>

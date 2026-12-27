@@ -16,19 +16,21 @@ import type {
 import {
   dist,
   getBoundingBox,
+  getCachedOffsetClosedContour,
   getWorldHoles,
   getWorldPoints,
   isPolygonInBed,
-  offsetClosedContour,
   pointToSegmentDist,
   polygonsOverlapOrTooClose,
   segmentCrossesPolygonInterior,
   segmentsIntersect,
+  transformPoint,
 } from './geometry';
 import {
   MIN_CUT_PATH_CLEARANCE_MM,
   TOP_FINISH_TOLERANCE_MM,
 } from './optimizerPath';
+import { FlatBoxRTree } from './spatialIndex';
 
 interface CutPathEdge {
   segmentIndex: number;
@@ -244,6 +246,43 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
           }
         }
 
+        // Skip acute-corner / kerf-bevel edges meeting across the same part's closed entry/exit
+        // junction when the outer loop was split by an inner hole detour or corner loop.
+        if (
+          edge.segment.partId === previous.segment.partId &&
+          edge.segment.partId !== undefined &&
+          edge.segment.kind === 'perimeter' &&
+          previous.segment.kind === 'perimeter' &&
+          edge.segmentIndex !== previous.segmentIndex &&
+          !overlapsBeyondEndpoint(edge, previous) &&
+          !segmentsIntersect(edge.start, edge.end, previous.start, previous.end, true)
+        ) {
+          const firstSeg = previous.segmentIndex < edge.segmentIndex ? previous.segment : edge.segment;
+          const secondSeg = previous.segmentIndex < edge.segmentIndex ? edge.segment : previous.segment;
+          const firstEdge = previous.segmentIndex < edge.segmentIndex ? previous : edge;
+          const secondEdge = previous.segmentIndex < edge.segmentIndex ? edge : previous;
+          const closureStart = firstSeg.points[0];
+          const closureEnd = secondSeg.points[secondSeg.points.length - 1];
+          const allSamePartBetween = (() => {
+            const lo = Math.min(previous.segmentIndex, edge.segmentIndex);
+            const hi = Math.max(previous.segmentIndex, edge.segmentIndex);
+            for (let k = lo + 1; k < hi; k++) {
+              if (toolpath.segments[k].partId !== edge.segment.partId) return false;
+            }
+            return true;
+          })();
+          if (
+            allSamePartBetween &&
+            closureStart !== undefined &&
+            closureEnd !== undefined &&
+            dist(closureStart, closureEnd) < 1e-2 &&
+            firstEdge.arcStartMm <= 25 &&
+            secondSeg.lengthMm - secondEdge.arcEndMm <= 25
+          ) {
+            continue;
+          }
+        }
+
         const clearanceMm = cutPathEdgeDistance(edge, previous);
         if (clearanceMm >= MIN_CUT_PATH_CLEARANCE_MM - 1e-3) continue;
 
@@ -292,11 +331,18 @@ export function validateLayoutAndToolpath(
   const kerfOffsetMm = Math.max(0, settings.kerfWidthMm || 0) * 0.5;
   const polys = orderedParts.map((p) => {
     const rawPts = getWorldPoints(p);
-    const rawHoles = getWorldHoles(p);
-    const pts = kerfOffsetMm > 1e-4 ? offsetClosedContour(rawPts, kerfOffsetMm).points : rawPts;
+    const pts = kerfOffsetMm > 1e-4
+      ? getCachedOffsetClosedContour(p.localPoints, kerfOffsetMm).points.map((pt) =>
+          transformPoint(pt, p.transform),
+        )
+      : rawPts;
     const holes = kerfOffsetMm > 1e-4
-      ? rawHoles.map((h) => offsetClosedContour(h, -kerfOffsetMm).points)
-      : rawHoles;
+      ? (p.localHoles ?? []).map((lh) =>
+          getCachedOffsetClosedContour(lh, -kerfOffsetMm).points.map((pt) =>
+            transformPoint(pt, p.transform),
+          ),
+        )
+      : getWorldHoles(p);
     return {
       part: p,
       pts,
@@ -315,25 +361,36 @@ export function validateLayoutAndToolpath(
     }
   }
 
+  const indexedPolys = polys.map((item, idx) => ({ ...item, idx }));
+  const rawTree = FlatBoxRTree.fromItems(indexedPolys, (item) => item.rawBb);
+  const cutTree = FlatBoxRTree.fromItems(polys, (item) => item.bb);
+
+  const overlapMargin = Math.max(0, settings.clearanceMm * 0.25);
   const overlappingPairs: OverlapPairIssue[] = [];
-  for (let i = 0; i < polys.length; i++) {
-    for (let j = i + 1; j < polys.length; j++) {
-      if (
-        polygonsOverlapOrTooClose(
-          polys[i].rawPts,
-          polys[i].rawBb,
-          polys[j].rawPts,
-          polys[j].rawBb,
-          Math.max(0, settings.clearanceMm * 0.25),
-        )
-      ) {
-        overlappingPairs.push({
-          partAId: polys[i].part.id,
-          partBId: polys[j].part.id,
-          partAName: polys[i].part.name,
-          partBName: polys[j].part.name,
-        });
-      }
+  for (let i = 0; i < indexedPolys.length; i++) {
+    const a = indexedPolys[i];
+    const hitIndices: number[] = [];
+    rawTree.forEachBoxHit(
+      a.rawBb.minX - overlapMargin,
+      a.rawBb.minY - overlapMargin,
+      a.rawBb.maxX + overlapMargin,
+      a.rawBb.maxY + overlapMargin,
+      (b) => {
+        if (b.idx <= i) return;
+        if (polygonsOverlapOrTooClose(a.rawPts, a.rawBb, b.rawPts, b.rawBb, overlapMargin)) {
+          hitIndices.push(b.idx);
+        }
+      },
+    );
+    if (hitIndices.length > 1) hitIndices.sort((x, y) => x - y);
+    for (let k = 0; k < hitIndices.length; k++) {
+      const b = indexedPolys[hitIndices[k]];
+      overlappingPairs.push({
+        partAId: a.part.id,
+        partBId: b.part.id,
+        partAName: a.part.name,
+        partBName: b.part.name,
+      });
     }
   }
 
@@ -344,7 +401,7 @@ export function validateLayoutAndToolpath(
     for (let k = 0; k + 1 < seg.points.length; k++) {
       const a = seg.points[k];
       const b = seg.points[k + 1];
-      for (const item of polys) {
+      cutTree.forEachSegmentHit(a.x, a.y, b.x, b.y, 0.02, (item) => {
         if (segmentCrossesPolygonInterior(a, b, item.pts, item.bb)) {
           bridgeCrossings.push({
             segmentIndex: segIdx,
@@ -354,21 +411,31 @@ export function validateLayoutAndToolpath(
             to: b,
           });
         }
-      }
+      });
     }
   });
 
-  // 1. Hard upper-part-first precedence rule
+  // 1. Hard upper-part-first precedence rule (O(N) suffixMaxY filter skips valid prefixes immediately)
   const upperPartFirstViolations: UpperPartFirstViolation[] = [];
-  for (let i = 0; i < polys.length; i++) {
-    for (let j = i + 1; j < polys.length; j++) {
-      if (polys[j].bb.maxY > polys[i].bb.maxY + TOP_FINISH_TOLERANCE_MM) {
-        upperPartFirstViolations.push({
-          partId: polys[j].part.id,
-          partName: polys[j].part.name,
-          earlierPartId: polys[i].part.id,
-          earlierPartName: polys[i].part.name,
-        });
+  if (polys.length > 1) {
+    const suffixMaxY = new Float64Array(polys.length);
+    suffixMaxY[polys.length - 1] = polys[polys.length - 1].bb.maxY;
+    for (let i = polys.length - 2; i >= 0; i--) {
+      const prevMax = suffixMaxY[i + 1];
+      const currMax = polys[i].bb.maxY;
+      suffixMaxY[i] = currMax > prevMax ? currMax : prevMax;
+    }
+    for (let i = 0; i < polys.length - 1; i++) {
+      if (suffixMaxY[i + 1] <= polys[i].bb.maxY + TOP_FINISH_TOLERANCE_MM) continue;
+      for (let j = i + 1; j < polys.length; j++) {
+        if (polys[j].bb.maxY > polys[i].bb.maxY + TOP_FINISH_TOLERANCE_MM) {
+          upperPartFirstViolations.push({
+            partId: polys[j].part.id,
+            partName: polys[j].part.name,
+            earlierPartId: polys[i].part.id,
+            earlierPartName: polys[i].part.name,
+          });
+        }
       }
     }
   }
@@ -439,36 +506,43 @@ export function validateLayoutAndToolpath(
   const seenUnderKeys = new Set<string>();
   toolpath.segments.forEach((seg, segIdx) => {
     if (seg.points.length < 2) return;
+    const isTravelOrSlit =
+      seg.kind === 'lead_in' ||
+      seg.kind === 'bridge' ||
+      seg.kind === 'return' ||
+      seg.kind === 'slit';
     for (let k = 0; k + 1 < seg.points.length; k++) {
       const a = seg.points[k];
       const b = seg.points[k + 1];
       const segMinX = Math.min(a.x, b.x);
       const segMaxX = Math.max(a.x, b.x);
       const segMinY = Math.min(a.y, b.y);
-      for (const item of polys) {
-        if (seg.partId === item.part.id) continue;
-        const finishIdx = lastSegIdxByPart.get(item.part.id) ?? -1;
-        if (finishIdx >= 0 && segIdx >= finishIdx) continue;
-        const underKey = `${item.part.id}:${segIdx}`;
-        if (seenUnderKeys.has(underKey)) continue;
+      const segMaxY = Math.max(a.y, b.y);
+      cutTree.forEachBoxHit(
+        segMinX - 0.01,
+        segMinY - 0.01,
+        segMaxX + 0.01,
+        isTravelOrSlit ? Infinity : segMaxY + 0.01,
+        (item) => {
+          if (seg.partId === item.part.id) return;
+          const finishIdx = lastSegIdxByPart.get(item.part.id) ?? -1;
+          if (finishIdx >= 0 && segIdx >= finishIdx) return;
+          const underKey = `${item.part.id}:${segIdx}`;
+          if (seenUnderKeys.has(underKey)) return;
 
-        const isTravelOrSlit =
-          seg.kind === 'lead_in' ||
-          seg.kind === 'bridge' ||
-          seg.kind === 'return' ||
-          seg.kind === 'slit';
-        const overlapsX = segMaxX > item.bb.minX + 0.5 && segMinX < item.bb.maxX - 0.5;
-        const passesUnder = isTravelOrSlit && overlapsX && segMinY < item.bb.minY - 0.5;
-        const entersInterior = segmentCrossesPolygonInterior(a, b, item.pts, item.bb);
-        if (passesUnder || entersInterior) {
-          seenUnderKeys.add(underKey);
-          uncompletedPartWirePassViolations.push({
-            partId: item.part.id,
-            partName: item.part.name,
-            crossingSegmentIndex: segIdx,
-          });
-        }
-      }
+          const overlapsX = segMaxX > item.bb.minX + 0.5 && segMinX < item.bb.maxX - 0.5;
+          const passesUnder = isTravelOrSlit && overlapsX && segMinY < item.bb.minY - 0.5;
+          const entersInterior = segmentCrossesPolygonInterior(a, b, item.pts, item.bb);
+          if (passesUnder || entersInterior) {
+            seenUnderKeys.add(underKey);
+            uncompletedPartWirePassViolations.push({
+              partId: item.part.id,
+              partName: item.part.name,
+              crossingSegmentIndex: segIdx,
+            });
+          }
+        },
+      );
     }
   });
 

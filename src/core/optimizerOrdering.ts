@@ -9,15 +9,16 @@ import {
   dist,
   getBoundingBox,
   getPartCenterOfGravity,
+  getSharpCornerTopAngles,
   getWorldHoles,
   getWorldPoints,
+  hasTopSharpCornerAtAngle,
   isPolygonInBed,
   normalizeAngleDeg,
   normalizeVec,
   polygonsOverlapOrTooClose,
   segmentCrossesPolygonInterior,
   transformPoint,
-  bboxesOverlap,
 } from './geometry';
 import { simplifyLoop } from './optimizerNesting';
 import {
@@ -27,8 +28,9 @@ import {
   computeToolpath,
   getStartAnchor,
 } from './optimizerPath';
+import { BoundingBoxSpatialIndex, FlatBoxRTree } from './spatialIndex';
 
-/** Fast bridge-crossing count without redundant all-pairs part overlap checks */
+/** Fast bridge-crossing count using R-tree segment queries */
 function countBridgeCrossingsFast(
   parts: PartContour[],
   toolpath: ComputedToolpath,
@@ -37,17 +39,18 @@ function countBridgeCrossingsFast(
     const pts = simplifyLoop(getWorldPoints(p), 20);
     return { pts, bb: getBoundingBox(pts) };
   });
+  const polyTree = FlatBoxRTree.fromItems(polys, (item) => item.bb);
   let count = 0;
   for (const seg of toolpath.segments) {
     if (seg.kind !== 'bridge' && seg.kind !== 'lead_in' && seg.kind !== 'return') continue;
     for (let k = 0; k + 1 < seg.points.length; k++) {
       const a = seg.points[k];
       const b = seg.points[k + 1];
-      for (const item of polys) {
+      polyTree.forEachSegmentHit(a.x, a.y, b.x, b.y, 0.02, (item) => {
         if (segmentCrossesPolygonInterior(a, b, item.pts, item.bb)) {
           count++;
         }
-      }
+      });
     }
   }
   return count;
@@ -103,25 +106,37 @@ function rotationForCornerFacing(
 }
 
 /** Nearest-neighbor + 2-opt swap ordering across part sequence with hard upper-part-first precedence */
-export function optimizeSequenceOrder(
+export function optimizeSequenceOrderWithToolpath(
   parts: PartContour[],
   settings: MachineSettings,
   refineWithExact = true,
-): PartContour[] {
-  if (parts.length <= 1) return parts.map((p, i) => ({ ...p, order: i }));
+): { parts: PartContour[]; toolpath: ComputedToolpath | null } {
+  if (parts.length <= 1) {
+    return { parts: parts.map((p, i) => ({ ...p, order: i })), toolpath: null };
+  }
+
+  const maxYById = new Map<string, number>();
+  const minXById = new Map<string, number>();
+  for (const p of parts) {
+    const bb = getBoundingBox(getWorldPoints(p));
+    maxYById.set(p.id, bb.maxY);
+    minXById.set(p.id, bb.minX);
+  }
 
   const hasUpperPartViolation = (seq: PartContour[]) => {
+    let minEarlierMaxY = Infinity;
     for (let i = 0; i < seq.length; i++) {
-      const bbA = getBoundingBox(getWorldPoints(seq[i]));
-      for (let j = i + 1; j < seq.length; j++) {
-        const bbB = getBoundingBox(getWorldPoints(seq[j]));
-        if (bbB.maxY > bbA.maxY + 1.5) return true;
-      }
+      const my = maxYById.get(seq[i].id) ?? -Infinity;
+      if (my > minEarlierMaxY + TOP_FINISH_TOLERANCE_MM) return true;
+      if (my < minEarlierMaxY) minEarlierMaxY = my;
     }
     return false;
   };
 
-  const remaining = [...parts];
+  // Pre-sort remaining descending by maxY so the hard top-down frontier is a short contiguous prefix
+  const remaining = [...parts].sort(
+    (a, b) => (maxYById.get(b.id) ?? 0) - (maxYById.get(a.id) ?? 0),
+  );
   const anchor = getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight);
   const ordered: PartContour[] = [];
   const getEntryPoint = (part: PartContour, from: Point2D) => {
@@ -148,20 +163,15 @@ export function optimizeSequenceOrder(
     return worldPoints[choice.entryIdx];
   };
 
-  const maxYById = new Map(parts.map((p) => [p.id, getBoundingBox(getWorldPoints(p)).maxY]));
   let currentPt = anchor;
   while (remaining.length > 0) {
-    // Hard top-down frontier: only pick from parts within 1.5 mm of the highest remaining part
-    let maxRemY = -Infinity;
-    for (const p of remaining) {
-      const my = maxYById.get(p.id) ?? -Infinity;
-      if (my > maxRemY) maxRemY = my;
-    }
+    const maxRemY = maxYById.get(remaining[0].id) ?? -Infinity;
+    const minFrontierY = maxRemY - TOP_FINISH_TOLERANCE_MM;
     let bestIdx = 0;
     let bestScore = Infinity;
     for (let i = 0; i < remaining.length; i++) {
       const my = maxYById.get(remaining[i].id) ?? -Infinity;
-      if (my < maxRemY - TOP_FINISH_TOLERANCE_MM) continue;
+      if (my < minFrontierY) break;
       const entryPt = getEntryPoint(remaining[i], currentPt);
       const d = dist(currentPt, entryPt);
       if (d < bestScore) {
@@ -185,9 +195,10 @@ export function optimizeSequenceOrder(
   let bestSeq = ordered;
   if (hasUpperPartViolation(bestSeq)) {
     bestSeq = [...parts].sort((a, b) => {
-      const bbA = getBoundingBox(getWorldPoints(a));
-      const bbB = getBoundingBox(getWorldPoints(b));
-      return bbB.maxY - bbA.maxY || bbA.minX - bbB.minX;
+      return (
+        (maxYById.get(b.id) ?? 0) - (maxYById.get(a.id) ?? 0) ||
+        (minXById.get(a.id) ?? 0) - (minXById.get(b.id) ?? 0)
+      );
     });
   }
 
@@ -219,23 +230,35 @@ export function optimizeSequenceOrder(
   const withOrder = (seq: PartContour[]) => seq.map((part, index) => ({ ...part, order: index }));
 
   if (!refineWithExact || bestSeq.every((part, idx) => part.id === ordered[idx].id)) {
-    return withOrder(bestSeq);
+    return { parts: withOrder(bestSeq), toolpath: null };
   }
 
-  const exactCostCache = new Map<string, number>();
+  const exactCache = new Map<string, { cost: number; tp: ComputedToolpath | null; seq: PartContour[] }>();
   const scoreOrderExact = (seq: PartContour[]) => {
-    if (hasUpperPartViolation(seq)) return Infinity;
+    const orderedSeq = withOrder(seq);
+    if (hasUpperPartViolation(seq)) return { cost: Infinity, tp: null as ComputedToolpath | null, seq: orderedSeq };
     const key = seq.map((part) => part.id).join('|');
-    const cached = exactCostCache.get(key);
+    const cached = exactCache.get(key);
     if (cached !== undefined) return cached;
-    const cost = toolpathRoutingCost(computeToolpath(withOrder(seq), settings, true), settings);
-    exactCostCache.set(key, cost);
-    return cost;
+    const tp = computeToolpath(orderedSeq, settings, true);
+    const entry = { cost: toolpathRoutingCost(tp, settings), tp, seq: orderedSeq };
+    exactCache.set(key, entry);
+    return entry;
   };
 
-  const nnCost = scoreOrderExact(ordered);
-  const optCost = scoreOrderExact(bestSeq);
-  return optCost < nnCost ? withOrder(bestSeq) : withOrder(ordered);
+  const nnRes = scoreOrderExact(ordered);
+  const optRes = scoreOrderExact(bestSeq);
+  const chosen = optRes.cost < nnRes.cost ? optRes : nnRes;
+  return { parts: chosen.seq, toolpath: chosen.tp };
+}
+
+/** Nearest-neighbor + 2-opt swap ordering across part sequence with hard upper-part-first precedence */
+export function optimizeSequenceOrder(
+  parts: PartContour[],
+  settings: MachineSettings,
+  refineWithExact = true,
+): PartContour[] {
+  return optimizeSequenceOrderWithToolpath(parts, settings, refineWithExact).parts;
 }
 
 /** Rotate unlocked parts in-place to align sharp entry corners straight toward incoming/outgoing bridge vectors */
@@ -267,7 +290,8 @@ export function refinePartRotationsForBridges(
   const evalGlobalCost = (list: PartContour[], useDetours: boolean) => {
     const tp = computeToolpath(list, settings, useDetours);
     const crossCount = useDetours ? 0 : countBridgeCrossingsFast(list, tp);
-    const smoothPenalty = (list.length - tp.sharpEntryCount) * 180;
+    // Avoiding burn marks on smooth curves always outweighs travel distance and gravity torque.
+    const smoothPenalty = (list.length - tp.sharpEntryCount) * 30_000;
     // Account for single-hole slit cutting length (in + out) so asymmetric parts like Letter A
     // rotate their shorter-slit corner toward the incoming bridge instead of cutting long diagonal slits!
     let slitCost = 0;
@@ -299,8 +323,25 @@ export function refinePartRotationsForBridges(
 
   let currentBestCost = evalGlobalCost(working, false);
 
+  const workingGeom = working.map((o) => {
+    const pts = getWorldPoints(o);
+    return { pts, bb: getBoundingBox(pts) };
+  });
+  let dimSum = 0;
+  for (const g of workingGeom) dimSum += Math.max(g.bb.width, g.bb.height);
+  const geomCellSize = Math.max(32, Math.min(180, Math.round((dimSum / Math.max(1, workingGeom.length)) + gap)));
+  const geomIndex = new BoundingBoxSpatialIndex<number>(geomCellSize);
+  const rebuildGeomIndex = () => {
+    geomIndex.clear();
+    for (let i = 0; i < workingGeom.length; i++) {
+      geomIndex.insert(i, workingGeom[i].bb);
+    }
+  };
+  rebuildGeomIndex();
+
   const passLimit = settings.allowMirroring || working.length > 5 ? 1 : 2;
   for (let pass = 0; pass < passLimit; pass++) {
+    let passChanged = false;
     for (let idx = 0; idx < working.length; idx++) {
       const part = working[idx];
       if (part.locked) continue;
@@ -317,19 +358,15 @@ export function refinePartRotationsForBridges(
       const originalFlipX = part.transform.flipX;
       const baseAngles = getCandidateAngles(settings, originalAngle);
       const flipOptions = settings.allowMirroring ? [false, true] : [originalFlipX];
+      const hasAnySharpCorner = part.corners.some((c) => c.isSharp);
 
       let bestX = originalX;
       let bestY = originalY;
       let bestAngle = originalAngle;
       let bestFlipX = originalFlipX;
       let bestCost = currentBestCost;
-
-      const others = working
-        .filter((o) => o.id !== part.id)
-        .map((o) => {
-          const pts = getWorldPoints(o);
-          return { pts, bb: getBoundingBox(pts) };
-        });
+      let bestPts = workingGeom[idx].pts;
+      let bestBb = workingGeom[idx].bb;
 
       const prevPt =
         idx === 0
@@ -353,6 +390,13 @@ export function refinePartRotationsForBridges(
 
       for (const flipX of flipOptions) {
         const candidateAngles = [...baseAngles];
+        if (settings.rotationMode !== 'locked' && sharpCandidates.length > 0) {
+          const sharpTop = getSharpCornerTopAngles(part, flipX);
+          for (const a of sharpTop.ortho) candidateAngles.push(a);
+          if (settings.rotationMode === 'free') {
+            for (const a of sharpTop.exact) candidateAngles.push(a);
+          }
+        }
         if (settings.rotationMode === 'free' && sharpCandidates.length > 0) {
           const flippedPart: PartContour = { ...part, transform: { ...part.transform, flipX } };
           for (const c of sharpCandidates.slice(0, 4)) {
@@ -389,8 +433,13 @@ export function refinePartRotationsForBridges(
             uniqueAngles.push(a);
           }
         }
+        // Smooth-top angles incur a +30,000 burn-mark penalty, so skip them whenever sharp-top angles exist
+        const sharpTopAngles = hasAnySharpCorner
+          ? uniqueAngles.filter((a) => hasTopSharpCornerAtAngle(part, a, flipX))
+          : [];
+        const anglesToTest = sharpTopAngles.length > 0 ? sharpTopAngles : uniqueAngles;
 
-        for (const ang of uniqueAngles) {
+        for (const ang of anglesToTest) {
           const normAng = normalizeAngleDeg(ang);
           let testT: PartTransform = {
             ...part.transform,
@@ -424,14 +473,19 @@ export function refinePartRotationsForBridges(
           }
 
           if (!isPolygonInBed(testPts, settings.bedWidth, settings.bedHeight, bedMargin)) continue;
-          let collides = false;
-          for (const o of others) {
-            if (!bboxesOverlap(testBb, o.bb, gap)) continue;
-            if (polygonsOverlapOrTooClose(testPts, testBb, o.pts, o.bb, gap)) {
-              collides = true;
-              break;
-            }
-          }
+          const collides = geomIndex.some(
+            testBb,
+            gap,
+            (otherIdx) =>
+              otherIdx !== idx &&
+              polygonsOverlapOrTooClose(
+                testPts,
+                testBb,
+                workingGeom[otherIdx].pts,
+                workingGeom[otherIdx].bb,
+                gap,
+              ),
+          );
           if (collides) continue;
 
           part.transform.x = testT.x;
@@ -445,16 +499,31 @@ export function refinePartRotationsForBridges(
             bestY = testT.y;
             bestAngle = normAng;
             bestFlipX = flipX;
+            bestPts = testPts;
+            bestBb = testBb;
           }
         }
       }
 
+      const partChanged =
+        Math.abs(bestAngle - originalAngle) > 0.5 ||
+        bestFlipX !== originalFlipX ||
+        Math.abs(bestX - originalX) > 0.5 ||
+        Math.abs(bestY - originalY) > 0.5;
+      if (partChanged) {
+        passChanged = true;
+      }
       part.transform.x = bestX;
       part.transform.y = bestY;
       part.transform.rotationDeg = bestAngle;
       part.transform.flipX = bestFlipX;
+      if (partChanged) {
+        workingGeom[idx] = { pts: bestPts, bb: bestBb };
+        rebuildGeomIndex();
+      }
       currentBestCost = bestCost;
     }
+    if (!passChanged) break;
   }
 
   return working;

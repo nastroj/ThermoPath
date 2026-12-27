@@ -3,14 +3,51 @@ import {
   dist,
   isPointInPolygon,
   normalizeVec,
-  pointToSegmentDist,
+  pointToSegmentDistSq,
   segmentCrossesPolygonInterior,
 } from './geometry';
+import { FlatBoxRTree } from './spatialIndex';
 
 export interface ObstaclePoly {
   id: string;
   pts: Point2D[];
   bb: BoundingBox;
+}
+
+const obstacleTreeCache = new WeakMap<ObstaclePoly[], FlatBoxRTree<ObstaclePoly>>();
+
+export function getObstacleRTree(obstacles: ObstaclePoly[]): FlatBoxRTree<ObstaclePoly> {
+  let tree = obstacleTreeCache.get(obstacles);
+  if (!tree) {
+    tree = FlatBoxRTree.fromItems(obstacles, (obs) => obs.bb);
+    obstacleTreeCache.set(obstacles, tree);
+  }
+  return tree;
+}
+
+function convexHullCCW(points: Point2D[]): Point2D[] {
+  if (points.length <= 3) return points;
+  const sorted = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  const cross = (o: Point2D, a: Point2D, b: Point2D) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: Point2D[] = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 1e-6) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: Point2D[] = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 1e-6) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
 }
 
 /**
@@ -22,6 +59,7 @@ function buildOffsetWaypoints(
   padMm: number,
   bedWidth: number,
   bedHeight: number,
+  maxNodes = 48,
 ): Point2D[] {
   const n = poly.length;
   if (n < 3) return [];
@@ -36,12 +74,27 @@ function buildOffsetWaypoints(
   const windingSign = signedArea2 >= 0 ? 1 : -1;
 
   // Keep high angular resolution around large curves so chords clear the obstacle surface
-  const maxNodes = 48;
   const sampleCount = Math.min(n, maxNodes);
   const out: Point2D[] = [];
-
+  const indices = new Set<number>();
   for (let k = 0; k < sampleCount; k++) {
-    const i = sampleCount === n ? k : Math.floor((k * n) / sampleCount);
+    indices.add(sampleCount === n ? k : Math.floor((k * n) / sampleCount));
+  }
+  // Never subsample past genuine convex corners so flat-topped/curved shapes always remain routable
+  if (sampleCount < n) {
+    for (let i = 0; i < n; i++) {
+      const prev = poly[(i - 1 + n) % n];
+      const curr = poly[i];
+      const next = poly[(i + 1) % n];
+      const e1 = normalizeVec({ x: curr.x - prev.x, y: curr.y - prev.y });
+      const e2 = normalizeVec({ x: next.x - curr.x, y: next.y - curr.y });
+      if ((e1.x * e2.y - e1.y * e2.x) * windingSign > 0.25) {
+        indices.add(i);
+      }
+    }
+  }
+
+  for (const i of indices) {
     const prev = poly[(i - 1 + n) % n];
     const curr = poly[i];
     const next = poly[(i + 1) % n];
@@ -52,7 +105,7 @@ function buildOffsetWaypoints(
     // For CCW polygon, outward normal of edge (dx, dy) is (dy, -dx); invert for CW (mirrored) polygons
     const n1 = { x: e1.y * windingSign, y: -e1.x * windingSign };
     const n2 = { x: e2.y * windingSign, y: -e2.x * windingSign };
-    let avg = normalizeVec({ x: n1.x + n2.x, y: n1.y + n2.y });
+    const avg = normalizeVec({ x: n1.x + n2.x, y: n1.y + n2.y });
 
     // Check convexity: if cross(e1, e2) * windingSign > 0, it's a convex outward corner
     const cross = (e1.x * e2.y - e1.y * e2.x) * windingSign;
@@ -79,13 +132,13 @@ function buildOffsetWaypoints(
 
 function buildEndpointEscapeWaypoints(
   anchor: Point2D,
-  obstacles: ObstaclePoly[],
+  tree: FlatBoxRTree<ObstaclePoly>,
   padMm: number,
 ): Point2D[] {
   const candidates: Point2D[] = [];
-  for (const obstacle of obstacles) {
+  tree.forEachBoxHit(anchor.x - 1, anchor.y - 1, anchor.x + 1, anchor.y + 1, (obstacle) => {
     const n = obstacle.pts.length;
-    if (n < 3) continue;
+    if (n < 3) return;
 
     let signedArea2 = 0;
     for (let i = 0; i < n; i++) {
@@ -99,12 +152,18 @@ function buildEndpointEscapeWaypoints(
     for (let i = 0; i < n; i++) {
       const a = obstacle.pts[i];
       const b = obstacle.pts[(i + 1) % n];
-      if (pointToSegmentDist(anchor, a, b) > 0.5) continue;
+      if ((a.x < anchor.x - 0.5 && b.x < anchor.x - 0.5) || (a.x > anchor.x + 0.5 && b.x > anchor.x + 0.5)) {
+        continue;
+      }
+      if ((a.y < anchor.y - 0.5 && b.y < anchor.y - 0.5) || (a.y > anchor.y + 0.5 && b.y > anchor.y + 0.5)) {
+        continue;
+      }
+      if (pointToSegmentDistSq(anchor, a, b) > 0.25) continue;
 
       const edge = normalizeVec({ x: b.x - a.x, y: b.y - a.y });
       outwardNormals.push({ x: edge.y * windingSign, y: -edge.x * windingSign });
     }
-    if (outwardNormals.length === 0) continue;
+    if (outwardNormals.length === 0) return;
 
     const directions = [...outwardNormals];
     if (outwardNormals.length > 1) {
@@ -125,82 +184,219 @@ function buildEndpointEscapeWaypoints(
         y: anchor.y + direction.y * padMm,
       };
       if (
-        !isPointInsideAnyObstacle(candidate, obstacles, 0.1) &&
-        !isSegmentBlocked(anchor, candidate, obstacles) &&
+        !isPointInsideAnyObstacle(candidate, tree, 0.1) &&
+        !isSegmentBlocked(anchor, candidate, tree) &&
         !candidates.some((point) => dist(point, candidate) < 0.05)
       ) {
         candidates.push(candidate);
       }
     }
-  }
+  });
   return candidates;
 }
 
 /** Check if a straight segment crosses any obstacle polygon interior */
-function isSegmentBlocked(a: Point2D, b: Point2D, obstacles: ObstaclePoly[]): boolean {
-  for (const obs of obstacles) {
-    if (segmentCrossesPolygonInterior(a, b, obs.pts, obs.bb)) {
-      return true;
-    }
-  }
-  return false;
+function isSegmentBlocked(a: Point2D, b: Point2D, tree: FlatBoxRTree<ObstaclePoly>): boolean {
+  return tree.someSegmentHit(a.x, a.y, b.x, b.y, 0.02, (obs) =>
+    segmentCrossesPolygonInterior(a, b, obs.pts, obs.bb),
+  );
 }
 
 /** Check if a point lies strictly inside any obstacle polygon */
-function isPointInsideAnyObstacle(p: Point2D, obstacles: ObstaclePoly[], minMarginMm: number): boolean {
-  for (const obs of obstacles) {
-    if (
-      p.x < obs.bb.minX - minMarginMm ||
-      p.x > obs.bb.maxX + minMarginMm ||
-      p.y < obs.bb.minY - minMarginMm ||
-      p.y > obs.bb.maxY + minMarginMm
-    ) {
-      continue;
-    }
-    if (isPointInPolygon(p, obs.pts)) return true;
-    if (minMarginMm > 0) {
-      for (let i = 0; i < obs.pts.length; i++) {
-        if (pointToSegmentDist(p, obs.pts[i], obs.pts[(i + 1) % obs.pts.length]) < minMarginMm) {
-          return true;
+function isPointInsideAnyObstacle(
+  p: Point2D,
+  tree: FlatBoxRTree<ObstaclePoly>,
+  minMarginMm: number,
+): boolean {
+  const marginSq = minMarginMm * minMarginMm;
+  return tree.someBoxHit(
+    p.x - minMarginMm,
+    p.y - minMarginMm,
+    p.x + minMarginMm,
+    p.y + minMarginMm,
+    (obs) => {
+      if (isPointInPolygon(p, obs.pts)) return true;
+      if (minMarginMm > 0) {
+        const pMinX = p.x - minMarginMm;
+        const pMaxX = p.x + minMarginMm;
+        const pMinY = p.y - minMarginMm;
+        const pMaxY = p.y + minMarginMm;
+        const pts = obs.pts;
+        for (let i = 0; i < pts.length; i++) {
+          const a = pts[i];
+          const b = pts[(i + 1) % pts.length];
+          if ((a.x < pMinX && b.x < pMinX) || (a.x > pMaxX && b.x > pMaxX)) continue;
+          if ((a.y < pMinY && b.y < pMinY) || (a.y > pMaxY && b.y > pMaxY)) continue;
+          if (pointToSegmentDistSq(p, a, b) < marginSq) {
+            return true;
+          }
         }
       }
-    }
-  }
-  return false;
+      return false;
+    },
+  );
 }
 
-/** Run Dijkstra shortest-path across visibility graph nodes */
-function dijkstraVisibility(nodes: Point2D[], obstacles: ObstaclePoly[]): Point2D[] | null {
-  const n = nodes.length;
-  const distances = new Float64Array(n);
-  const prev = new Int32Array(n);
-  const visited = new Uint8Array(n);
+interface ObstacleWaypointCache {
+  hullWaypoints: Map<ObstaclePoly, Point2D[]>;
+  fullWaypoints: Map<ObstaclePoly, Point2D[]>;
+}
 
-  distances.fill(Infinity);
-  prev.fill(-1);
-  distances[0] = 0;
+const routerWaypointCache = new WeakMap<ObstaclePoly[], Map<string, ObstacleWaypointCache>>();
 
-  for (let iter = 0; iter < n; iter++) {
-    let u = -1;
-    let bestD = Infinity;
-    for (let i = 0; i < n; i++) {
-      if (!visited[i] && distances[i] < bestD) {
-        bestD = distances[i];
-        u = i;
+function deduplicateClosePoints(pts: Point2D[], minDistMm: number): Point2D[] {
+  const out: Point2D[] = [];
+  const minSq = minDistMm * minDistMm;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    let close = false;
+    for (let j = 0; j < out.length; j++) {
+      const dx = p.x - out[j].x;
+      const dy = p.y - out[j].y;
+      if (dx * dx + dy * dy < minSq) {
+        close = true;
+        break;
       }
     }
-    if (u === -1 || u === 1) break;
-    visited[u] = 1;
+    if (!close) out.push(p);
+  }
+  return out;
+}
+
+function getWaypointCache(
+  obstacles: ObstaclePoly[],
+  tree: FlatBoxRTree<ObstaclePoly>,
+  pad: number,
+  bedWidth: number,
+  bedHeight: number,
+): ObstacleWaypointCache {
+  let byPad = routerWaypointCache.get(obstacles);
+  if (!byPad) {
+    byPad = new Map();
+    routerWaypointCache.set(obstacles, byPad);
+  }
+  const key = `${pad.toFixed(2)}:${bedWidth}:${bedHeight}`;
+  let entry = byPad.get(key);
+  if (!entry) {
+    const hullWaypoints = new Map<ObstaclePoly, Point2D[]>();
+    for (let i = 0; i < obstacles.length; i++) {
+      const obs = obstacles[i];
+      const hullPts = convexHullCCW(obs.pts);
+      const raw = buildOffsetWaypoints(hullPts, pad, bedWidth, bedHeight, 18);
+      const valid = raw.filter((wp) => !isPointInsideAnyObstacle(wp, tree, 0.15));
+      hullWaypoints.set(obs, deduplicateClosePoints(valid, 2.5));
+    }
+    entry = {
+      hullWaypoints,
+      fullWaypoints: new Map(),
+    };
+    byPad.set(key, entry);
+  }
+  return entry;
+}
+
+function getFullObstacleWaypoints(
+  cache: ObstacleWaypointCache,
+  obs: ObstaclePoly,
+  tree: FlatBoxRTree<ObstaclePoly>,
+  pad: number,
+  bedWidth: number,
+  bedHeight: number,
+): Point2D[] {
+  let list = cache.fullWaypoints.get(obs);
+  if (!list) {
+    const raw = buildOffsetWaypoints(obs.pts, pad, bedWidth, bedHeight, 48);
+    const valid = raw.filter((wp) => !isPointInsideAnyObstacle(wp, tree, 0.15));
+    list = deduplicateClosePoints(valid, 2.5);
+    cache.fullWaypoints.set(obs, list);
+  }
+  return list;
+}
+
+/** Run A* shortest-path across visibility graph nodes (node 0 = start, node 1 = end) */
+function aStarVisibility(nodes: Point2D[], tree: FlatBoxRTree<ObstaclePoly>): Point2D[] | null {
+  const n = nodes.length;
+  if (n < 2) return null;
+
+  const endPt = nodes[1];
+  const gScore = new Float64Array(n);
+  const heuristic = new Float64Array(n);
+  const prev = new Int32Array(n);
+  const closed = new Uint8Array(n);
+
+  gScore.fill(Infinity);
+  prev.fill(-1);
+  gScore[0] = 0;
+
+  for (let i = 0; i < n; i++) {
+    heuristic[i] = Math.hypot(endPt.x - nodes[i].x, endPt.y - nodes[i].y);
+  }
+
+  // Simple binary min-heap on (f, nodeIndex)
+  const heapNodes: number[] = [0];
+  const heapF: number[] = [heuristic[0]];
+
+  const pushHeap = (nodeIdx: number, fVal: number) => {
+    let idx = heapNodes.length;
+    heapNodes.push(nodeIdx);
+    heapF.push(fVal);
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (heapF[parent] <= fVal) break;
+      heapNodes[idx] = heapNodes[parent];
+      heapF[idx] = heapF[parent];
+      idx = parent;
+    }
+    heapNodes[idx] = nodeIdx;
+    heapF[idx] = fVal;
+  };
+
+  const popHeap = (): { u: number; f: number } => {
+    const u = heapNodes[0];
+    const f = heapF[0];
+    const lastNode = heapNodes.pop()!;
+    const lastF = heapF.pop()!;
+    const len = heapNodes.length;
+    if (len > 0) {
+      let idx = 0;
+      while (true) {
+        const left = idx * 2 + 1;
+        const right = left + 1;
+        if (left >= len) break;
+        let smallest = left;
+        if (right < len && heapF[right] < heapF[left]) smallest = right;
+        if (lastF <= heapF[smallest]) break;
+        heapNodes[idx] = heapNodes[smallest];
+        heapF[idx] = heapF[smallest];
+        idx = smallest;
+      }
+      heapNodes[idx] = lastNode;
+      heapF[idx] = lastF;
+    }
+    return { u, f };
+  };
+
+  while (heapNodes.length > 0) {
+    const { u, f } = popHeap();
+    if (closed[u]) continue;
+    if (u === 1 || f >= gScore[1] - 1e-4) break;
+    closed[u] = 1;
+
+    const uPt = nodes[u];
+    const gU = gScore[u];
 
     for (let v = 0; v < n; v++) {
-      if (visited[v] || u === v) continue;
-      const w = dist(nodes[u], nodes[v]);
-      const alt = distances[u] + w;
-      if (alt + 1e-4 >= distances[v]) continue;
+      if (closed[v] || u === v) continue;
+      const vPt = nodes[v];
+      const w = Math.hypot(vPt.x - uPt.x, vPt.y - uPt.y);
+      const alt = gU + w;
+      if (alt + 1e-4 >= gScore[v]) continue;
+      if (alt + heuristic[v] + 1e-4 >= gScore[1]) continue;
 
-      if (!isSegmentBlocked(nodes[u], nodes[v], obstacles)) {
-        distances[v] = alt;
+      if (!isSegmentBlocked(uPt, vPt, tree)) {
+        gScore[v] = alt;
         prev[v] = u;
+        pushHeap(v, alt + heuristic[v]);
       }
     }
   }
@@ -230,29 +426,60 @@ export function routeSafeBridge(
   bedHeight: number,
   clearanceMm: number,
 ): { points: Point2D[] | null; detoured: boolean } {
+  const tree = getObstacleRTree(obstacles);
+
   // Fast path: straight corner-to-corner bridge is completely clear!
-  if (!isSegmentBlocked(start, end, obstacles)) {
+  if (!isSegmentBlocked(start, end, tree)) {
     return { points: [start, end], detoured: false };
   }
 
   // Prefer the standard safe clearance stand-off, with tighter fallback only if needed.
   const safePad = Math.max(3, Math.min(10, clearanceMm * 0.45));
 
-  for (const pad of [safePad, 1.5]) {
+  const tryRoute = (pad: number, allFull: boolean, corridorOnly: boolean): Point2D[] | null => {
+    const cache = getWaypointCache(obstacles, tree, pad, bedWidth, bedHeight);
     const nodes: Point2D[] = [
       start,
       end,
-      ...buildEndpointEscapeWaypoints(start, obstacles, pad),
-      ...buildEndpointEscapeWaypoints(end, obstacles, pad),
+      ...buildEndpointEscapeWaypoints(start, tree, pad),
+      ...buildEndpointEscapeWaypoints(end, tree, pad),
     ];
     const fixedNodeCount = nodes.length;
 
-    for (const obs of obstacles) {
-      const offsetPts = buildOffsetWaypoints(obs.pts, pad, bedWidth, bedHeight);
-      for (const wp of offsetPts) {
-        if (!isPointInsideAnyObstacle(wp, obstacles, 0.15)) {
-          nodes.push(wp);
-        }
+    const nearPad = pad + 12;
+    const appendObstacleNodes = (obs: ObstaclePoly) => {
+      const bb = obs.bb;
+      const touchesStartOrEnd =
+        allFull ||
+        (start.x >= bb.minX - nearPad &&
+          start.x <= bb.maxX + nearPad &&
+          start.y >= bb.minY - nearPad &&
+          start.y <= bb.maxY + nearPad) ||
+        (end.x >= bb.minX - nearPad &&
+          end.x <= bb.maxX + nearPad &&
+          end.y >= bb.minY - nearPad &&
+          end.y <= bb.maxY + nearPad);
+
+      const obsNodes = touchesStartOrEnd
+        ? getFullObstacleWaypoints(cache, obs, tree, pad, bedWidth, bedHeight)
+        : (cache.hullWaypoints.get(obs) ?? []);
+      for (let j = 0; j < obsNodes.length; j++) {
+        nodes.push(obsNodes[j]);
+      }
+    };
+
+    if (corridorOnly) {
+      const corridorPad = 75;
+      tree.forEachBoxHit(
+        Math.min(start.x, end.x) - corridorPad,
+        Math.min(start.y, end.y) - corridorPad,
+        Math.max(start.x, end.x) + corridorPad,
+        Math.max(start.y, end.y) + corridorPad,
+        appendObstacleNodes,
+      );
+    } else {
+      for (let i = 0; i < obstacles.length; i++) {
+        appendObstacleNodes(obstacles[i]);
       }
     }
 
@@ -267,7 +494,7 @@ export function routeSafeBridge(
             wp.x <= bedWidth - 1 &&
             wp.y >= 1 &&
             wp.y <= bedHeight - 1 &&
-            !isPointInsideAnyObstacle(wp, obstacles, 0.1)
+            !isPointInsideAnyObstacle(wp, tree, 0.1)
           ) {
             nodes.push(wp);
           }
@@ -275,13 +502,15 @@ export function routeSafeBridge(
       }
     }
 
-    // Deduplicate near-identical nodes so Dijkstra stays snappy
+    // Deduplicate against endpoint escapes
     const dedupNodes: Point2D[] = nodes.slice(0, fixedNodeCount);
     for (let i = fixedNodeCount; i < nodes.length; i++) {
       const cand = nodes[i];
       let close = false;
       for (let j = 0; j < dedupNodes.length; j++) {
-        if (dist(cand, dedupNodes[j]) < 2.5) {
+        const dx = cand.x - dedupNodes[j].x;
+        const dy = cand.y - dedupNodes[j].y;
+        if (dx * dx + dy * dy < 6.25) {
           close = true;
           break;
         }
@@ -289,7 +518,14 @@ export function routeSafeBridge(
       if (!close) dedupNodes.push(cand);
     }
 
-    const routed = dijkstraVisibility(dedupNodes, obstacles);
+    return aStarVisibility(dedupNodes, tree);
+  };
+
+  for (const pad of [safePad, 1.5]) {
+    const routed =
+      tryRoute(pad, false, true) ??
+      tryRoute(pad, false, false) ??
+      (pad <= 1.5 ? tryRoute(pad, true, false) : null);
     if (routed && routed.length >= 2) {
       return { points: routed, detoured: true };
     }

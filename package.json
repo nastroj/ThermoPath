@@ -11,7 +11,7 @@
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "bench:optimizer": "node --import tsx src/core/optimizer.bench.ts",
-    "test": "node --import tsx --test src/core/placement.test.ts src/core/optimizer.test.ts src/core/dxfParser.test.ts src/core/spatialIndex.test.ts",
+    "test": "node --import tsx --test src/core/placement.test.ts src/core/optimizer.test.ts src/core/dxfParser.test.ts src/core/spatialIndex.test.ts src/components/InspectorInput.test.tsx src/App.simulation.test.tsx",
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"
@@ -31,6 +31,7 @@
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.28.0",
+    "happy-dom": "^21.0.4",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"

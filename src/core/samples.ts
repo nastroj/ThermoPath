@@ -251,6 +251,78 @@ function buildNestedNotoSample(
   return built;
 }
 
+function buildLowercaseGridSample(
+  prefix: string,
+  rows: Array<Array<{ ch: string; rot?: number } | string>>,
+  minCornerAngleDeg: number,
+  capHeightMm: number,
+  options: {
+    colGapMm?: number;
+    rowGapMm?: number;
+    sheetWidth?: number;
+    sheetHeight?: number;
+  } = {},
+): PartContour[] {
+  const {
+    colGapMm = 36,
+    rowGapMm = 44,
+    sheetWidth = 1200,
+    sheetHeight = 600,
+  } = options;
+
+  const builtRows = rows.map((row) => {
+    const entries = row.map((item) => {
+      const ch = typeof item === 'string' ? item : item.ch;
+      const rot = typeof item === 'string' ? 0 : item.rot ?? 0;
+      const glyph = getNotoLetterContours(ch, capHeightMm);
+      const isQuarterTurn = Math.abs(rot % 180) === 90;
+      const effectiveWidth = isQuarterTurn ? glyph.height : glyph.width;
+      const effectiveHeight = isQuarterTurn ? glyph.width : glyph.height;
+      return { ch, rot, glyph, effectiveWidth, effectiveHeight };
+    });
+    const rowWidth =
+      entries.reduce((sum, e) => sum + e.effectiveWidth, 0) +
+      colGapMm * Math.max(0, entries.length - 1);
+    const rowHeight = entries.reduce((maxH, e) => Math.max(maxH, e.effectiveHeight), 0);
+    return { entries, rowWidth, rowHeight };
+  });
+
+  const totalHeight =
+    builtRows.reduce((sum, r) => sum + r.rowHeight, 0) +
+    rowGapMm * Math.max(0, builtRows.length - 1);
+  // Top row placed first (higher Y), bottom row placed lower
+  let cursorTopY = (sheetHeight + totalHeight) * 0.5;
+  const parts: PartContour[] = [];
+  let order = 0;
+
+  for (const row of builtRows) {
+    const cy = cursorTopY - row.rowHeight * 0.5;
+    cursorTopY -= row.rowHeight + rowGapMm;
+    let cursorX = (sheetWidth - row.rowWidth) * 0.5;
+    for (const e of row.entries) {
+      const cx = cursorX + e.effectiveWidth * 0.5;
+      cursorX += e.effectiveWidth + colGapMm;
+      const holeTag = e.glyph.holes.length > 0 ? ` (${e.glyph.holes.length}h)` : '';
+      order += 1;
+      parts.push(
+        makePart(
+          `${prefix}_${e.ch}_${order}`,
+          `Lower ${e.ch}${holeTag}`,
+          e.glyph.outer,
+          cx,
+          cy,
+          e.rot,
+          order - 1,
+          minCornerAngleDeg,
+          e.glyph.holes,
+        ),
+      );
+    }
+  }
+
+  return parts;
+}
+
 function buildRepeatedASample(minCornerAngleDeg: number): PartContour[] {
   // Three proportional 430 mm Noto Bold As nested alternating 0 / 180 / 0 across 1150 mm
   const placements = [
@@ -687,6 +759,132 @@ export const SAMPLE_SETS: SampleSet[] = [
     holeCount: 0,
     bedPreset: { width: 1150, height: 550 },
     buildParts: (deg) => buildNotoRowSample('ixy', ['I', 'X', 'Y'], deg, 45),
+  },
+  {
+    id: 'lower_epnmtra',
+    title: 'Lowercase Core: e, p, n, m, t, r, a',
+    category: 'Lowercase Typography',
+    description:
+      'Small proportional Noto Sans Display Bold lowercase letters (~155–223 mm) combining inner counters (e, p, a), arches (n, m), crossbar (t), and hook (r).',
+    partCount: 7,
+    holeCount: 3,
+    bedPreset: { width: 1200, height: 600 },
+    buildParts: (deg) =>
+      buildLowercaseGridSample(
+        'low_core',
+        [
+          ['e', 'p', 'n', 'm'],
+          ['t', 'r', 'a'],
+        ],
+        deg,
+        200,
+        { colGapMm: 48, rowGapMm: 52 },
+      ),
+  },
+  {
+    id: 'lower_pattern',
+    title: 'Word Set: "pattern" (Small)',
+    category: 'Lowercase Typography',
+    description:
+      'Seven small lowercase letters spelling "pattern" (~165–234 mm) — tests repeated t crossbars, descender p, counters (a, e), hook r, and arch n.',
+    partCount: 7,
+    holeCount: 3,
+    bedPreset: { width: 1200, height: 600 },
+    buildParts: (deg) =>
+      buildLowercaseGridSample(
+        'low_pat',
+        [
+          ['p', 'a', 't', 't'],
+          ['e', 'r', 'n'],
+        ],
+        deg,
+        210,
+        { colGapMm: 50, rowGapMm: 50 },
+      ),
+  },
+  {
+    id: 'lower_apartment',
+    title: 'Word Set: "apartment" (Small)',
+    category: 'Lowercase Typography',
+    description:
+      'Nine compact lowercase letters spelling "apartment" (~145–206 mm) with four counters (a, a, p, e), m/n arches, r, and twin ts.',
+    partCount: 9,
+    holeCount: 4,
+    bedPreset: { width: 1200, height: 600 },
+    buildParts: (deg) =>
+      buildLowercaseGridSample(
+        'low_apt',
+        [
+          ['a', 'p', 'a', 'r', 't'],
+          ['m', 'e', 'n', 't'],
+        ],
+        deg,
+        185,
+        { colGapMm: 42, rowGapMm: 56 },
+      ),
+  },
+  {
+    id: 'lower_arches_nmru',
+    title: 'Small Arches: m, n, r, u (Pairs)',
+    category: 'Lowercase Typography',
+    description:
+      'Eight open-arch lowercase letters (two each of m, n, r, u) ideal for testing 180° pairing and interlocking curved cavities.',
+    partCount: 8,
+    holeCount: 0,
+    bedPreset: { width: 1200, height: 600 },
+    buildParts: (deg) =>
+      buildLowercaseGridSample(
+        'low_arch',
+        [
+          ['m', 'n', 'r', 'u'],
+          ['u', 'r', 'n', 'm'],
+        ],
+        deg,
+        200,
+        { colGapMm: 52, rowGapMm: 62 },
+      ),
+  },
+  {
+    id: 'lower_counters_all',
+    title: 'Small Counters: a, e, o, p, b, d, g, q',
+    category: 'Lowercase Typography',
+    description:
+      'All eight holed lowercase Noto Sans Display Bold letters (~150–212 mm) — stress-tests inner counter slits and ascender/descender pairing.',
+    partCount: 8,
+    holeCount: 8,
+    bedPreset: { width: 1200, height: 600 },
+    buildParts: (deg) =>
+      buildLowercaseGridSample(
+        'low_cnt',
+        [
+          ['a', 'e', 'o', 'p'],
+          ['b', 'd', 'g', 'q'],
+        ],
+        deg,
+        190,
+        { colGapMm: 52, rowGapMm: 52 },
+      ),
+  },
+  {
+    id: 'lower_compact_mix',
+    title: 'Mini Letters Pack (12 Mixed)',
+    category: 'Lowercase Typography',
+    description:
+      'Twelve small (~120–173 mm) lowercase letters (a, e, n, m, r, t, p, e, a, n, s, h) for testing dense alignment and multi-row toolpath chaining.',
+    partCount: 12,
+    holeCount: 5,
+    bedPreset: { width: 1200, height: 600 },
+    buildParts: (deg) =>
+      buildLowercaseGridSample(
+        'low_mix',
+        [
+          ['a', 'e', 'n', 'm', 'r', 't'],
+          ['p', 'e', 'a', 'n', 's', 'h'],
+        ],
+        deg,
+        155,
+        { colGapMm: 38, rowGapMm: 64 },
+      ),
   },
   {
     id: 'rounded_rings',

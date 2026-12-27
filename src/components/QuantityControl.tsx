@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { NumericInput } from './NumericInput';
 
 const input =
   'w-full mt-1 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600';
@@ -14,13 +15,15 @@ export function QuantityControl({ onAdd }: { onAdd: (copies: number) => void }) 
       <div className="grid grid-cols-2 gap-2">
         <label>
           Pieces needed
-          <input
-            type="number"
+          <NumericInput
             min={1}
             max={300}
+            step={1}
+            round
+            fallbackValue={1}
             value={pieces}
             className={input}
-            onChange={(e) => setPieces(Math.max(1, Math.min(300, Math.round(Number(e.target.value)) || 1)))}
+            onCommit={setPieces}
           />
         </label>
         <label>
