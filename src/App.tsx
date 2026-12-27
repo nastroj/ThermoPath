@@ -25,7 +25,7 @@ import {
   computeToolpath,
   validateLayoutAndToolpath,
 } from './core/optimizer';
-import { runOptimizeAsync } from './core/runOptimizeAsync';
+import { OptimizeCancelledError, runOptimizeAsync } from './core/runOptimizeAsync';
 import { loadJob, loadMachineSettings, saveJob, saveMachineSettings } from './core/storage';
 import { TopBar } from './components/TopBar';
 import { DraftingCanvas } from './components/DraftingCanvas';
@@ -407,8 +407,10 @@ export default function App() {
       resetSimulation();
       setImportStatus(null);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Path optimization failed.';
-      setImportStatus({ kind: 'error', message });
+      if (!(err instanceof OptimizeCancelledError)) {
+        const message = err instanceof Error ? err.message : 'Path optimization failed.';
+        setImportStatus({ kind: 'error', message });
+      }
     } finally {
       isOptimizingRef.current = false;
       setOptimizingJob(null);

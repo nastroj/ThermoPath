@@ -11,9 +11,17 @@ interface PendingJob {
   reject: (err: Error) => void;
 }
 
+export class OptimizeCancelledError extends Error {
+  constructor() {
+    super('Optimization cancelled.');
+    this.name = 'OptimizeCancelledError';
+  }
+}
+
 let sharedWorker: Worker | null = null;
 let nextJobId = 1;
 let progressListener: ((fraction: number) => void) | null = null;
+const pendingFallbackCancels = new Set<() => void>();
 
 export function onOptimizeProgress(listener: typeof progressListener) {
   progressListener = listener;
@@ -22,8 +30,10 @@ export function onOptimizeProgress(listener: typeof progressListener) {
 export function cancelOptimize() {
   sharedWorker?.terminate();
   sharedWorker = null;
-  for (const job of pendingJobs.values()) job.reject(new Error('Optimization cancelled.'));
+  for (const job of pendingJobs.values()) job.reject(new OptimizeCancelledError());
   pendingJobs.clear();
+  for (const cancel of pendingFallbackCancels) cancel();
+  pendingFallbackCancels.clear();
 }
 const pendingJobs = new Map<number, PendingJob>();
 
@@ -32,18 +42,48 @@ function runOnMainThreadDeferred(
   settings: MachineSettings,
 ): Promise<OptimizeResult> {
   return new Promise((resolve, reject) => {
+    let frameId: number | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    const cleanup = () => {
+      pendingFallbackCancels.delete(cancel);
+      if (frameId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId);
+        frameId = null;
+      }
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+    const cancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      cleanup();
+      reject(new OptimizeCancelledError());
+    };
+    pendingFallbackCancels.add(cancel);
+
     const schedule = () => {
-      setTimeout(async () => {
+      frameId = null;
+      timeoutId = setTimeout(async () => {
+        timeoutId = null;
+        if (cancelled) return;
         try {
           const { autoOptimizeParts } = await import('./optimizer');
+          if (cancelled) return;
           resolve(autoOptimizeParts(parts, settings));
         } catch (err) {
-          reject(err instanceof Error ? err : new Error('Optimization failed.'));
+          if (!cancelled) {
+            reject(err instanceof Error ? err : new Error('Optimization failed.'));
+          }
+        } finally {
+          cleanup();
         }
       }, 24);
     };
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => schedule());
+      frameId = requestAnimationFrame(() => schedule());
     } else {
       schedule();
     }
