@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -14,19 +14,17 @@ import {
   ListOrdered,
   Lock,
   Magnet,
-  Maximize2,
   MousePointer2,
+  PanelRightClose,
+  PanelRightOpen,
   Redo2,
   RotateCw,
   Route,
-  Sparkles,
   Trash2,
   Undo2,
   Unlock,
   Upload,
   X,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import type {
   AppView,
@@ -47,10 +45,6 @@ interface TopBarProps {
   onChangeTool: (tool: CanvasTool) => void;
   onToggleSnap: () => void;
   onToggleLayer: (key: keyof LayerVisibility) => void;
-  zoomScale: number;
-  onZoomIn: () => void;
-  onZoomOut: () => void;
-  onFitBed: () => void;
   parts: PartContour[];
   selectedPartId: string | null;
   toolpath: ComputedToolpath;
@@ -60,7 +54,6 @@ interface TopBarProps {
   isOptimizing?: boolean;
   onNewFile: () => void;
   onImportFiles: (files: FileList | File[]) => void;
-  onOptimize: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSelectPart: (partId: string) => void;
@@ -72,6 +65,9 @@ interface TopBarProps {
   showPortraitRotate?: boolean;
   autoRotatePortrait?: boolean;
   onToggleRotatePortrait?: () => void;
+  isSidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  inspectorButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 const LAYER_ITEMS: { key: keyof LayerVisibility; label: string }[] = [
@@ -112,10 +108,6 @@ export function TopBar({
   onChangeTool,
   onToggleSnap,
   onToggleLayer,
-  zoomScale,
-  onZoomIn,
-  onZoomOut,
-  onFitBed,
   parts,
   selectedPartId,
   toolpath,
@@ -125,7 +117,6 @@ export function TopBar({
   isOptimizing = false,
   onNewFile,
   onImportFiles,
-  onOptimize,
   onUndo,
   onRedo,
   onSelectPart,
@@ -137,6 +128,9 @@ export function TopBar({
   showPortraitRotate = false,
   autoRotatePortrait = true,
   onToggleRotatePortrait,
+  isSidebarOpen,
+  onToggleSidebar,
+  inspectorButtonRef,
 }: TopBarProps) {
   const [sequenceOpen, setSequenceOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
@@ -218,7 +212,7 @@ export function TopBar({
 
   return (
     <header ref={headerRef} className="relative z-40 shrink-0 bg-white border-b border-slate-200 select-none">
-      {/* Row 1: Brand + primary file/history/export/optimize actions + Help */}
+      {/* Row 1: Brand + primary file/history/export actions + Help */}
       <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-4 py-1.5 bg-slate-50/90">
         {/* Wordmark (acts as Home / Back to Workspace button) */}
         <button
@@ -388,21 +382,50 @@ export function TopBar({
           />
         </div>
 
-        {/* Right-pinned primary action */}
-        <button
-          type="button"
-          onClick={() => {
-            closeMenus();
-            onOptimize();
-          }}
-          disabled={parts.length === 0 || isOptimizing || Boolean(routeEdit)}
-          title="Arrange parts and optimize cut path"
-          className="inline-flex items-center justify-center gap-1.5 h-9 lg:h-8 px-2.5 lg:px-3 text-xs font-semibold text-white bg-blue-700 border border-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:border-slate-300 disabled:text-slate-600 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-        >
-          <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span>{isOptimizing ? 'Optimizing…' : 'Optimize'}</span>
-          <span className="hidden lg:inline">{isOptimizing ? '' : 'Path'}</span>
-        </button>
+        {/* Right-aligned Help ? button in Row 1 */}
+        <div ref={shortcutsPopoverRef} className="relative shrink-0 ml-auto">
+          <button
+            type="button"
+            onClick={() => {
+              setSequenceOpen(false);
+              setLayersOpen(false);
+              setShortcutsOpen((o) => !o);
+            }}
+            aria-expanded={shortcutsOpen}
+            aria-label="Keyboard shortcuts and help"
+            title="Keyboard shortcuts & help"
+            className={`${ROW_BTN_BASE} w-9 lg:w-8 ${
+              shortcutsOpen ? BTN_ACTIVE : BTN_IDLE
+            }`}
+          >
+            <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+          </button>
+          {shortcutsOpen && (
+            <div className="absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] p-3 bg-white border border-slate-200 rounded-md shadow-xl z-50">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-semibold text-slate-900">Keyboard shortcuts & tips</span>
+                <button
+                  type="button"
+                  onClick={() => setShortcutsOpen(false)}
+                  aria-label="Close shortcuts"
+                  className="min-h-[32px] min-w-[32px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-0.5 text-slate-500 hover:text-slate-900 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <dl className="space-y-1.5 text-[11px]">
+                {SHORTCUTS.map((s) => (
+                  <div key={s.keys} className="flex items-center justify-between gap-2">
+                    <dt className="text-slate-600">{s.desc}</dt>
+                    <dd className="font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-700 whitespace-nowrap">
+                      {s.keys}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Row 2: CAD tool, snap, layer, orientation & zoom controls (Workspace only) */}
@@ -624,6 +647,23 @@ export function TopBar({
                 type="button"
                 onClick={() => {
                   closeMenus();
+                  onChangeTool('pan');
+                }}
+                title="Pan Bed (H / Space)"
+                aria-label="Pan Bed"
+                aria-pressed={activeTool === 'pan'}
+                className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                  activeTool === 'pan' ? BTN_ACTIVE : BTN_IDLE
+                }`}
+              >
+                <Hand className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden lg:inline">Pan</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  closeMenus();
                   onChangeTool('corner');
                 }}
                 title="Pick Entry Corner (C)"
@@ -654,23 +694,6 @@ export function TopBar({
               >
                 <Route className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden lg:inline">Route</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  closeMenus();
-                  onChangeTool('pan');
-                }}
-                title="Pan Bed (H / Space)"
-                aria-label="Pan Bed"
-                aria-pressed={activeTool === 'pan'}
-                className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
-                  activeTool === 'pan' ? BTN_ACTIVE : BTN_IDLE
-                }`}
-              >
-                <Hand className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden lg:inline">Pan</span>
               </button>
 
               <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -742,7 +765,7 @@ export function TopBar({
             />
           </div>
 
-          {/* Right-aligned uniform-height orientation toggle & zoom controls */}
+          {/* Right-aligned orientation toggle (mobile portrait) & Options toggle */}
           <div className="flex items-center gap-1.5 ml-auto shrink-0">
             {showPortraitRotate && onToggleRotatePortrait && (
               <button
@@ -768,87 +791,29 @@ export function TopBar({
               </button>
             )}
 
-            <div
-              role="group"
-              aria-label="Canvas zoom controls"
-              className="inline-flex items-center h-9 lg:h-8 border border-slate-300 bg-white rounded-md overflow-hidden shrink-0"
+            <button
+              ref={inspectorButtonRef}
+              type="button"
+              onClick={() => {
+                closeMenus();
+                onToggleSidebar();
+              }}
+              aria-label={isSidebarOpen ? 'Hide options panel' : 'Show options panel'}
+              aria-expanded={isSidebarOpen}
+              title={isSidebarOpen ? 'Hide options' : 'Show options'}
+              className={`${ROW_BTN_BASE} px-2 sm:px-2.5 ${
+                isSidebarOpen
+                  ? BTN_ACTIVE
+                  : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800'
+              }`}
             >
-              <button
-                type="button"
-                onClick={onZoomOut}
-                aria-label="Zoom out"
-                title="Zoom out"
-                className="hidden sm:inline-flex items-center justify-center h-full px-2 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
-              >
-                <ZoomOut className="w-3.5 h-3.5" />
-              </button>
-              <span className="px-1.5 font-mono text-[11px] tabular-nums text-slate-700 min-w-[36px] sm:min-w-[42px] text-center select-none">
-                {Math.round(zoomScale * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={onZoomIn}
-                aria-label="Zoom in"
-                title="Zoom in"
-                className="hidden sm:inline-flex items-center justify-center h-full px-2 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onFitBed}
-                aria-label="Fit bed to viewport"
-                title="Fit bed (F)"
-                className="inline-flex items-center justify-center h-full w-9 sm:w-auto sm:px-2 text-slate-600 hover:bg-slate-100 hover:text-slate-900 border-l border-slate-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            {/* Help ? button aligned right next to zoom controls */}
-            <div ref={shortcutsPopoverRef} className="relative shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setSequenceOpen(false);
-                  setLayersOpen(false);
-                  setShortcutsOpen((o) => !o);
-                }}
-                aria-expanded={shortcutsOpen}
-                aria-label="Keyboard shortcuts and help"
-                title="Keyboard shortcuts & help"
-                className={`${ROW_BTN_BASE} w-9 lg:w-8 ${
-                  shortcutsOpen ? BTN_ACTIVE : BTN_IDLE
-                }`}
-              >
-                <HelpCircle className="w-3.5 h-3.5 shrink-0" />
-              </button>
-              {shortcutsOpen && (
-                <div className="absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] p-3 bg-white border border-slate-200 rounded-md shadow-xl z-50">
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-semibold text-slate-900">Keyboard shortcuts & tips</span>
-                    <button
-                      type="button"
-                      onClick={() => setShortcutsOpen(false)}
-                      aria-label="Close shortcuts"
-                      className="min-h-[32px] min-w-[32px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-0.5 text-slate-500 hover:text-slate-900 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <dl className="space-y-1.5 text-[11px]">
-                    {SHORTCUTS.map((s) => (
-                      <div key={s.keys} className="flex items-center justify-between gap-2">
-                        <dt className="text-slate-600">{s.desc}</dt>
-                        <dd className="font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-700 whitespace-nowrap">
-                          {s.keys}
-                        </dd>
-                      </div>
-                    ))}
-                  </dl>
-                </div>
+              {isSidebarOpen ? (
+                <PanelRightClose className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <PanelRightOpen className="w-3.5 h-3.5 shrink-0" />
               )}
-            </div>
+              <span>Options</span>
+            </button>
           </div>
         </div>
       )}

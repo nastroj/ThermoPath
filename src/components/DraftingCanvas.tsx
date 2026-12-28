@@ -1,8 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import {
-  PanelRightClose,
-  PanelRightOpen,
-} from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   CanvasTool,
   ComputedToolpath,
@@ -37,8 +33,6 @@ interface DraftingCanvasProps {
   layers: LayerVisibility;
   simulationDistMm: number;
   isSimulating: boolean;
-  isSidebarOpen: boolean;
-  onToggleSidebar: () => void;
   onChangeTool: (tool: CanvasTool) => void;
   onSelectPart: (partId: string | null) => void;
   onUpdatePartTransform: (partId: string, patch: Partial<PartContour['transform']>) => void;
@@ -50,7 +44,6 @@ interface DraftingCanvasProps {
   onFinishTravelRoute: (action: 'save' | 'clear' | 'cancel') => void;
   zoomActionsRef?: { current: { zoomIn: () => void; zoomOut: () => void; fitBed: () => void } | null };
   onZoomScaleChange?: (scale: number) => void;
-  inspectorButtonRef?: RefObject<HTMLButtonElement | null>;
   autoRotatePortrait?: boolean;
   onIsPortraitChange?: (isPortrait: boolean) => void;
 }
@@ -108,8 +101,6 @@ export function DraftingCanvas({
   layers,
   simulationDistMm,
   isSimulating,
-  isSidebarOpen,
-  onToggleSidebar,
   onChangeTool,
   onSelectPart,
   onUpdatePartTransform,
@@ -121,7 +112,6 @@ export function DraftingCanvas({
   onFinishTravelRoute,
   zoomActionsRef,
   onZoomScaleChange,
-  inspectorButtonRef,
   autoRotatePortrait = true,
   onIsPortraitChange,
 }: DraftingCanvasProps) {
@@ -211,11 +201,11 @@ export function DraftingCanvas({
     const virtualHeight = rotated ? size.width : size.height;
 
     if (rotated) {
-      // Virtual X maps top-to-bottom on screen (below top Y-ruler + Inspector button);
+      // Virtual X maps top-to-bottom on screen;
       // Virtual Y maps right-to-left on screen (inside right X-ruler).
-      const padScreenTop = 44;
-      const padScreenBottom = 28;
-      const padSide = 24;
+      const padScreenTop = 16;
+      const padScreenBottom = 18;
+      const padSide = 16;
       const availW = Math.max(80, virtualWidth - RULER_SIZE - padScreenTop - padScreenBottom);
       const availH = Math.max(80, virtualHeight - RULER_SIZE - padSide);
       const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
@@ -228,9 +218,9 @@ export function DraftingCanvas({
       return;
     }
 
-    const padX = isNarrow ? 24 : 56;
-    const padTop = isNarrow ? 48 : 44;
-    const padBottom = isNarrow ? 32 : 36;
+    const padX = isNarrow ? 16 : 36;
+    const padTop = isNarrow ? 20 : 24;
+    const padBottom = isNarrow ? 20 : 24;
     const availW = Math.max(80, virtualWidth - RULER_SIZE - padX);
     const availH = Math.max(80, virtualHeight - RULER_SIZE - padTop - padBottom);
     const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
@@ -1461,34 +1451,6 @@ export function DraftingCanvas({
         }}
         onWheel={handleWheel}
       />
-
-      {/* Top-right inspector toggle */}
-      <div
-        className={`absolute top-8 sm:top-9 right-2.5 sm:right-3 items-center gap-1.5 select-none ${
-          isSidebarOpen ? 'hidden lg:flex' : 'flex'
-        }`}
-      >
-        <button
-          ref={inspectorButtonRef}
-          type="button"
-          onClick={onToggleSidebar}
-          aria-label={isSidebarOpen ? 'Hide inspector panel' : 'Show inspector panel'}
-          aria-expanded={isSidebarOpen}
-          title={isSidebarOpen ? 'Hide inspector' : 'Show inspector'}
-          className={`inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold border rounded-md shadow-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 ${
-            isSidebarOpen
-              ? 'border-slate-300 bg-white/95 text-slate-700 hover:bg-slate-50 hover:text-slate-900'
-              : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800'
-          }`}
-        >
-          {isSidebarOpen ? (
-            <PanelRightClose className="w-3.5 h-3.5" />
-          ) : (
-            <PanelRightOpen className="w-3.5 h-3.5" />
-          )}
-          <span>Inspector</span>
-        </button>
-      </div>
 
       {/* Subtle corner mode guidance banner when Pick Corner tool is active */}
       {activeTool === 'corner' && (

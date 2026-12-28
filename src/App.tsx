@@ -960,10 +960,6 @@ export default function App() {
         onChangeTool={setActiveTool}
         onToggleSnap={() => handleUpdateSettings({ snapEnabled: !settings.snapEnabled })}
         onToggleLayer={handleToggleLayer}
-        zoomScale={canvasZoomScale}
-        onZoomIn={() => canvasZoomActionsRef.current?.zoomIn()}
-        onZoomOut={() => canvasZoomActionsRef.current?.zoomOut()}
-        onFitBed={() => canvasZoomActionsRef.current?.fitBed()}
         parts={parts}
         selectedPartId={selectedPartId}
         toolpath={toolpath}
@@ -976,7 +972,6 @@ export default function App() {
           void handleImportFiles(files);
           setActiveView('workspace');
         }}
-        onOptimize={handleOptimize}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onSelectPart={setSelectedPartId}
@@ -988,6 +983,9 @@ export default function App() {
         showPortraitRotate={isMobileViewport || isPortraitCanvas}
         autoRotatePortrait={autoRotatePortrait}
         onToggleRotatePortrait={handleToggleRotatePortrait}
+        isSidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((open) => !open)}
+        inspectorButtonRef={inspectorButtonRef}
       />
 
       {activeView === 'workspace' && (
@@ -1011,8 +1009,6 @@ export default function App() {
               layers={layers}
               simulationDistMm={progressDistMm}
               isSimulating={isPlaying}
-              isSidebarOpen={sidebarOpen}
-              onToggleSidebar={() => setSidebarOpen((open) => !open)}
               onChangeTool={setActiveTool}
               onSelectPart={setSelectedPartId}
               onUpdatePartTransform={(id, patch) => handleUpdatePartTransform(id, patch, false)}
@@ -1024,7 +1020,6 @@ export default function App() {
               onFinishTravelRoute={handleFinishTravelRoute}
               zoomActionsRef={canvasZoomActionsRef}
               onZoomScaleChange={setCanvasZoomScale}
-              inspectorButtonRef={inspectorButtonRef}
               autoRotatePortrait={autoRotatePortrait}
               onIsPortraitChange={setIsPortraitCanvas}
             />
@@ -1035,6 +1030,12 @@ export default function App() {
               speedMultiplier={speedMultiplier}
               currentPoint={simSample.point}
               currentKind={simSample.kind}
+              canOptimize={parts.length > 0 && !routeEdit}
+              isOptimizing={optimizingJob !== null}
+              zoomScale={canvasZoomScale}
+              onZoomIn={() => canvasZoomActionsRef.current?.zoomIn()}
+              onZoomOut={() => canvasZoomActionsRef.current?.zoomOut()}
+              onFitBed={() => canvasZoomActionsRef.current?.fitBed()}
               onTogglePlay={handleTogglePlay}
               onRestart={handleRestartSim}
               onScrub={(d) => {
@@ -1042,6 +1043,7 @@ export default function App() {
                 updateProgressDist(d);
               }}
               onChangeSpeed={setSpeedMultiplier}
+              onOptimize={handleOptimize}
             />
           </div>
 
