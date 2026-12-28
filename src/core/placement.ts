@@ -1,13 +1,14 @@
 import type { BoundingBox, PartContour, Point2D } from '../types/cad';
 import {
-  getBoundingBox,
-  getWorldPoints,
-  polygonsOverlapOrTooClose,
+  getBoundingBoxFlat,
+  getLocalPointsFlat,
+  polygonsOverlapOrTooCloseFlat,
+  transformPointsFlat,
 } from './geometry';
 import { FlatBoxRTree } from './spatialIndex';
 
 interface PlacementShape {
-  points: Point2D[];
+  flat: Float64Array;
   bounds: BoundingBox;
 }
 
@@ -22,15 +23,41 @@ function translateBounds(bounds: BoundingBox, x: number, y: number): BoundingBox
   };
 }
 
-function getPlacementBounds(parts: PartContour[]): BoundingBox[] {
-  const groupedBounds = new Map<string, Point2D[]>();
-  for (const part of parts) {
-    const key = part.importGroupId ? `group:${part.importGroupId}` : `part:${part.id}`;
-    const points = groupedBounds.get(key) ?? [];
-    points.push(...getWorldPoints(part));
-    groupedBounds.set(key, points);
+function mergeBounds(boxes: BoundingBox[]): BoundingBox {
+  if (boxes.length === 0) {
+    return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
   }
-  return Array.from(groupedBounds.values(), getBoundingBox);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i];
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: maxX - minX,
+    height: maxY - minY,
+  };
+}
+
+function getPlacementBounds(parts: PartContour[], obstacleShapes: PlacementShape[]): BoundingBox[] {
+  const groupedBounds = new Map<string, BoundingBox[]>();
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    const key = part.importGroupId ? `group:${part.importGroupId}` : `part:${part.id}`;
+    const list = groupedBounds.get(key) ?? [];
+    list.push(obstacleShapes[i].bounds);
+    groupedBounds.set(key, list);
+  }
+  return Array.from(groupedBounds.values(), mergeBounds);
 }
 
 export function findImportPlacement(
@@ -44,20 +71,20 @@ export function findImportPlacement(
   if (groupParts.length === 0) return null;
 
   const newShapes: PlacementShape[] = groupParts.map((part) => {
-    const points = getWorldPoints(part);
-    return { points, bounds: getBoundingBox(points) };
+    const flat = transformPointsFlat(getLocalPointsFlat(part.localPoints), part.transform);
+    return { flat, bounds: getBoundingBoxFlat(flat) };
   });
-  const groupBounds = getBoundingBox(newShapes.flatMap((shape) => shape.points));
+  const groupBounds = mergeBounds(newShapes.map((shape) => shape.bounds));
   const obstacles: PlacementShape[] = existingParts.map((part) => {
-    const points = getWorldPoints(part);
-    return { points, bounds: getBoundingBox(points) };
+    const flat = transformPointsFlat(getLocalPointsFlat(part.localPoints), part.transform);
+    return { flat, bounds: getBoundingBoxFlat(flat) };
   });
   const obstacleIndex = FlatBoxRTree.fromItems(obstacles, (o) => o.bounds);
-  const obstacleBounds = getPlacementBounds(existingParts);
+  const obstacleBounds = getPlacementBounds(existingParts, obstacles);
   const clearance = Math.max(0, clearanceMm);
 
-  const canPlaceAt = (offset: Point2D): boolean => {
-    const bounds = translateBounds(groupBounds, offset.x, offset.y);
+  const canPlaceAt = (offX: number, offY: number): boolean => {
+    const bounds = translateBounds(groupBounds, offX, offY);
     if (
       bounds.minX < -0.1 ||
       bounds.minY < -0.1 ||
@@ -69,35 +96,33 @@ export function findImportPlacement(
 
     for (let i = 0; i < newShapes.length; i++) {
       const shape = newShapes[i];
-      const movedBb = translateBounds(shape.bounds, offset.x, offset.y);
-      let movedPts: Point2D[] | null = null;
+      const movedBb = translateBounds(shape.bounds, offX, offY);
       const blocked = obstacleIndex.someBoxHit(
         movedBb.minX - clearance,
         movedBb.minY - clearance,
         movedBb.maxX + clearance,
         movedBb.maxY + clearance,
-        (obstacle) => {
-          if (!movedPts) {
-            movedPts = shape.points.map((point) => ({
-              x: point.x + offset.x,
-              y: point.y + offset.y,
-            }));
-          }
-          return polygonsOverlapOrTooClose(
-            movedPts,
+        (obstacle) =>
+          polygonsOverlapOrTooCloseFlat(
+            shape.flat,
+            shape.flat.length,
+            offX,
+            offY,
             movedBb,
-            obstacle.points,
+            obstacle.flat,
+            obstacle.flat.length,
+            0,
+            0,
             obstacle.bounds,
             clearance,
-          );
-        },
+          ),
       );
       if (blocked) return false;
     }
     return true;
   };
 
-  if (preferredOffset && canPlaceAt(preferredOffset)) {
+  if (preferredOffset && canPlaceAt(preferredOffset.x, preferredOffset.y)) {
     return { ...preferredOffset };
   }
 
@@ -151,7 +176,7 @@ export function findImportPlacement(
     for (const { y } of ys) {
       for (let i = start; i < end; i++) {
         const x = xs[i].x;
-        if (canPlaceAt({ x, y })) return { x, y };
+        if (canPlaceAt(x, y)) return { x, y };
       }
     }
     start = end;

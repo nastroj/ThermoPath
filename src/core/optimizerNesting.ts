@@ -6,14 +6,15 @@ import type {
   Point2D,
 } from '../types/cad';
 import {
-  getBoundingBox,
+  getBoundingBoxFlat,
+  getLocalPointsFlat,
   getSharpCornerTopAngles,
-  getWorldPoints,
   hasTopSharpCornerAtAngle,
-  isPolygonInBed,
   normalizeAngleDeg,
-  polygonsOverlapOrTooClose,
+  polygonsOverlapOrTooCloseFlat,
   signedPolygonArea,
+  simplifyFlatLoop,
+  transformPointsFlat,
 } from './geometry';
 import { BoundingBoxSpatialIndex } from './spatialIndex';
 
@@ -50,18 +51,25 @@ interface PartNestingMetrics {
 }
 
 interface PlacedItem {
-  pts: Point2D[];
-  fastPts: Point2D[];
+  flatPts: Float64Array;
+  flatFastPts: Float64Array;
   bb: BoundingBox;
 }
 
-interface PackingScore {
+export interface PackingScore {
   unplacedCount: number;
   smoothTopCount: number;
   usedMaxX: number;
   usedMaxY: number;
   area: number;
   rotChanges: number;
+}
+
+export interface PackingStrategyTaskResult {
+  strategyIndex: number;
+  parts: PartContour[];
+  score: PackingScore;
+  sig: string;
 }
 
 function isBetterPackingScore(candidate: PackingScore, best: PackingScore): boolean {
@@ -85,7 +93,8 @@ function isBetterPackingScore(candidate: PackingScore, best: PackingScore): bool
 }
 
 function computePartMetrics(part: PartContour): PartNestingMetrics {
-  const localBb = getBoundingBox(part.localPoints);
+  const localFlat = getLocalPointsFlat(part.localPoints);
+  const localBb = getBoundingBoxFlat(localFlat, localFlat.length);
   const absPolyArea = Math.abs(signedPolygonArea(part.localPoints));
   const isCircular =
     part.corners.length === 0 &&
@@ -97,7 +106,7 @@ function computePartMetrics(part: PartContour): PartNestingMetrics {
   let bestArea = Infinity;
 
   if (!isCircular) {
-    const fastLocal = simplifyLoop(part.localPoints, 16);
+    const { flat: fastFlat, len: fastLen } = simplifyFlatLoop(localFlat, localFlat.length, 16);
     for (let a = 0; a < 180; a += 15) {
       const rad = (a * Math.PI) / 180;
       const cos = Math.cos(rad);
@@ -106,9 +115,11 @@ function computePartMetrics(part: PartContour): PartNestingMetrics {
       let maxX = -Infinity;
       let minY = Infinity;
       let maxY = -Infinity;
-      for (const p of fastLocal) {
-        const rx = p.x * cos - p.y * sin;
-        const ry = p.x * sin + p.y * cos;
+      for (let i = 0; i < fastLen; i += 2) {
+        const px = fastFlat[i];
+        const py = fastFlat[i + 1];
+        const rx = px * cos - py * sin;
+        const ry = px * sin + py * cos;
         if (rx < minX) minX = rx;
         if (rx > maxX) maxX = rx;
         if (ry < minY) minY = ry;
@@ -129,20 +140,23 @@ function computePartMetrics(part: PartContour): PartNestingMetrics {
 
   // Detect horizontal or vertical mirror symmetry on outer contour so redundant flips can be skipped
   let isMirrorSymmetric = isCircular;
-  if (!isMirrorSymmetric && part.localPoints.length >= 3) {
-    const samplePts = simplifyLoop(part.localPoints, 24);
+  if (!isMirrorSymmetric && localFlat.length >= 6) {
+    const { flat: sampleFlat, len: sampleLen } = simplifyFlatLoop(localFlat, localFlat.length, 24);
     const twoCx = localBb.minX + localBb.maxX;
     const twoCy = localBb.minY + localBb.maxY;
     const tolSq = 1.5 * 1.5;
     let symX = true;
     let symY = true;
-    for (const sp of samplePts) {
+    const totalLen = localFlat.length;
+    for (let s = 0; s < sampleLen; s += 2) {
+      const spx = sampleFlat[s];
+      const spy = sampleFlat[s + 1];
       if (symX) {
-        const mx = twoCx - sp.x;
+        const mx = twoCx - spx;
         let foundX = false;
-        for (const op of part.localPoints) {
-          const dx = op.x - mx;
-          const dy = op.y - sp.y;
+        for (let i = 0; i < totalLen; i += 2) {
+          const dx = localFlat[i] - mx;
+          const dy = localFlat[i + 1] - spy;
           if (dx * dx + dy * dy <= tolSq) {
             foundX = true;
             break;
@@ -151,11 +165,11 @@ function computePartMetrics(part: PartContour): PartNestingMetrics {
         if (!foundX) symX = false;
       }
       if (symY) {
-        const my = twoCy - sp.y;
+        const my = twoCy - spy;
         let foundY = false;
-        for (const op of part.localPoints) {
-          const dx = op.x - sp.x;
-          const dy = op.y - my;
+        for (let i = 0; i < totalLen; i += 2) {
+          const dx = localFlat[i] - spx;
+          const dy = localFlat[i + 1] - my;
           if (dx * dx + dy * dy <= tolSq) {
             foundY = true;
             break;
@@ -421,6 +435,27 @@ function runPackingPass(
   }));
   const clonedById = new Map(cloned.map((p) => [p.id, p]));
   const placed: PlacedItem[] = [...lockedItems];
+
+  let maxFlatLen = 0;
+  const localFlatById = new Map<string, Float64Array>();
+  for (const u of orderedUnlocked) {
+    const lf = getLocalPointsFlat(u.localPoints);
+    localFlatById.set(u.id, lf);
+    if (lf.length > maxFlatLen) maxFlatLen = lf.length;
+  }
+  const workZeroFlat = new Float64Array(maxFlatLen);
+  const workFastFlat = new Float64Array(28 * 2);
+  const workCompactFlat = new Float64Array(maxFlatLen);
+  const scratchBb: BoundingBox = { minX: 0, maxX: 0, minY: 0, maxY: 0, width: 0, height: 0 };
+
+  let allPlacedExactProxy = true;
+  for (const item of placed) {
+    if (item.flatPts.length !== item.flatFastPts.length) {
+      allPlacedExactProxy = false;
+      break;
+    }
+  }
+
   // Adaptive broad-phase grid cell size based on typical part dimension
   let dimSum = 0;
   let dimCount = 0;
@@ -438,7 +473,13 @@ function runPackingPass(
   const placedIndex = new BoundingBoxSpatialIndex<PlacedItem>(adaptiveCellSize);
   for (const item of placed) placedIndex.insert(item, item.bb);
 
-  const isFreeExact = (candidatePts: Point2D[], candidateBb: BoundingBox) => {
+  const isFreeExactOffset = (
+    flatPts: Float64Array,
+    flatLen: number,
+    offX: number,
+    offY: number,
+    candidateBb: BoundingBox,
+  ): boolean => {
     if (
       candidateBb.minX < margin - 0.6 ||
       candidateBb.minY < margin - 0.6 ||
@@ -448,40 +489,64 @@ function runPackingPass(
       return false;
     }
     return !placedIndex.some(candidateBb, gap, (other) =>
-      polygonsOverlapOrTooClose(candidatePts, candidateBb, other.pts, other.bb, gap),
+      polygonsOverlapOrTooCloseFlat(
+        flatPts,
+        flatLen,
+        offX,
+        offY,
+        candidateBb,
+        other.flatPts,
+        other.flatPts.length,
+        0,
+        0,
+        other.bb,
+        gap,
+      ),
     );
   };
 
+  const bedPad = margin - 0.5;
   const isFreeTranslatedFast = (
-    zeroFastPts: Point2D[],
+    zeroFastFlat: Float64Array,
+    fastLen: number,
     zeroBb: BoundingBox,
     cx: number,
     cy: number,
     fastGap = gap * 0.85,
-  ) => {
-    const bb: BoundingBox = {
-      minX: zeroBb.minX + cx,
-      maxX: zeroBb.maxX + cx,
-      minY: zeroBb.minY + cy,
-      maxY: zeroBb.maxY + cy,
-      width: zeroBb.width,
-      height: zeroBb.height,
-    };
-    const bedPad = margin - 0.5;
+  ): boolean => {
+    const minX = zeroBb.minX + cx;
+    const maxX = zeroBb.maxX + cx;
+    const minY = zeroBb.minY + cy;
+    const maxY = zeroBb.maxY + cy;
     if (
-      bb.minX < bedPad ||
-      bb.minY < bedPad ||
-      bb.maxX > settings.bedWidth - bedPad ||
-      bb.maxY > settings.bedHeight - bedPad
+      minX < bedPad ||
+      minY < bedPad ||
+      maxX > settings.bedWidth - bedPad ||
+      maxY > settings.bedHeight - bedPad
     ) {
-      return null;
+      return false;
     }
-    let movedPts: Point2D[] | null = null;
-    const blocked = placedIndex.some(bb, gap, (other) => {
-      if (!movedPts) movedPts = zeroFastPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
-      return polygonsOverlapOrTooClose(movedPts, bb, other.fastPts, other.bb, fastGap);
-    });
-    return blocked ? null : bb;
+    scratchBb.minX = minX;
+    scratchBb.maxX = maxX;
+    scratchBb.minY = minY;
+    scratchBb.maxY = maxY;
+    scratchBb.width = zeroBb.width;
+    scratchBb.height = zeroBb.height;
+    return !placedIndex.some(scratchBb, gap, (other) =>
+      polygonsOverlapOrTooCloseFlat(
+        zeroFastFlat,
+        fastLen,
+        cx,
+        cy,
+        scratchBb,
+        other.flatFastPts,
+        other.flatFastPts.length,
+        0,
+        0,
+        other.bb,
+        fastGap,
+      ),
+    );
   };
 
   let usedMaxX = lockedItems.reduce((m, o) => Math.max(m, o.bb.maxX), margin);
@@ -490,40 +555,83 @@ function runPackingPass(
   let parkX = settings.bedWidth + 20;
   let rotChanges = 0;
 
-  // Compact horizontally by shifting precomputed world points in place (no trig recomputation).
-  const compactTowardOrigin = (part: PartContour) => {
-    const curPts = getWorldPoints(part);
-    const curBb = getBoundingBox(curPts);
+  // Compact horizontally by shifting flat world coordinates in place (no trig or per-vertex allocations).
+  const compactTowardOrigin = (part: PartContour, localFlat: Float64Array) => {
+    const flatLen = localFlat.length;
+    transformPointsFlat(localFlat, part.transform, workCompactFlat);
+    const curBb = getBoundingBoxFlat(workCompactFlat, flatLen);
+    let accShiftX = 0;
     for (const step of [12, 4, 1]) {
       let moved = true;
       let guard = 0;
       while (moved && guard < 20) {
         moved = false;
         guard++;
-        const nextBb: BoundingBox = {
-          minX: curBb.minX - step,
-          maxX: curBb.maxX - step,
-          minY: curBb.minY,
-          maxY: curBb.maxY,
-          width: curBb.width,
-          height: curBb.height,
-        };
-        if (nextBb.minX < margin - 0.6) break;
-        const shiftedPts = curPts.map((pt) => ({ x: pt.x - step, y: pt.y }));
-        if (isFreeExact(shiftedPts, nextBb)) {
+        const nextMinX = curBb.minX - step;
+        if (nextMinX < margin - 0.6) break;
+        scratchBb.minX = nextMinX;
+        scratchBb.maxX = curBb.maxX - step;
+        scratchBb.minY = curBb.minY;
+        scratchBb.maxY = curBb.maxY;
+        scratchBb.width = curBb.width;
+        scratchBb.height = curBb.height;
+        if (isFreeExactOffset(workCompactFlat, flatLen, accShiftX - step, 0, scratchBb)) {
           part.transform.x -= step;
-          for (let i = 0; i < curPts.length; i++) curPts[i].x -= step;
-          curBb.minX = nextBb.minX;
-          curBb.maxX = nextBb.maxX;
+          accShiftX -= step;
+          curBb.minX = nextMinX;
+          curBb.maxX = scratchBb.maxX;
           moved = true;
         }
       }
     }
   };
 
+  const candFeats = new Float64Array(16);
+  const otherFeats = new Float64Array(16);
+  const pickFlatFeatures = (
+    flat: Float64Array,
+    flatLen: number,
+    corners: { index: number }[],
+    out: Float64Array,
+  ): number => {
+    const nVerts = flatLen >>> 1;
+    if (nVerts === 0) return 0;
+    let iMinX = 0;
+    let iMaxX = 0;
+    let iMinY = 0;
+    let iMaxY = 0;
+    for (let i = 1; i < nVerts; i++) {
+      const x = flat[i * 2];
+      const y = flat[i * 2 + 1];
+      if (x < flat[iMinX * 2]) iMinX = i;
+      if (x > flat[iMaxX * 2]) iMaxX = i;
+      if (y < flat[iMinY * 2 + 1]) iMinY = i;
+      if (y > flat[iMaxY * 2 + 1]) iMaxY = i;
+    }
+    const idxs = new Set<number>([iMinX, iMaxX, iMinY, iMaxY]);
+    for (let c = 0; c < Math.min(4, corners.length); c++) {
+      if (corners[c].index < nVerts) idxs.add(corners[c].index);
+    }
+    let outLen = 0;
+    for (const idx of idxs) {
+      out[outLen++] = flat[idx * 2];
+      out[outLen++] = flat[idx * 2 + 1];
+    }
+    return outLen;
+  };
+
+  const shiftOffsets = [
+    [gap, 0],
+    [-gap, 0],
+    [0, gap],
+    [0, -gap],
+  ] as const;
+
   for (let uIdx = 0; uIdx < orderedUnlocked.length; uIdx++) {
     const sourcePart = orderedUnlocked[uIdx];
     const p = clonedById.get(sourcePart.id)!;
+    const localFlat = localFlatById.get(p.id)!;
+    const zeroFlatLen = localFlat.length;
     const metrics = metricsById.get(p.id)!;
     const partFillBias: NestingFillBias =
       angleMode === 'alternating' && uIdx % 2 === 1
@@ -572,9 +680,9 @@ function runPackingPass(
         // orientations so rounded parts (like lowercase e, a, t, p) avoid burn marks on curves.
         if (hasBestCandidate && bestIsTopSharp && !isTopSharp) return;
         const zeroT: PartTransform = { ...p.transform, rotationDeg: ang, flipX, x: 0, y: 0 };
-        const zeroPts = getWorldPoints(p, zeroT);
-        const zeroFastPts = simplifyLoop(zeroPts, 28);
-        const zeroBb = getBoundingBox(zeroPts);
+        transformPointsFlat(localFlat, zeroT, workZeroFlat);
+        const { len: zeroFastLen } = simplifyFlatLoop(workZeroFlat, zeroFlatLen, 28, workFastFlat);
+        const zeroBb = getBoundingBoxFlat(workZeroFlat, zeroFlatLen);
         const minCenterX = margin - zeroBb.minX;
         const maxCenterX = settings.bedWidth - margin - zeroBb.maxX;
         const minCenterY = margin - zeroBb.minY;
@@ -630,12 +738,10 @@ function runPackingPass(
         const candidateYs = dedupSorted(rawYs);
         if (partFillBias === 'top') candidateYs.reverse();
 
-        const bedPad = margin - 0.5;
         const flipMargin = settings.allowMirroring && !metrics.isMirrorSymmetric ? flipIdx * 0.25 : 0;
         const rotPrefMargin = settings.rotationMode === 'locked' ? 0 : angIdx * 0.05;
         const allShapesExactProxy =
-          zeroPts.length === zeroFastPts.length &&
-          placed.every((o) => o.pts.length === o.fastPts.length);
+          zeroFlatLen === zeroFastLen && allPlacedExactProxy;
 
         const wouldAcceptCandidate = (cx: number, cy: number): boolean => {
           if (!hasBestCandidate) return true;
@@ -684,7 +790,7 @@ function runPackingPass(
               guard++;
               const nextCx = curCx - slide;
               if (nextCx < minCenterX - 1e-6) break;
-              if (!isFreeTranslatedFast(zeroFastPts, zeroBb, nextCx, cy, gap)) break;
+              if (!isFreeTranslatedFast(workFastFlat, zeroFastLen, zeroBb, nextCx, cy, gap)) break;
               curCx = nextCx;
             }
           }
@@ -696,16 +802,13 @@ function runPackingPass(
           for (let back = 0; back <= 6; back++) {
             const testCx = cx + back * 0.5;
             if (testCx > maxCenterX + 1e-6) break;
-            const bb: BoundingBox = {
-              minX: zeroBb.minX + testCx,
-              maxX: zeroBb.maxX + testCx,
-              minY: zeroBb.minY + cy,
-              maxY: zeroBb.maxY + cy,
-              width: zeroBb.width,
-              height: zeroBb.height,
-            };
-            const exactPts = zeroPts.map((pt) => ({ x: pt.x + testCx, y: pt.y + cy }));
-            if (isFreeExact(exactPts, bb)) return testCx;
+            scratchBb.minX = zeroBb.minX + testCx;
+            scratchBb.maxX = zeroBb.maxX + testCx;
+            scratchBb.minY = zeroBb.minY + cy;
+            scratchBb.maxY = zeroBb.maxY + cy;
+            scratchBb.width = zeroBb.width;
+            scratchBb.height = zeroBb.height;
+            if (isFreeExactOffset(workZeroFlat, zeroFlatLen, testCx, cy, scratchBb)) return testCx;
           }
           return null;
         };
@@ -725,12 +828,16 @@ function runPackingPass(
           }
           if (!wouldAcceptCandidate(cx, cy)) return false;
 
-          const fastBb = isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy, gap);
-          if (!fastBb) return false;
+          if (!isFreeTranslatedFast(workFastFlat, zeroFastLen, zeroBb, cx, cy, gap)) return false;
 
           if (!allShapesExactProxy) {
-            const exactPts = zeroPts.map((pt) => ({ x: pt.x + cx, y: pt.y + cy }));
-            if (!isFreeExact(exactPts, fastBb)) return false;
+            scratchBb.minX = bbMinX;
+            scratchBb.maxX = bbMaxX;
+            scratchBb.minY = bbMinY;
+            scratchBb.maxY = bbMaxY;
+            scratchBb.width = zeroBb.width;
+            scratchBb.height = zeroBb.height;
+            if (!isFreeExactOffset(workZeroFlat, zeroFlatLen, cx, cy, scratchBb)) return false;
           }
 
           return acceptCandidate(cx, cy);
@@ -756,7 +863,7 @@ function runPackingPass(
             }
             for (const cx of candidateXs) {
               if (hasBestCandidate && isTopSharp === bestIsTopSharp && zeroBb.maxX + cx > bestRightmost + stepX + 2.0) break;
-              if (!isFreeTranslatedFast(zeroFastPts, zeroBb, cx, cy, gap)) continue;
+              if (!isFreeTranslatedFast(workFastFlat, zeroFastLen, zeroBb, cx, cy, gap)) continue;
               const tightCx = refineFastLeftX(cx, cy);
               if (!wouldAcceptCandidate(tightCx, cy)) {
                 // candidateXs is ascending: first collision-free cx slid to contact is leftmost for this cy
@@ -777,43 +884,19 @@ function runPackingPass(
 
         if (placed.length < 8 && (angIdx < 4 || !foundForAngle)) {
           const alignedPositions = new Map<string, Point2D>();
-          const shifts: Point2D[] = [
-            { x: gap, y: 0 },
-            { x: -gap, y: 0 },
-            { x: 0, y: gap },
-            { x: 0, y: -gap },
-          ];
-
-          const pickFeatures = (pts: Point2D[], corners: { index: number }[] = []) => {
-            const feats: Point2D[] = [];
-            let iMinX = 0;
-            let iMaxX = 0;
-            let iMinY = 0;
-            let iMaxY = 0;
-            for (let i = 1; i < pts.length; i++) {
-              if (pts[i].x < pts[iMinX].x) iMinX = i;
-              if (pts[i].x > pts[iMaxX].x) iMaxX = i;
-              if (pts[i].y < pts[iMinY].y) iMinY = i;
-              if (pts[i].y > pts[iMaxY].y) iMaxY = i;
-            }
-            const idxs = new Set<number>([iMinX, iMaxX, iMinY, iMaxY]);
-            for (let c = 0; c < Math.min(4, corners.length); c++) {
-              if (corners[c].index < pts.length) idxs.add(corners[c].index);
-            }
-            for (const idx of idxs) feats.push(pts[idx]);
-            return feats;
-          };
-
-          const candFeatures = pickFeatures(zeroFastPts, p.corners);
-          for (const other of placed) {
-            const otherFeatures = pickFeatures(other.fastPts);
-            for (const candidatePoint of candFeatures) {
-              for (const occupiedPoint of otherFeatures) {
-                const baseX = occupiedPoint.x - candidatePoint.x;
-                const baseY = occupiedPoint.y - candidatePoint.y;
-                for (const shift of shifts) {
-                  const x = baseX + shift.x;
-                  const y = baseY + shift.y;
+          const candFeatLen = pickFlatFeatures(workFastFlat, zeroFastLen, p.corners, candFeats);
+          for (let oi = 0; oi < placed.length; oi++) {
+            const other = placed[oi];
+            const otherFeatLen = pickFlatFeatures(other.flatFastPts, other.flatFastPts.length, [], otherFeats);
+            for (let cf = 0; cf < candFeatLen; cf += 2) {
+              const cpx = candFeats[cf];
+              const cpy = candFeats[cf + 1];
+              for (let ofi = 0; ofi < otherFeatLen; ofi += 2) {
+                const baseX = otherFeats[ofi] - cpx;
+                const baseY = otherFeats[ofi + 1] - cpy;
+                for (let s = 0; s < 4; s++) {
+                  const x = baseX + shiftOffsets[s][0];
+                  const y = baseY + shiftOffsets[s][1];
                   if (x < minCenterX || x > maxCenterX || y < minCenterY || y > maxCenterY) continue;
                   if (!wouldAcceptCandidate(x, y)) continue;
                   const key = `${Math.round(x)},${Math.round(y)}`;
@@ -884,23 +967,32 @@ function runPackingPass(
       p.transform.x = bestX;
       p.transform.y = bestY;
       // Fine exact slide-to-contact compaction so parts sit snugly at exact clearanceMm
-      compactTowardOrigin(p);
+      compactTowardOrigin(p, localFlat);
     } else {
       // Does not fit: park it right of the bed so it is visible and blocks export.
       unplacedCount++;
-      const box = getBoundingBox(getWorldPoints(p));
+      const preFlat = transformPointsFlat(localFlat, p.transform, workCompactFlat);
+      const box = getBoundingBoxFlat(preFlat, zeroFlatLen);
       p.transform.x += parkX - box.minX;
       p.transform.y += margin - box.minY;
       parkX += box.width + gap;
-      const unplacedItem = { pts: getWorldPoints(p), fastPts: getWorldPoints(p), bb: getBoundingBox(getWorldPoints(p)) };
+      const unplacedFlat = transformPointsFlat(localFlat, p.transform);
+      const unplacedItem: PlacedItem = {
+        flatPts: unplacedFlat,
+        flatFastPts: unplacedFlat,
+        bb: getBoundingBoxFlat(unplacedFlat),
+      };
       placed.push(unplacedItem);
       placedIndex.insert(unplacedItem, unplacedItem.bb);
+      if (unplacedItem.flatPts.length !== unplacedItem.flatFastPts.length) allPlacedExactProxy = false;
       continue;
     }
 
-    const finalPts = getWorldPoints(p);
-    const finalBb = getBoundingBox(finalPts);
-    const placedItem = { pts: finalPts, fastPts: simplifyLoop(finalPts, 28), bb: finalBb };
+    const finalFlat = transformPointsFlat(localFlat, p.transform);
+    const finalBb = getBoundingBoxFlat(finalFlat);
+    const { flat: flatFastPts } = simplifyFlatLoop(finalFlat, finalFlat.length, 28);
+    if (finalFlat.length !== flatFastPts.length) allPlacedExactProxy = false;
+    const placedItem: PlacedItem = { flatPts: finalFlat, flatFastPts, bb: finalBb };
     placed.push(placedItem);
     placedIndex.insert(placedItem, finalBb);
     usedMaxX = Math.max(usedMaxX, finalBb.maxX);
@@ -930,12 +1022,11 @@ function runPackingPass(
   };
 }
 
-export function packUnlockedCandidateLayouts(
+function preparePackingRunPlan(
   parts: PartContour[],
   settings: MachineSettings,
-  maxCandidates = 4,
   maxPassesOverride?: number,
-): PartContour[][] {
+) {
   const gap = Math.max(1, settings.clearanceMm + Math.max(0, settings.kerfWidthMm || 0));
   const margin = Math.max(4, Math.min(10, gap));
 
@@ -943,20 +1034,28 @@ export function packUnlockedCandidateLayouts(
   const unlocked: PartContour[] = [];
   for (const p of parts) {
     if (p.locked) {
-      const pts = getWorldPoints(p);
-      lockedItems.push({ pts, fastPts: simplifyLoop(pts, 28), bb: getBoundingBox(pts) });
+      const flatPts = transformPointsFlat(getLocalPointsFlat(p.localPoints), p.transform);
+      const { flat: flatFastPts } = simplifyFlatLoop(flatPts, flatPts.length, 28);
+      lockedItems.push({ flatPts, flatFastPts, bb: getBoundingBoxFlat(flatPts) });
     } else {
       unlocked.push(p);
     }
   }
 
   if (unlocked.length === 0) {
-    return [
-      parts.map((p) => ({
-        ...p,
-        transform: { ...p.transform },
-      })),
-    ];
+    return {
+      gap,
+      margin,
+      lockedItems,
+      unlocked,
+      metricsById: new Map<string, PartNestingMetrics>(),
+      plannedPasses: [] as Array<{
+        strategyIndex: number;
+        orderedUnlocked: PartContour[];
+        angleMode: NestingAngleMode;
+        fillBias: NestingFillBias;
+      }>,
+    };
   }
 
   const metricsById = new Map<string, PartNestingMetrics>();
@@ -975,11 +1074,16 @@ export function packUnlockedCandidateLayouts(
   const maxPasses = maxPassesOverride ? Math.min(baseMaxPasses, maxPassesOverride) : baseMaxPasses;
   const seenConfigs = new Set<string>();
   const orderCache = new Map<NestingOrderKey, { list: PartContour[]; sig: string }>();
-  const results: Array<{ parts: PartContour[]; score: PackingScore; sig: string }> = [];
-  let executedPasses = 0;
+  const plannedPasses: Array<{
+    strategyIndex: number;
+    orderedUnlocked: PartContour[];
+    angleMode: NestingAngleMode;
+    fillBias: NestingFillBias;
+  }> = [];
 
-  for (const strategy of strategies) {
-    if (executedPasses >= maxPasses) break;
+  for (let sIdx = 0; sIdx < strategies.length; sIdx++) {
+    if (plannedPasses.length >= maxPasses) break;
+    const strategy = strategies[sIdx];
 
     let cachedOrder = orderCache.get(strategy.order);
     if (!cachedOrder) {
@@ -993,27 +1097,83 @@ export function packUnlockedCandidateLayouts(
     if (seenConfigs.has(configKey)) continue;
     seenConfigs.add(configKey);
 
+    plannedPasses.push({
+      strategyIndex: plannedPasses.length,
+      orderedUnlocked: cachedOrder.list,
+      angleMode: strategy.angleMode,
+      fillBias: strategy.fillBias,
+    });
+  }
+
+  return {
+    gap,
+    margin,
+    lockedItems,
+    unlocked,
+    metricsById,
+    plannedPasses,
+  };
+}
+
+export function getPackingStrategyIndices(
+  parts: PartContour[],
+  settings: MachineSettings,
+  maxPassesOverride?: number,
+): number[] {
+  if (parts.every((p) => p.locked)) return [];
+  const plan = preparePackingRunPlan(parts, settings, maxPassesOverride);
+  return plan.plannedPasses.map((p) => p.strategyIndex);
+}
+
+export function runPackingStrategiesByIndices(
+  parts: PartContour[],
+  settings: MachineSettings,
+  strategyIndices: number[],
+  maxPassesOverride?: number,
+): PackingStrategyTaskResult[] {
+  const plan = preparePackingRunPlan(parts, settings, maxPassesOverride);
+  if (plan.unlocked.length === 0) return [];
+  const wanted = new Set(strategyIndices);
+  const out: PackingStrategyTaskResult[] = [];
+  for (const pass of plan.plannedPasses) {
+    if (!wanted.has(pass.strategyIndex)) continue;
     const candidate = runPackingPass(
       parts,
-      lockedItems,
-      cachedOrder.list,
-      metricsById,
+      plan.lockedItems,
+      pass.orderedUnlocked,
+      plan.metricsById,
       settings,
-      strategy.angleMode,
-      strategy.fillBias,
-      gap,
-      margin,
+      pass.angleMode,
+      pass.fillBias,
+      plan.gap,
+      plan.margin,
     );
-    executedPasses++;
-
-    const layoutSig = candidate.parts
+    const sig = candidate.parts
       .map(
         (p) =>
           `${p.id}:${Math.round(p.transform.x / 5)}:${Math.round(p.transform.y / 5)}:${Math.round(p.transform.rotationDeg)}:${p.transform.flipX ? 1 : 0}`,
       )
       .join('|');
-    if (!results.some((r) => r.sig === layoutSig)) {
-      results.push({ ...candidate, sig: layoutSig });
+    out.push({
+      strategyIndex: pass.strategyIndex,
+      parts: candidate.parts,
+      score: candidate.score,
+      sig,
+    });
+  }
+  return out;
+}
+
+export function selectCandidateLayoutsFromPassResults(
+  parts: PartContour[],
+  passResults: Array<Pick<PackingStrategyTaskResult, 'strategyIndex' | 'parts' | 'score' | 'sig'>>,
+  maxCandidates = 4,
+): PartContour[][] {
+  const ordered = [...passResults].sort((a, b) => a.strategyIndex - b.strategyIndex);
+  const results: Array<{ parts: PartContour[]; score: PackingScore; sig: string }> = [];
+  for (const item of ordered) {
+    if (!results.some((r) => r.sig === item.sig)) {
+      results.push({ parts: item.parts, score: item.score, sig: item.sig });
     }
   }
 
@@ -1038,6 +1198,52 @@ export function packUnlockedCandidateLayouts(
   return (filtered.length > 0 ? filtered : results)
     .slice(0, Math.max(1, maxCandidates))
     .map((r) => r.parts);
+}
+
+export function packUnlockedCandidateLayouts(
+  parts: PartContour[],
+  settings: MachineSettings,
+  maxCandidates = 4,
+  maxPassesOverride?: number,
+): PartContour[][] {
+  const plan = preparePackingRunPlan(parts, settings, maxPassesOverride);
+  if (plan.unlocked.length === 0) {
+    return [
+      parts.map((p) => ({
+        ...p,
+        transform: { ...p.transform },
+      })),
+    ];
+  }
+
+  const passResults: PackingStrategyTaskResult[] = [];
+  for (const pass of plan.plannedPasses) {
+    const candidate = runPackingPass(
+      parts,
+      plan.lockedItems,
+      pass.orderedUnlocked,
+      plan.metricsById,
+      settings,
+      pass.angleMode,
+      pass.fillBias,
+      plan.gap,
+      plan.margin,
+    );
+    const sig = candidate.parts
+      .map(
+        (p) =>
+          `${p.id}:${Math.round(p.transform.x / 5)}:${Math.round(p.transform.y / 5)}:${Math.round(p.transform.rotationDeg)}:${p.transform.flipX ? 1 : 0}`,
+      )
+      .join('|');
+    passResults.push({
+      strategyIndex: pass.strategyIndex,
+      parts: candidate.parts,
+      score: candidate.score,
+      sig,
+    });
+  }
+
+  return selectCandidateLayoutsFromPassResults(parts, passResults, maxCandidates);
 }
 
 /**

@@ -263,7 +263,7 @@ export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   bedHeight: 550,
   clearanceMm: 6,
   minCornerAngleDeg: 28,
-  rotationMode: 'free',
+  rotationMode: 'step15',
   allowMirroring: false,
   balanceGravityRotation: true,
   cutStrategy: 'single_corner',

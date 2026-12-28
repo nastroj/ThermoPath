@@ -1,10 +1,12 @@
 import type { BoundingBox, Point2D } from '../types/cad';
 import {
   dist,
-  isPointInPolygon,
+  isPointInPolygonFlat,
   normalizeVec,
+  packPointsFlat,
   pointToSegmentDistSq,
-  segmentCrossesPolygonInterior,
+  pointToSegmentDistSqCoords,
+  segmentCrossesPolygonInteriorFlat,
 } from './geometry';
 import { FlatBoxRTree } from './spatialIndex';
 
@@ -12,6 +14,19 @@ export interface ObstaclePoly {
   id: string;
   pts: Point2D[];
   bb: BoundingBox;
+  flat?: Float64Array;
+}
+
+const obstacleFlatCache = new WeakMap<Point2D[], Float64Array>();
+function getObstacleFlat(obs: ObstaclePoly): Float64Array {
+  if (obs.flat) return obs.flat;
+  let flat = obstacleFlatCache.get(obs.pts);
+  if (!flat) {
+    flat = packPointsFlat(obs.pts);
+    obstacleFlatCache.set(obs.pts, flat);
+  }
+  obs.flat = flat;
+  return flat;
 }
 
 const obstacleTreeCache = new WeakMap<ObstaclePoly[], FlatBoxRTree<ObstaclePoly>>();
@@ -19,6 +34,9 @@ const obstacleTreeCache = new WeakMap<ObstaclePoly[], FlatBoxRTree<ObstaclePoly>
 export function getObstacleRTree(obstacles: ObstaclePoly[]): FlatBoxRTree<ObstaclePoly> {
   let tree = obstacleTreeCache.get(obstacles);
   if (!tree) {
+    for (let i = 0; i < obstacles.length; i++) {
+      getObstacleFlat(obstacles[i]);
+    }
     tree = FlatBoxRTree.fromItems(obstacles, (obs) => obs.bb);
     obstacleTreeCache.set(obstacles, tree);
   }
@@ -197,9 +215,14 @@ function buildEndpointEscapeWaypoints(
 
 /** Check if a straight segment crosses any obstacle polygon interior */
 function isSegmentBlocked(a: Point2D, b: Point2D, tree: FlatBoxRTree<ObstaclePoly>): boolean {
-  return tree.someSegmentHit(a.x, a.y, b.x, b.y, 0.02, (obs) =>
-    segmentCrossesPolygonInterior(a, b, obs.pts, obs.bb),
-  );
+  const ax = a.x;
+  const ay = a.y;
+  const bx = b.x;
+  const by = b.y;
+  return tree.someSegmentHit(ax, ay, bx, by, 0.02, (obs) => {
+    const flat = getObstacleFlat(obs);
+    return segmentCrossesPolygonInteriorFlat(ax, ay, bx, by, flat, flat.length, obs.bb);
+  });
 }
 
 /** Check if a point lies strictly inside any obstacle polygon */
@@ -208,28 +231,35 @@ function isPointInsideAnyObstacle(
   tree: FlatBoxRTree<ObstaclePoly>,
   minMarginMm: number,
 ): boolean {
+  const px = p.x;
+  const py = p.y;
   const marginSq = minMarginMm * minMarginMm;
   return tree.someBoxHit(
-    p.x - minMarginMm,
-    p.y - minMarginMm,
-    p.x + minMarginMm,
-    p.y + minMarginMm,
+    px - minMarginMm,
+    py - minMarginMm,
+    px + minMarginMm,
+    py + minMarginMm,
     (obs) => {
-      if (isPointInPolygon(p, obs.pts)) return true;
-      if (minMarginMm > 0) {
-        const pMinX = p.x - minMarginMm;
-        const pMaxX = p.x + minMarginMm;
-        const pMinY = p.y - minMarginMm;
-        const pMaxY = p.y + minMarginMm;
-        const pts = obs.pts;
-        for (let i = 0; i < pts.length; i++) {
-          const a = pts[i];
-          const b = pts[(i + 1) % pts.length];
-          if ((a.x < pMinX && b.x < pMinX) || (a.x > pMaxX && b.x > pMaxX)) continue;
-          if ((a.y < pMinY && b.y < pMinY) || (a.y > pMaxY && b.y > pMaxY)) continue;
-          if (pointToSegmentDistSq(p, a, b) < marginSq) {
-            return true;
+      const flat = getObstacleFlat(obs);
+      const len = flat.length;
+      if (isPointInPolygonFlat(px, py, flat, len)) return true;
+      if (minMarginMm > 0 && len >= 4) {
+        const pMinX = px - minMarginMm;
+        const pMaxX = px + minMarginMm;
+        const pMinY = py - minMarginMm;
+        const pMaxY = py + minMarginMm;
+        let ax = flat[len - 2];
+        let ay = flat[len - 1];
+        for (let i = 0; i < len; i += 2) {
+          const bx = flat[i];
+          const by = flat[i + 1];
+          if (!((ax < pMinX && bx < pMinX) || (ax > pMaxX && bx > pMaxX) || (ay < pMinY && by < pMinY) || (ay > pMaxY && by > pMaxY))) {
+            if (pointToSegmentDistSqCoords(px, py, ax, ay, bx, by) < marginSq) {
+              return true;
+            }
           }
+          ax = bx;
+          ay = by;
         }
       }
       return false;

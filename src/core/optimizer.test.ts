@@ -15,11 +15,25 @@ import {
 } from './geometry';
 import { generateDxfExport, generatePltExport } from './exporters';
 import {
+  applyLayoutPatches,
   autoOptimizeParts,
   computeToolpath,
+  evaluateBeforeStats,
+  evaluatePairsPatches,
+  extractLayoutPatches,
+  finalizeOptimizationResult,
+  normalizeUnmirroredParts,
+  optimizeVariantLayout,
   packUnlockedParts,
+  refineCandidateLayout,
+  repackRotatedCandidate,
   validateLayoutAndToolpath,
 } from './optimizer';
+import {
+  getPackingStrategyIndices,
+  runPackingStrategiesByIndices,
+} from './optimizerNesting';
+import { selectCandidatePatchLayouts } from './runOptimizeAsync';
 import { findImportPlacement } from './placement';
 import { SAMPLE_SETS } from './samples';
 
@@ -878,5 +892,166 @@ test('spatial acceleration scales cleanly across 64 mixed parts for placement an
   assert.equal(opt.parts.length, 64);
   assert.equal(val.isValid, true, '64-part optimized layout must pass all validation rules');
   assert.ok(elapsedMs < 10_000, `64-part optimization should finish quickly, took ${elapsedMs.toFixed(0)}ms`);
+});
+
+test('dense multi-thousand-vertex rounded curves optimize cleanly and split patch pipeline matches autoOptimizeParts', () => {
+  const buildDenseRoundedPart = (id: string, cx: number, cy: number, order: number, n = 1800) => {
+    const outer = [];
+    for (let i = 0; i < n; i++) {
+      const a = (i * 2 * Math.PI) / n;
+      const r = 92 + 18 * Math.cos(3 * a) + 7 * Math.sin(5 * a);
+      outer.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+    }
+    const hole = [];
+    for (let i = 0; i < n / 2; i++) {
+      const a = -(i * 2 * Math.PI) / (n / 2);
+      const r = 32 + 5 * Math.cos(2 * a);
+      hole.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+    }
+    const base = createPartContour({
+      id,
+      name: id,
+      source: 'Sample',
+      rawPoints: outer,
+      rawHoles: [hole],
+      order,
+      minCornerAngleDeg: DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg,
+      overrideTransform: { x: cx, y: cy },
+    });
+    return { ...base, localPoints: outer, localHoles: [hole] };
+  };
+
+  const denseParts = [
+    buildDenseRoundedPart('dense_0', 160, 720, 0),
+    buildDenseRoundedPart('dense_1', 420, 720, 1),
+    buildDenseRoundedPart('dense_2', 680, 720, 2),
+  ];
+
+  const settings = makeSettings({
+    bedWidth: 2000,
+    bedHeight: 1000,
+    clearanceMm: 6,
+    kerfWidthMm: 1,
+    cornerLoopMode: 'sharp',
+    rotationMode: 'free',
+    allowMirroring: true,
+    balanceGravityRotation: true,
+  });
+
+  // 1. Direct synchronous optimization on dense 1800-vertex outer / 900-vertex hole contours
+  const syncResult = autoOptimizeParts(denseParts, settings);
+  const syncTp = computeToolpath(syncResult.parts, settings);
+  const syncVal = validateLayoutAndToolpath(syncResult.parts, syncTp, settings);
+  assert.equal(syncVal.isValid, true, 'dense rounded curves with kerf and holes must pass validation');
+
+  // 2. Simulate distributed worker strategy buckets + patch merging on EFLT sample
+  const sample = SAMPLE_SETS.find((s) => s.id === 'letters_block_eflt')!;
+  assert.ok(sample);
+  const sampleParts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+  const sampleSettings = makeSettings({
+    bedWidth: sample.bedPreset.width,
+    bedHeight: sample.bedPreset.height,
+    rotationMode: 'free',
+    allowMirroring: true,
+    balanceGravityRotation: true,
+  });
+  const syncSample = autoOptimizeParts(sampleParts, sampleSettings);
+
+  const baseParts = normalizeUnmirroredParts(sampleParts, sampleSettings.allowMirroring);
+  const indices = getPackingStrategyIndices(baseParts, sampleSettings);
+  const buckets = [0, 1, 2].map((b) => indices.filter((_, idx) => idx % 3 === b));
+  const passResults = buckets.flatMap((bucketIndices) =>
+    runPackingStrategiesByIndices(baseParts, sampleSettings, bucketIndices).map((r) => ({
+      strategyIndex: r.strategyIndex,
+      patches: extractLayoutPatches(r.parts),
+      score: r.score,
+      sig: r.sig,
+    })),
+  );
+  const candidatePatches = selectCandidatePatchLayouts(passResults, 3);
+  const refinedList = candidatePatches.map((cp) => {
+    const r = refineCandidateLayout(applyLayoutPatches(baseParts, cp), sampleSettings);
+    return {
+      patches: extractLayoutPatches(r.parts),
+      score: r.score,
+      rotatedPatches: r.rotatedForRepack ? extractLayoutPatches(r.rotatedForRepack) : null,
+      rotSig: r.rotSig,
+    };
+  });
+  let best = refinedList[0];
+  for (let i = 1; i < refinedList.length; i++) {
+    if (refinedList[i].score + 1 < best.score) best = refinedList[i];
+  }
+  const seenSigs = new Set<string>();
+  if (best.rotatedPatches && best.rotSig) {
+    seenSigs.add(best.rotSig);
+    const repacked = repackRotatedCandidate(
+      applyLayoutPatches(baseParts, best.rotatedPatches),
+      sampleSettings,
+    );
+    if (repacked.score + 1 < best.score) {
+      best = {
+        ...best,
+        patches: extractLayoutPatches(repacked.parts),
+        score: repacked.score,
+      };
+    }
+  }
+  const lockedIds = new Set(sampleParts.filter((p) => p.locked).map((p) => p.id));
+  if (best.patches.some((p) => !lockedIds.has(p.id) && Math.round(p.transform.rotationDeg) % 90 !== 0)) {
+    const ortho = optimizeVariantLayout(
+      baseParts,
+      { ...sampleSettings, rotationMode: 'step90' },
+      1,
+      2,
+      seenSigs,
+    );
+    if (ortho.score + 1 < best.score) {
+      best = { ...best, patches: extractLayoutPatches(ortho.parts), score: ortho.score };
+    }
+  }
+  if (
+    sampleSettings.allowMirroring &&
+    best.patches.some((p) => !lockedIds.has(p.id) && p.transform.flipX !== p.transform.flipY)
+  ) {
+    const unmirrored = optimizeVariantLayout(
+      baseParts,
+      { ...sampleSettings, allowMirroring: false },
+      1,
+      2,
+      seenSigs,
+    );
+    if (unmirrored.score + 1 < best.score) {
+      best = { ...best, patches: extractLayoutPatches(unmirrored.parts), score: unmirrored.score };
+    }
+  }
+  const pairedPatches = evaluatePairsPatches(baseParts, sampleSettings);
+  const beforeStats = evaluateBeforeStats(sampleParts, sampleSettings);
+  const splitSample = finalizeOptimizationResult(
+    sampleParts,
+    baseParts,
+    applyLayoutPatches(baseParts, best.patches),
+    best.score,
+    pairedPatches ? applyLayoutPatches(baseParts, pairedPatches) : null,
+    sampleSettings,
+    performance.now(),
+    beforeStats,
+  );
+
+  assert.equal(splitSample.summary.afterSharpCount, syncSample.summary.afterSharpCount);
+  assert.ok(
+    Math.abs(splitSample.summary.afterTotalMm - syncSample.summary.afterTotalMm) < 1e-6,
+    `split pipeline total (${splitSample.summary.afterTotalMm}) must equal sync total (${syncSample.summary.afterTotalMm})`,
+  );
+  for (let i = 0; i < syncSample.parts.length; i++) {
+    const a = syncSample.parts[i];
+    const b = splitSample.parts.find((p) => p.id === a.id)!;
+    assert.equal(b.order, a.order);
+    assert.ok(Math.abs(b.transform.x - a.transform.x) < 1e-6);
+    assert.ok(Math.abs(b.transform.y - a.transform.y) < 1e-6);
+    assert.ok(Math.abs(b.transform.rotationDeg - a.transform.rotationDeg) < 1e-6);
+    assert.equal(b.transform.flipX, a.transform.flipX);
+    assert.equal(b.transform.flipY, a.transform.flipY);
+  }
 });
 

@@ -12,18 +12,22 @@ import type {
 import {
   dist,
   getBoundingBox,
+  getBoundingBoxFlat,
   getCachedOffsetClosedContour,
   getCandidateCorners,
   getPartCenterOfGravity,
   getWorldHoles,
   getWorldPoints,
-  isPointInPolygon,
+  isPointInPolygonFlat,
   normalizeVec,
+  packPointsFlat,
   pointToSegmentDist,
+  pointToSegmentDistSqCoords,
   polygonPerimeter,
   polylineLength,
-  segmentCrossesPolygonInterior,
+  segmentCrossesPolygonInteriorFlat,
   segmentsIntersect,
+  segmentsIntersectCoords,
   signedPolygonArea,
   transformDirection,
   transformPoint,
@@ -32,6 +36,28 @@ import { getObstacleRTree, routeSafeBridge, type ObstaclePoly } from './router';
 import { BoundingBoxSpatialIndex, type FlatBoxRTree } from './spatialIndex';
 
 export const MIN_CUT_PATH_CLEARANCE_MM = 2;
+
+const polyFlatCache = new WeakMap<readonly Point2D[], Float64Array>();
+const polyBbCache = new WeakMap<readonly Point2D[], BoundingBox>();
+
+function getCachedPolyFlat(pts: readonly Point2D[]): Float64Array {
+  let flat = polyFlatCache.get(pts);
+  if (!flat) {
+    flat = packPointsFlat(pts);
+    polyFlatCache.set(pts, flat);
+  }
+  return flat;
+}
+
+function getCachedPolyBb(pts: readonly Point2D[]): BoundingBox {
+  let bb = polyBbCache.get(pts);
+  if (!bb) {
+    const flat = getCachedPolyFlat(pts);
+    bb = getBoundingBoxFlat(flat);
+    polyBbCache.set(pts, bb);
+  }
+  return bb;
+}
 
 export function getStartAnchor(
   edge: StartEdge,
@@ -208,27 +234,62 @@ export function chooseBestHoleFirstEntry(
   const nOut = worldPts.length;
   const sharpMap = new Map(part.corners.map((c) => [c.index, c]));
 
+  const holeFlat = getCachedPolyFlat(hole);
+  const holeLen = holeFlat.length;
+
   const findBestHoleVertForPoint = (oPt: Point2D) => {
-    const isVerticalFromAbove = (hPt: Point2D) => {
-      const dy = oPt.y - hPt.y;
-      const dx = Math.abs(oPt.x - hPt.x);
-      return dy > 0.1 && dx <= Math.max(1.5, dy * 0.15);
-    };
+    const ox = oPt.x;
+    const oy = oPt.y;
+
+    // Single zero-allocation pass picks priority rank 0 (vertical from above), 1 (above), 2 (below)
+    let bestRank = 3;
+    let bestDistSq = Infinity;
+    let bestHv = 0;
+
+    for (let i = 0, hv = 0; i < holeLen; i += 2, hv++) {
+      const hx = holeFlat[i];
+      const hy = holeFlat[i + 1];
+      const dy = oy - hy;
+      const dx = ox - hx;
+      const absDx = dx < 0 ? -dx : dx;
+      const vert = dy > 0.1 && absDx <= Math.max(1.5, dy * 0.15);
+      const rank = vert ? 0 : dy >= 0 ? 1 : 2;
+      const dSq = dx * dx + dy * dy;
+      if (rank < bestRank || (rank === bestRank && dSq < bestDistSq)) {
+        bestRank = rank;
+        bestDistSq = dSq;
+        bestHv = hv;
+      }
+    }
+
+    if (!slitPenalizesGeometry(oPt, hole[bestHv], worldPts, holes, 0)) {
+      return {
+        hv: bestHv,
+        d: Math.sqrt(bestDistSq),
+        blocked: false,
+        isVertical: bestRank === 0,
+      };
+    }
 
     const ranked = hole
-      .map((hPt, hv) => ({
-        hv,
-        d: dist(oPt, hPt),
-        vert: isVerticalFromAbove(hPt),
-        above: oPt.y >= hPt.y,
-      }))
+      .map((hPt, hv) => {
+        const dy = oy - hPt.y;
+        const absDx = Math.abs(ox - hPt.x);
+        return {
+          hv,
+          d: Math.hypot(ox - hPt.x, dy),
+          vert: dy > 0.1 && absDx <= Math.max(1.5, dy * 0.15),
+          above: oy >= hPt.y,
+        };
+      })
       .sort((a, b) => {
         if (a.vert !== b.vert) return a.vert ? -1 : 1;
         if (a.above !== b.above) return a.above ? -1 : 1;
         return a.d - b.d;
       });
 
-    for (const cand of ranked) {
+    for (let r = 1; r < ranked.length; r++) {
+      const cand = ranked[r];
       if (!slitPenalizesGeometry(oPt, hole[cand.hv], worldPts, holes, 0)) {
         return { hv: cand.hv, d: cand.d, blocked: false, isVertical: cand.vert };
       }
@@ -305,39 +366,67 @@ export function chooseBestHoleFirstEntry(
     if (!c.blocked && c.wallDist < minVertSlit) minVertSlit = c.wallDist;
   }
 
-  for (let i = 0; i < nOut; i++) {
-    const a = worldPts[i];
-    const b = worldPts[(i + 1) % nOut];
-    const edgeLen = dist(a, b);
-    if (edgeLen < 12) continue; // Tiny curve chord already well-represented by vertices
-    const midX = (a.x + b.x) * 0.5;
-    const midY = (a.y + b.y) * 0.5;
-    const halfEdge = edgeLen * 0.5;
-    for (let hv = 0; hv < hole.length; hv++) {
-      const hPt = hole[hv];
-      if (Math.hypot(hPt.x - midX, hPt.y - midY) - halfEdge + 4.0 >= minVertSlit) continue;
-      const proj = closestPointOnSegment(hPt, a, b);
-      if (proj.t <= 0.06 || proj.t >= 0.94) continue;
-      // Only add mid-edge entry if it beats the shortest vertex slit by a meaningful margin (> 4 mm)
-      if (proj.d + 4.0 >= minVertSlit) continue;
-      if (slitPenalizesGeometry(proj.pt, hPt, worldPts, holes, 0)) continue;
-      const edgeDir = normalizeVec({ x: b.x - a.x, y: b.y - a.y });
-      const rawOut = { x: edgeDir.y, y: -edgeDir.x };
-      const toCenter = { x: proj.pt.x - hPt.x, y: proj.pt.y - hPt.y };
-      const outDir = rawOut.x * toCenter.x + rawOut.y * toCenter.y >= 0 ? rawOut : { x: -rawOut.x, y: -rawOut.y };
-      candidates.push({
-        entryIdx: i,
-        pt: proj.pt,
-        hv,
-        wallDist: proj.d,
-        blocked: false,
-        isVertical: proj.pt.y > hPt.y + 0.1 && Math.abs(proj.pt.x - hPt.x) <= Math.max(1.5, (proj.pt.y - hPt.y) * 0.15),
-        isSharp: false,
-        turnAngleDeg: 0,
-        outDir,
-        customOuterPt: proj.pt,
-        edgeStartIdx: i,
-      });
+  const holeBb = getCachedPolyBb(hole);
+  const maxProjDist = minVertSlit - 4.0;
+  if (maxProjDist > 0) {
+    for (let i = 0; i < nOut; i++) {
+      const a = worldPts[i];
+      const b = worldPts[(i + 1) % nOut];
+      const abx = b.x - a.x;
+      const aby = b.y - a.y;
+      const edgeLenSq = abx * abx + aby * aby;
+      if (edgeLenSq < 144) continue; // Tiny curve chord (< 12mm) already well-represented by vertices
+      const edgeMinX = a.x < b.x ? a.x : b.x;
+      const edgeMaxX = a.x > b.x ? a.x : b.x;
+      const edgeMinY = a.y < b.y ? a.y : b.y;
+      const edgeMaxY = a.y > b.y ? a.y : b.y;
+      if (
+        edgeMaxX < holeBb.minX - maxProjDist ||
+        edgeMinX > holeBb.maxX + maxProjDist ||
+        edgeMaxY < holeBb.minY - maxProjDist ||
+        edgeMinY > holeBb.maxY + maxProjDist
+      ) {
+        continue;
+      }
+      const edgeLen = Math.sqrt(edgeLenSq);
+      const midX = (a.x + b.x) * 0.5;
+      const midY = (a.y + b.y) * 0.5;
+      const halfEdge = edgeLen * 0.5;
+      const radiusSq = (halfEdge + maxProjDist) * (halfEdge + maxProjDist);
+      for (let hv = 0; hv < hole.length; hv++) {
+        const hPt = hole[hv];
+        const dxMid = hPt.x - midX;
+        const dyMid = hPt.y - midY;
+        if (dxMid * dxMid + dyMid * dyMid >= radiusSq) continue;
+        const proj = closestPointOnSegment(hPt, a, b);
+        if (proj.t <= 0.06 || proj.t >= 0.94) continue;
+        // Only add mid-edge entry if it beats the shortest vertex slit by a meaningful margin (> 4 mm)
+        if (proj.d + 4.0 >= minVertSlit) continue;
+        if (slitPenalizesGeometry(proj.pt, hPt, worldPts, holes, 0)) continue;
+        const edgeDir = { x: abx / edgeLen, y: aby / edgeLen };
+        const rawOut = { x: edgeDir.y, y: -edgeDir.x };
+        const toCenterX = proj.pt.x - hPt.x;
+        const toCenterY = proj.pt.y - hPt.y;
+        const outDir =
+          rawOut.x * toCenterX + rawOut.y * toCenterY >= 0
+            ? rawOut
+            : { x: -rawOut.x, y: -rawOut.y };
+        candidates.push({
+          entryIdx: i,
+          pt: proj.pt,
+          hv,
+          wallDist: proj.d,
+          blocked: false,
+          isVertical:
+            proj.pt.y > hPt.y + 0.1 &&
+            Math.abs(proj.pt.x - hPt.x) <= Math.max(1.5, (proj.pt.y - hPt.y) * 0.15),
+          isSharp: false,
+          turnAngleDeg: 0,
+          outDir,
+          customOuterPt: proj.pt,
+          edgeStartIdx: i,
+        });
+      }
     }
   }
 
@@ -519,32 +608,73 @@ function slitPenalizesGeometry(
   holes: Point2D[][],
   currentHoleIndex: number,
 ): boolean {
-  const nOut = outerPoly.length;
-  for (let i = 0; i < nOut; i++) {
-    if (segmentsIntersect(outerPt, holePt, outerPoly[i], outerPoly[(i + 1) % nOut], true)) {
-      return true;
+  const ox = outerPt.x;
+  const oy = outerPt.y;
+  const hx = holePt.x;
+  const hy = holePt.y;
+  const segMinX = (ox < hx ? ox : hx) - 1e-3;
+  const segMaxX = (ox > hx ? ox : hx) + 1e-3;
+  const segMinY = (oy < hy ? oy : hy) - 1e-3;
+  const segMaxY = (oy > hy ? oy : hy) + 1e-3;
+
+  const outerFlat = getCachedPolyFlat(outerPoly);
+  const outerLen = outerFlat.length;
+  if (outerLen >= 4) {
+    let ax = outerFlat[outerLen - 2];
+    let ay = outerFlat[outerLen - 1];
+    for (let i = 0; i < outerLen; i += 2) {
+      const bx = outerFlat[i];
+      const by = outerFlat[i + 1];
+      if (
+        !((ax < segMinX && bx < segMinX) ||
+          (ax > segMaxX && bx > segMaxX) ||
+          (ay < segMinY && by < segMinY) ||
+          (ay > segMaxY && by > segMaxY))
+      ) {
+        if (segmentsIntersectCoords(ox, oy, hx, hy, ax, ay, bx, by, true)) {
+          return true;
+        }
+      }
+      ax = bx;
+      ay = by;
     }
   }
+
   for (let h = 0; h < holes.length; h++) {
     if (h === currentHoleIndex) continue;
     const otherHole = holes[h];
-    if (segmentCrossesPolygonInterior(outerPt, holePt, otherHole)) {
+    const hBb = getCachedPolyBb(otherHole);
+    if (segMaxX < hBb.minX || segMinX > hBb.maxX || segMaxY < hBb.minY || segMinY > hBb.maxY) {
+      continue;
+    }
+    const hFlat = getCachedPolyFlat(otherHole);
+    if (segmentCrossesPolygonInteriorFlat(ox, oy, hx, hy, hFlat, hFlat.length, hBb)) {
       return true;
     }
   }
+
   // Also reject slits that cut across the interior of the target hole itself
-  const nHole = holes[currentHoleIndex].length;
-  for (let i = 0; i < nHole; i++) {
-    if (
-      segmentsIntersect(
-        outerPt,
-        holePt,
-        holes[currentHoleIndex][i],
-        holes[currentHoleIndex][(i + 1) % nHole],
-        true,
-      )
-    ) {
-      return true;
+  const curHole = holes[currentHoleIndex];
+  const curHoleFlat = getCachedPolyFlat(curHole);
+  const curHoleLen = curHoleFlat.length;
+  if (curHoleLen >= 4) {
+    let ax = curHoleFlat[curHoleLen - 2];
+    let ay = curHoleFlat[curHoleLen - 1];
+    for (let i = 0; i < curHoleLen; i += 2) {
+      const bx = curHoleFlat[i];
+      const by = curHoleFlat[i + 1];
+      if (
+        !((ax < segMinX && bx < segMinX) ||
+          (ax > segMaxX && bx > segMaxX) ||
+          (ay < segMinY && by < segMinY) ||
+          (ay > segMaxY && by > segMaxY))
+      ) {
+        if (segmentsIntersectCoords(ox, oy, hx, hy, ax, ay, bx, by, true)) {
+          return true;
+        }
+      }
+      ax = bx;
+      ay = by;
     }
   }
   return false;
@@ -564,14 +694,24 @@ function computeVerticalHoleAttachments(
 ): HoleAttachment[] {
   if (holeIndices.length === 0 || arcPts.length < 2) return [];
 
-  const slitClearance = (a: Point2D, b: Point2D, c: Point2D, d: Point2D): number => {
-    if (segmentsIntersect(a, b, c, d, true)) return 0;
-    return Math.min(
-      pointToSegmentDist(a, c, d),
-      pointToSegmentDist(b, c, d),
-      pointToSegmentDist(c, a, b),
-      pointToSegmentDist(d, a, b),
+  const slitClearanceCoords = (
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    cx: number,
+    cy: number,
+    dx: number,
+    dy: number,
+  ): number => {
+    if (segmentsIntersectCoords(ax, ay, bx, by, cx, cy, dx, dy, true)) return 0;
+    const minSq = Math.min(
+      pointToSegmentDistSqCoords(ax, ay, cx, cy, dx, dy),
+      pointToSegmentDistSqCoords(bx, by, cx, cy, dx, dy),
+      pointToSegmentDistSqCoords(cx, cy, ax, ay, bx, by),
+      pointToSegmentDistSqCoords(dx, dy, ax, ay, bx, by),
     );
+    return Math.sqrt(minSq);
   };
 
   const hasClearanceFromOthersAndSlits = (
@@ -582,17 +722,58 @@ function computeVerticalHoleAttachments(
     existingSlits: Array<{ a: Point2D; b: Point2D }>,
     minGap: number,
   ): boolean => {
+    const tx = topPt.x;
+    const ty = topPt.y;
+    const bx = botPt.x;
+    const by = botPt.y;
+    const sMinX = (tx < bx ? tx : bx) - minGap;
+    const sMaxX = (tx > bx ? tx : bx) + minGap;
+    const sMinY = (ty < by ? ty : by) - minGap;
+    const sMaxY = (ty > by ? ty : by) + minGap;
+
     for (let h = 0; h < holes.length; h++) {
       if (h === hIdx || h === parentHoleIdx) continue;
       const other = holes[h];
-      for (let i = 0; i < other.length; i++) {
-        if (slitClearance(topPt, botPt, other[i], other[(i + 1) % other.length]) < minGap) {
-          return false;
+      const oBb = getCachedPolyBb(other);
+      if (sMaxX < oBb.minX || sMinX > oBb.maxX || sMaxY < oBb.minY || sMinY > oBb.maxY) {
+        continue;
+      }
+      const oFlat = getCachedPolyFlat(other);
+      const oLen = oFlat.length;
+      if (oLen < 4) continue;
+      let cx = oFlat[oLen - 2];
+      let cy = oFlat[oLen - 1];
+      for (let i = 0; i < oLen; i += 2) {
+        const dx = oFlat[i];
+        const dy = oFlat[i + 1];
+        if (
+          !((cx < sMinX && dx < sMinX) ||
+            (cx > sMaxX && dx > sMaxX) ||
+            (cy < sMinY && dy < sMinY) ||
+            (cy > sMaxY && dy > sMaxY))
+        ) {
+          if (slitClearanceCoords(tx, ty, bx, by, cx, cy, dx, dy) < minGap) {
+            return false;
+          }
         }
+        cx = dx;
+        cy = dy;
       }
     }
     for (const s of existingSlits) {
-      if (slitClearance(topPt, botPt, s.a, s.b) < minGap) {
+      const cx = s.a.x;
+      const cy = s.a.y;
+      const dx = s.b.x;
+      const dy = s.b.y;
+      if (
+        (cx < sMinX && dx < sMinX) ||
+        (cx > sMaxX && dx > sMaxX) ||
+        (cy < sMinY && dy < sMinY) ||
+        (cy > sMaxY && dy > sMaxY)
+      ) {
+        continue;
+      }
+      if (slitClearanceCoords(tx, ty, bx, by, cx, cy, dx, dy) < minGap) {
         return false;
       }
     }
@@ -609,15 +790,37 @@ function computeVerticalHoleAttachments(
     minGap: number,
   ): { arcPos: number; outerPt: Point2D; len: number; isVertex: boolean } | null => {
     let best: { arcPos: number; outerPt: Point2D; len: number; isVertex: boolean } | null = null;
+    const hpx = holePt.x;
+    const hpy = holePt.y;
+    const absSlope = slopeX < 0 ? -slopeX : slopeX;
+
     for (let p = 0; p < targetPts.length - 1; p++) {
       const a = targetPts[p];
       const b = targetPts[p + 1];
+      const edgeMaxY = a.y > b.y ? a.y : b.y;
+      if (edgeMaxY <= hpy + 1e-3) continue;
+
+      const edgeMinX = a.x < b.x ? a.x : b.x;
+      const edgeMaxX = a.x > b.x ? a.x : b.x;
+      if (absSlope < 1e-9) {
+        if (edgeMaxX < hpx - 1.25 || edgeMinX > hpx + 1.25) continue;
+      } else {
+        const edgeMinY = a.y < b.y ? a.y : b.y;
+        const dyMin = Math.max(0, edgeMinY - hpy);
+        const dyMax = Math.max(0, edgeMaxY - hpy);
+        const x1 = hpx + slopeX * dyMin;
+        const x2 = hpx + slopeX * dyMax;
+        const rayMinX = (x1 < x2 ? x1 : x2) - 1.25;
+        const rayMaxX = (x1 > x2 ? x1 : x2) + 1.25;
+        if (edgeMaxX < rayMinX || edgeMinX > rayMaxX) continue;
+      }
+
       const ex = b.x - a.x;
       const ey = b.y - a.y;
       const denom = slopeX * ey - ex;
       if (Math.abs(denom) < 1e-9) {
-        if (Math.abs(slopeX) < 1e-9 && Math.abs(a.x - holePt.x) < 1e-3 && a.y > holePt.y + 1e-3) {
-          const len = a.y - holePt.y;
+        if (Math.abs(slopeX) < 1e-9 && Math.abs(a.x - hpx) < 1e-3 && a.y > hpy + 1e-3) {
+          const len = a.y - hpy;
           if (
             (!best || len < best.len) &&
             !slitPenalizesGeometry(a, holePt, outerPoly, holes, hIdx) &&
@@ -628,8 +831,8 @@ function computeVerticalHoleAttachments(
         }
         continue;
       }
-      const dx = a.x - holePt.x;
-      const dy = a.y - holePt.y;
+      const dx = a.x - hpx;
+      const dy = a.y - hpy;
       const s = (dx * ey - dy * ex) / denom;
       const t = (dx - slopeX * dy) / denom;
       if (s <= 1e-3 || t < -1e-6 || t > 1 + 1e-6) continue;
@@ -641,19 +844,19 @@ function computeVerticalHoleAttachments(
       if (!hasClearanceFromOthersAndSlits(hitPt, holePt, hIdx, targetIsHole, existingSlits, minGap)) {
         continue;
       }
-      const snapTol = Math.min(1.2, Math.max(0.08, (hitPt.y - holePt.y) * 0.1));
+      const snapTol = Math.min(1.2, Math.max(0.08, (hitPt.y - hpy) * 0.1));
       if (
         (clampedT <= 1e-3 || dist(hitPt, a) < snapTol) &&
         !slitPenalizesGeometry(a, holePt, outerPoly, holes, hIdx) &&
         hasClearanceFromOthersAndSlits(a, holePt, hIdx, targetIsHole, existingSlits, minGap) &&
-        Math.abs(a.x - holePt.x) <= Math.max(1.2, Math.max(0, a.y - holePt.y) * 0.12)
+        Math.abs(a.x - hpx) <= Math.max(1.2, Math.max(0, a.y - hpy) * 0.12)
       ) {
         best = { arcPos: p, outerPt: { x: a.x, y: a.y }, len: dist(a, holePt), isVertex: true };
       } else if (
         (clampedT >= 1 - 1e-3 || dist(hitPt, b) < snapTol) &&
         !slitPenalizesGeometry(b, holePt, outerPoly, holes, hIdx) &&
         hasClearanceFromOthersAndSlits(b, holePt, hIdx, targetIsHole, existingSlits, minGap) &&
-        Math.abs(b.x - holePt.x) <= Math.max(1.2, Math.max(0, b.y - holePt.y) * 0.12)
+        Math.abs(b.x - hpx) <= Math.max(1.2, Math.max(0, b.y - hpy) * 0.12)
       ) {
         best = { arcPos: p + 1, outerPt: { x: b.x, y: b.y }, len: dist(b, holePt), isVertex: true };
       } else {
@@ -665,11 +868,9 @@ function computeVerticalHoleAttachments(
 
   // Process holes top-to-bottom so upper holes attach to the outer rim first,
   // enabling stacked lower holes (e.g. concentric flange bores) to chain vertically upward.
-  const orderedHoleIndices = [...holeIndices].sort((a, b) => {
-    const maxYa = Math.max(...holes[a].map((p) => p.y));
-    const maxYb = Math.max(...holes[b].map((p) => p.y));
-    return maxYb - maxYa;
-  });
+  const orderedHoleIndices = [...holeIndices].sort(
+    (a, b) => getCachedPolyBb(holes[b]).maxY - getCachedPolyBb(holes[a]).maxY,
+  );
 
   const rootAttachments: HoleAttachment[] = [];
   const placedAttachments: HoleAttachment[] = [];
@@ -811,6 +1012,9 @@ function computeHoleAttachmentsForArc(
 
   for (const hIdx of holeIndices) {
     const hole = holes[hIdx];
+    const holeFlat = getCachedPolyFlat(hole);
+    const holeLen = holeFlat.length;
+    const holeBb = getCachedPolyBb(hole);
     let bestScore = Infinity;
     let bestPos = 0;
     let bestHoleV = 0;
@@ -819,16 +1023,21 @@ function computeHoleAttachmentsForArc(
 
     for (let p = 0; p <= maxPos; p++) {
       const oPt = arcPts[p];
+      const ox = oPt.x;
+      const oy = oPt.y;
       const sharpBonus = sharpSet.has(arcOriginalIndices[p]) ? -3.5 : 0;
       let minHv = 0;
-      let minD = Infinity;
-      for (let hv = 0; hv < hole.length; hv++) {
-        const d = dist(oPt, hole[hv]);
-        if (d < minD) {
-          minD = d;
+      let minDSq = Infinity;
+      for (let i = 0, hv = 0; i < holeLen; i += 2, hv++) {
+        const dx = ox - holeFlat[i];
+        const dy = oy - holeFlat[i + 1];
+        const dSq = dx * dx + dy * dy;
+        if (dSq < minDSq) {
+          minDSq = dSq;
           minHv = hv;
         }
       }
+      const minD = Math.sqrt(minDSq);
       if (minD + sharpBonus >= bestScore) continue;
       if (!slitPenalizesGeometry(oPt, hole[minHv], outerPoly, holes, hIdx)) {
         const score = minD + sharpBonus;
@@ -862,21 +1071,38 @@ function computeHoleAttachmentsForArc(
 
     // Check perpendicular mid-edge attachments along straight edges when > 4 mm shorter
     const bestVertDist = bestDist;
-    for (let p = 0; p < arcPts.length - 1; p++) {
-      const a = arcPts[p];
-      const b = arcPts[p + 1];
-      if (dist(a, b) < 12) continue;
-      for (let hv = 0; hv < hole.length; hv++) {
-        const hPt = hole[hv];
-        const proj = closestPointOnSegment(hPt, a, b);
-        if (proj.t <= 0.06 || proj.t >= 0.94) continue;
-        if (proj.d + 4.0 >= bestVertDist || proj.d >= bestDist) continue;
-        if (slitPenalizesGeometry(proj.pt, hPt, outerPoly, holes, hIdx)) continue;
-        bestScore = proj.d;
-        bestPos = p;
-        bestHoleV = hv;
-        bestDist = proj.d;
-        bestCustomPt = proj.pt;
+    const maxMidDist = Math.min(bestVertDist - 4.0, bestDist);
+    if (maxMidDist > 0) {
+      for (let p = 0; p < arcPts.length - 1; p++) {
+        const a = arcPts[p];
+        const b = arcPts[p + 1];
+        const abx = b.x - a.x;
+        const aby = b.y - a.y;
+        if (abx * abx + aby * aby < 144) continue;
+        const eMinX = a.x < b.x ? a.x : b.x;
+        const eMaxX = a.x > b.x ? a.x : b.x;
+        const eMinY = a.y < b.y ? a.y : b.y;
+        const eMaxY = a.y > b.y ? a.y : b.y;
+        if (
+          eMaxX < holeBb.minX - maxMidDist ||
+          eMinX > holeBb.maxX + maxMidDist ||
+          eMaxY < holeBb.minY - maxMidDist ||
+          eMinY > holeBb.maxY + maxMidDist
+        ) {
+          continue;
+        }
+        for (let hv = 0; hv < hole.length; hv++) {
+          const hPt = hole[hv];
+          const proj = closestPointOnSegment(hPt, a, b);
+          if (proj.t <= 0.06 || proj.t >= 0.94) continue;
+          if (proj.d + 4.0 >= bestVertDist || proj.d >= bestDist) continue;
+          if (slitPenalizesGeometry(proj.pt, hPt, outerPoly, holes, hIdx)) continue;
+          bestScore = proj.d;
+          bestPos = p;
+          bestHoleV = hv;
+          bestDist = proj.d;
+          bestCustomPt = proj.pt;
+        }
       }
     }
 
@@ -911,13 +1137,21 @@ function buildCornerLoopPoints(
 ): Point2D[] | null {
   if (settings.cornerLoopMode === 'none') return null;
 
-  const lenIn = dist(prevPt, cornerPt);
-  const lenOut = dist(cornerPt, nextPt);
-  if (lenIn < 0.8 || lenOut < 0.8) return null;
+  const inDx = cornerPt.x - prevPt.x;
+  const inDy = cornerPt.y - prevPt.y;
+  const outDx = nextPt.x - cornerPt.x;
+  const outDy = nextPt.y - cornerPt.y;
+  const lenInSq = inDx * inDx + inDy * inDy;
+  const lenOutSq = outDx * outDx + outDy * outDy;
+  if (lenInSq < 0.64 || lenOutSq < 0.64) return null;
 
-  const uIn = normalizeVec({ x: cornerPt.x - prevPt.x, y: cornerPt.y - prevPt.y });
-  const uOut = normalizeVec({ x: nextPt.x - cornerPt.x, y: nextPt.y - cornerPt.y });
-  const dot = Math.max(-1, Math.min(1, uIn.x * uOut.x + uIn.y * uOut.y));
+  const lenIn = Math.sqrt(lenInSq);
+  const lenOut = Math.sqrt(lenOutSq);
+  const uInX = inDx / lenIn;
+  const uInY = inDy / lenIn;
+  const uOutX = outDx / lenOut;
+  const uOutY = outDy / lenOut;
+  const dot = Math.max(-1, Math.min(1, uInX * uOutX + uInY * uOutY));
   const alphaRad = Math.acos(dot);
   const turnDeg = (alphaRad * 180) / Math.PI;
 
@@ -928,30 +1162,42 @@ function buildCornerLoopPoints(
   if (settings.cornerLoopMode === 'sharp' && !isSharpAngle) return null;
   if (settings.cornerLoopMode === 'flat' && isSharpAngle) return null;
 
+  const outerFlat = getCachedPolyFlat(outerPoly);
   // Convex outer corner check: bisector pointing into waste must be outside outerPoly
-  const bisectorOut = normalizeVec({ x: uIn.x - uOut.x, y: uIn.y - uOut.y });
+  const bisDx = uInX - uOutX;
+  const bisDy = uInY - uOutY;
+  const bisLen = Math.hypot(bisDx, bisDy);
+  const bisOutX = bisLen > 1e-9 ? bisDx / bisLen : 0;
+  const bisOutY = bisLen > 1e-9 ? bisDy / bisLen : 0;
   const probeDist = Math.min(0.25, lenIn * 0.25, lenOut * 0.25);
-  const probePt = {
-    x: cornerPt.x + bisectorOut.x * probeDist,
-    y: cornerPt.y + bisectorOut.y * probeDist,
-  };
-  if (isPointInPolygon(probePt, outerPoly)) return null;
+  if (
+    isPointInPolygonFlat(
+      cornerPt.x + bisOutX * probeDist,
+      cornerPt.y + bisOutY * probeDist,
+      outerFlat,
+      outerFlat.length,
+    )
+  ) {
+    return null;
+  }
 
-  const cross = uIn.x * uOut.y - uIn.y * uOut.x;
+  const cross = uInX * uOutY - uInY * uOutX;
   const s = cross >= 0 ? 1 : -1;
-  const nIn = { x: s * uIn.y, y: -s * uIn.x };
+  const nInX = s * uInY;
+  const nInY = -s * uInX;
   const halfTan = Math.tan(alphaRad * 0.5);
   const baseSize = Math.max(0.5, Math.min(10, settings.cornerLoopSizeMm || 2.5));
   const minClear = Math.max(1.2, Math.min(2.0, settings.clearanceMm * 0.3));
+  const minClearSq = minClear * minClear;
 
   const trySize = (targetSize: number): Point2D[] | null => {
     const r = Math.min(targetSize * 0.65, targetSize / (1 + halfTan));
     const d = r * halfTan;
     if (r < 0.25 || d < 0.1) return null;
 
-    const ptA = { x: cornerPt.x + uIn.x * d, y: cornerPt.y + uIn.y * d };
-    const ptB = { x: cornerPt.x - uOut.x * d, y: cornerPt.y - uOut.y * d };
-    const center = { x: ptA.x + nIn.x * r, y: ptA.y + nIn.y * r };
+    const ptA = { x: cornerPt.x + uInX * d, y: cornerPt.y + uInY * d };
+    const ptB = { x: cornerPt.x - uOutX * d, y: cornerPt.y - uOutY * d };
+    const center = { x: ptA.x + nInX * r, y: ptA.y + nInY * r };
     const startAng = Math.atan2(ptA.y - center.y, ptA.x - center.x);
     const sweep = -s * (Math.PI * 2 - alphaRad);
     const steps = Math.max(8, Math.min(16, Math.ceil(((Math.abs(sweep) * 180) / Math.PI) / 24)));
@@ -971,29 +1217,74 @@ function buildCornerLoopPoints(
       if (p.x < 0.5 || p.y < 0.5 || p.x > settings.bedWidth - 0.5 || p.y > settings.bedHeight - 0.5) {
         return null;
       }
-      if (isPointInPolygon(p, outerPoly)) return null;
+      if (isPointInPolygonFlat(p.x, p.y, outerFlat, outerFlat.length)) return null;
       for (const h of holes) {
-        if (isPointInPolygon(p, h)) return null;
+        const hFlat = getCachedPolyFlat(h);
+        if (isPointInPolygonFlat(p.x, p.y, hFlat, hFlat.length)) return null;
       }
     }
 
     const loopBb = getBoundingBox(pts);
-    for (let j = 0; j < pts.length - 1; j++) {
-      const a = pts[j];
-      const b = pts[j + 1];
-      const isLeadEdge = j === 0 || j === pts.length - 2;
-      for (let e = 0; e < outerPoly.length; e++) {
-        const ea = outerPoly[e];
-        const eb = outerPoly[(e + 1) % outerPoly.length];
-        if (isLeadEdge && (dist(ea, cornerPt) < 1e-3 || dist(eb, cornerPt) < 1e-3)) {
-          continue;
+    const lMinX = loopBb.minX - 1e-3;
+    const lMaxX = loopBb.maxX + 1e-3;
+    const lMinY = loopBb.minY - 1e-3;
+    const lMaxY = loopBb.maxY + 1e-3;
+
+    if (outerFlat.length >= 4) {
+      const cx = cornerPt.x;
+      const cy = cornerPt.y;
+      let eax = outerFlat[outerFlat.length - 2];
+      let eay = outerFlat[outerFlat.length - 1];
+      for (let e = 0; e < outerFlat.length; e += 2) {
+        const ebx = outerFlat[e];
+        const eby = outerFlat[e + 1];
+        if (
+          !((eax < lMinX && ebx < lMinX) ||
+            (eax > lMaxX && ebx > lMaxX) ||
+            (eay < lMinY && eby < lMinY) ||
+            (eay > lMaxY && eby > lMaxY))
+        ) {
+          const touchesCorner =
+            (eax - cx) * (eax - cx) + (eay - cy) * (eay - cy) < 1e-6 ||
+            (ebx - cx) * (ebx - cx) + (eby - cy) * (eby - cy) < 1e-6;
+          for (let j = 0; j < pts.length - 1; j++) {
+            if (touchesCorner && (j === 0 || j === pts.length - 2)) continue;
+            const a = pts[j];
+            const b = pts[j + 1];
+            if (segmentsIntersectCoords(a.x, a.y, b.x, b.y, eax, eay, ebx, eby, true)) {
+              return null;
+            }
+          }
         }
-        if (segmentsIntersect(a, b, ea, eb, true)) return null;
+        eax = ebx;
+        eay = eby;
       }
-      for (const h of holes) {
-        for (let e = 0; e < h.length; e++) {
-          if (segmentsIntersect(a, b, h[e], h[(e + 1) % h.length], true)) return null;
+    }
+
+    for (const h of holes) {
+      const hFlat = getCachedPolyFlat(h);
+      if (hFlat.length < 4) continue;
+      let eax = hFlat[hFlat.length - 2];
+      let eay = hFlat[hFlat.length - 1];
+      for (let e = 0; e < hFlat.length; e += 2) {
+        const ebx = hFlat[e];
+        const eby = hFlat[e + 1];
+        if (
+          !((eax < lMinX && ebx < lMinX) ||
+            (eax > lMaxX && ebx > lMaxX) ||
+            (eay < lMinY && eby < lMinY) ||
+            (eay > lMaxY && eby > lMaxY))
+        ) {
+          for (let j = 0; j < pts.length - 1; j++) {
+            const a = pts[j];
+            const b = pts[j + 1];
+            if (segmentsIntersectCoords(a.x, a.y, b.x, b.y, eax, eay, ebx, eby, true)) {
+              return null;
+            }
+          }
         }
+        eax = ebx;
+        eay = eby;
       }
     }
 
@@ -1004,17 +1295,51 @@ function buildCornerLoopPoints(
       loopBb.maxY + minClear,
       (obs) => {
         if (obs.id === partId) return false;
+        const obsFlat = obs.flat ?? getCachedPolyFlat(obs.pts);
+        const obsLen = obsFlat.length;
         for (let i = 1; i < pts.length - 1; i++) {
           const p = pts[i];
-          if (isPointInPolygon(p, obs.pts)) return true;
-          for (let e = 0; e < obs.pts.length; e++) {
-            if (pointToSegmentDist(p, obs.pts[e], obs.pts[(e + 1) % obs.pts.length]) < minClear) {
-              return true;
+          if (isPointInPolygonFlat(p.x, p.y, obsFlat, obsLen)) return true;
+        }
+        if (obsLen >= 4) {
+          const oMinX = loopBb.minX - minClear;
+          const oMaxX = loopBb.maxX + minClear;
+          const oMinY = loopBb.minY - minClear;
+          const oMaxY = loopBb.maxY + minClear;
+          let eax = obsFlat[obsLen - 2];
+          let eay = obsFlat[obsLen - 1];
+          for (let e = 0; e < obsLen; e += 2) {
+            const ebx = obsFlat[e];
+            const eby = obsFlat[e + 1];
+            if (
+              !((eax < oMinX && ebx < oMinX) ||
+                (eax > oMaxX && ebx > oMaxX) ||
+                (eay < oMinY && eby < oMinY) ||
+                (eay > oMaxY && eby > oMaxY))
+            ) {
+              for (let i = 1; i < pts.length - 1; i++) {
+                const p = pts[i];
+                if (pointToSegmentDistSqCoords(p.x, p.y, eax, eay, ebx, eby) < minClearSq) {
+                  return true;
+                }
+              }
             }
+            eax = ebx;
+            eay = eby;
           }
         }
         for (let j = 0; j < pts.length - 1; j++) {
-          if (segmentCrossesPolygonInterior(pts[j], pts[j + 1], obs.pts, obs.bb)) {
+          if (
+            segmentCrossesPolygonInteriorFlat(
+              pts[j].x,
+              pts[j].y,
+              pts[j + 1].x,
+              pts[j + 1].y,
+              obsFlat,
+              obsLen,
+              obs.bb,
+            )
+          ) {
             return true;
           }
         }
@@ -1256,7 +1581,8 @@ export function computeToolpath(
     cutPartMap.set(p.id, cutPart);
     centerMap.set(p.id, { x: p.transform.x, y: p.transform.y });
     cogMap.set(p.id, getPartCenterOfGravity(p));
-    obstacles.push({ id: p.id, pts: cutPts, bb: getBoundingBox(cutPts) });
+    const flat = getCachedPolyFlat(cutPts);
+    obstacles.push({ id: p.id, pts: cutPts, bb: getBoundingBoxFlat(flat), flat });
   }
 
   const mapOrigCornerIdx = (partId: string, cutIdx: number, fallbackMax: number): number => {
@@ -1387,20 +1713,52 @@ export function computeToolpath(
       const qMaxX = Math.max(cand.x, entryPt.x) + minPad;
       const qMaxY = Math.max(cand.y, entryPt.y) + minPad;
 
+      const minPadSq = minPad * minPad;
       const blocked = tree.someBoxHit(qMinX, qMinY, qMaxX, qMaxY, (obs) => {
-        if (isPointInPolygon(cand, obs.pts)) return true;
-        if (segmentCrossesPolygonInterior(cand, entryPt, obs.pts, obs.bb)) return true;
-        if (obs.id !== partId) {
+        const obsFlat = obs.flat ?? getCachedPolyFlat(obs.pts);
+        const obsLen = obsFlat.length;
+        if (isPointInPolygonFlat(cand.x, cand.y, obsFlat, obsLen)) return true;
+        if (
+          segmentCrossesPolygonInteriorFlat(
+            cand.x,
+            cand.y,
+            entryPt.x,
+            entryPt.y,
+            obsFlat,
+            obsLen,
+            obs.bb,
+          )
+        ) {
+          return true;
+        }
+        if (obs.id !== partId && obsLen >= 4) {
           if (
             cand.x >= obs.bb.minX - minPad &&
             cand.x <= obs.bb.maxX + minPad &&
             cand.y >= obs.bb.minY - minPad &&
             cand.y <= obs.bb.maxY + minPad
           ) {
-            for (let i = 0; i < obs.pts.length; i++) {
-              if (pointToSegmentDist(cand, obs.pts[i], obs.pts[(i + 1) % obs.pts.length]) < minPad) {
-                return true;
+            const cMinX = cand.x - minPad;
+            const cMaxX = cand.x + minPad;
+            const cMinY = cand.y - minPad;
+            const cMaxY = cand.y + minPad;
+            let ax = obsFlat[obsLen - 2];
+            let ay = obsFlat[obsLen - 1];
+            for (let i = 0; i < obsLen; i += 2) {
+              const bx = obsFlat[i];
+              const by = obsFlat[i + 1];
+              if (
+                !((ax < cMinX && bx < cMinX) ||
+                  (ax > cMaxX && bx > cMaxX) ||
+                  (ay < cMinY && by < cMinY) ||
+                  (ay > cMaxY && by > cMaxY))
+              ) {
+                if (pointToSegmentDistSqCoords(cand.x, cand.y, ax, ay, bx, by) < minPadSq) {
+                  return true;
+                }
               }
+              ax = bx;
+              ay = by;
             }
           }
         }

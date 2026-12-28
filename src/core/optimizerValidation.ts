@@ -1,4 +1,5 @@
 import type {
+  BoundingBox,
   BridgeCrossingIssue,
   CutPathClearanceIssue,
   ComputedToolpath,
@@ -15,16 +16,18 @@ import type {
 } from '../types/cad';
 import {
   dist,
-  getBoundingBox,
+  getBoundingBoxFlat,
   getCachedOffsetClosedContour,
+  getLocalPointsFlat,
   getWorldHoles,
-  getWorldPoints,
-  isPolygonInBed,
+  isPolygonInBedFlat,
   pointToSegmentDist,
-  polygonsOverlapOrTooClose,
-  segmentCrossesPolygonInterior,
-  segmentsIntersect,
+  pointToSegmentDistSqCoords,
+  polygonsOverlapOrTooCloseFlat,
+  segmentCrossesPolygonInteriorFlat,
+  segmentsIntersectCoords,
   transformPoint,
+  transformPointsFlat,
 } from './geometry';
 import {
   MIN_CUT_PATH_CLEARANCE_MM,
@@ -32,107 +35,163 @@ import {
 } from './optimizerPath';
 import { FlatBoxRTree } from './spatialIndex';
 
-interface CutPathEdge {
-  segmentIndex: number;
-  segment: ToolpathSegment;
-  start: Point2D;
-  end: Point2D;
-  arcStartMm: number;
-  arcEndMm: number;
-}
-
-function cutPathEdgeDistance(a: CutPathEdge, b: CutPathEdge): number {
-  if (segmentsIntersect(a.start, a.end, b.start, b.end)) return 0;
-  return Math.min(
-    pointToSegmentDist(a.start, b.start, b.end),
-    pointToSegmentDist(a.end, b.start, b.end),
-    pointToSegmentDist(b.start, a.start, a.end),
-    pointToSegmentDist(b.end, a.start, a.end),
+function cutPathEdgeDistanceCoords(
+  aSx: number,
+  aSy: number,
+  aEx: number,
+  aEy: number,
+  bSx: number,
+  bSy: number,
+  bEx: number,
+  bEy: number,
+): number {
+  if (segmentsIntersectCoords(aSx, aSy, aEx, aEy, bSx, bSy, bEx, bEy, false)) return 0;
+  const dSq = Math.min(
+    pointToSegmentDistSqCoords(aSx, aSy, bSx, bSy, bEx, bEy),
+    pointToSegmentDistSqCoords(aEx, aEy, bSx, bSy, bEx, bEy),
+    pointToSegmentDistSqCoords(bSx, bSy, aSx, aSy, aEx, aEy),
+    pointToSegmentDistSqCoords(bEx, bEy, aSx, aSy, aEx, aEy),
   );
+  return Math.sqrt(dSq);
 }
 
-function sharesEndpoint(a: CutPathEdge, b: CutPathEdge): boolean {
-  const same = (p: Point2D, q: Point2D) => dist(p, q) < 1e-3;
-  return (
-    same(a.start, b.start) ||
-    same(a.start, b.end) ||
-    same(a.end, b.start) ||
-    same(a.end, b.end)
-  );
+function sharesEndpointCoords(
+  aSx: number,
+  aSy: number,
+  aEx: number,
+  aEy: number,
+  bSx: number,
+  bSy: number,
+  bEx: number,
+  bEy: number,
+): boolean {
+  const tolSq = 1e-6;
+  const dx1 = aSx - bSx;
+  const dy1 = aSy - bSy;
+  if (dx1 * dx1 + dy1 * dy1 < tolSq) return true;
+  const dx2 = aSx - bEx;
+  const dy2 = aSy - bEy;
+  if (dx2 * dx2 + dy2 * dy2 < tolSq) return true;
+  const dx3 = aEx - bSx;
+  const dy3 = aEy - bSy;
+  if (dx3 * dx3 + dy3 * dy3 < tolSq) return true;
+  const dx4 = aEx - bEx;
+  const dy4 = aEy - bEy;
+  return dx4 * dx4 + dy4 * dy4 < tolSq;
 }
 
-function overlapsBeyondEndpoint(a: CutPathEdge, b: CutPathEdge): boolean {
-  const aLength = dist(a.start, a.end);
-  const bLength = dist(b.start, b.end);
+function overlapsBeyondEndpointCoords(
+  aSx: number,
+  aSy: number,
+  aEx: number,
+  aEy: number,
+  bSx: number,
+  bSy: number,
+  bEx: number,
+  bEy: number,
+): boolean {
+  const adx = aEx - aSx;
+  const ady = aEy - aSy;
+  const aLength = Math.hypot(adx, ady);
+  const bdx = bEx - bSx;
+  const bdy = bEy - bSy;
+  const bLength = Math.hypot(bdx, bdy);
   if (aLength < 1e-6 || bLength < 1e-6) return false;
 
-  const aDir = { x: (a.end.x - a.start.x) / aLength, y: (a.end.y - a.start.y) / aLength };
-  const bDir = { x: (b.end.x - b.start.x) / bLength, y: (b.end.y - b.start.y) / bLength };
-  if (Math.abs(aDir.x * bDir.y - aDir.y * bDir.x) > 1e-4) return false;
+  const aDirX = adx / aLength;
+  const aDirY = ady / aLength;
+  const bDirX = bdx / bLength;
+  const bDirY = bdy / bLength;
+  if (Math.abs(aDirX * bDirY - aDirY * bDirX) > 1e-4) return false;
 
-  const offset = { x: b.start.x - a.start.x, y: b.start.y - a.start.y };
-  if (Math.abs(offset.x * aDir.y - offset.y * aDir.x) > 1e-3) return false;
+  const offX = bSx - aSx;
+  const offY = bSy - aSy;
+  if (Math.abs(offX * aDirY - offY * aDirX) > 1e-3) return false;
 
-  const bStart = offset.x * aDir.x + offset.y * aDir.y;
-  const bEnd = bStart + (b.end.x - b.start.x) * aDir.x + (b.end.y - b.start.y) * aDir.y;
+  const bStart = offX * aDirX + offY * aDirY;
+  const bEnd = bStart + bdx * aDirX + bdy * aDirY;
   const overlap = Math.min(aLength, Math.max(bStart, bEnd)) - Math.max(0, Math.min(bStart, bEnd));
   return overlap > 1e-3;
-}
-
-function arePairedHoleSlits(
-  a: CutPathEdge,
-  b: CutPathEdge,
-  _segments: ToolpathSegment[],
-): boolean {
-  if (
-    a.segment.kind !== 'slit' ||
-    b.segment.kind !== 'slit' ||
-    a.segment.partId !== b.segment.partId
-  ) {
-    return false;
-  }
-  return dist(a.start, b.end) < 1e-3 && dist(a.end, b.start) < 1e-3;
 }
 
 function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanceIssue[] {
   const gridCellMm = 8;
   const sampleSpacingMm = 4;
   const maxIssues = 100;
-  const edges: CutPathEdge[] = [];
-  const edgeGrid = new Map<string, number[]>();
+  const clearanceLimit = MIN_CUT_PATH_CLEARANCE_MM - 1e-3;
+  const clearanceBoxPad = MIN_CUT_PATH_CLEARANCE_MM;
+
+  let totalEdgeCap = 0;
+  for (let i = 0; i < toolpath.segments.length; i++) {
+    const seg = toolpath.segments[i];
+    if (seg.kind !== 'perimeter' && seg.kind !== 'slit' && seg.kind !== 'loop') continue;
+    if (seg.points.length >= 2) totalEdgeCap += seg.points.length - 1;
+  }
+  if (totalEdgeCap === 0) return [];
+
+  const eSegIdx = new Int32Array(totalEdgeCap);
+  const eSx = new Float64Array(totalEdgeCap);
+  const eSy = new Float64Array(totalEdgeCap);
+  const eEx = new Float64Array(totalEdgeCap);
+  const eEy = new Float64Array(totalEdgeCap);
+  const eMinX = new Float64Array(totalEdgeCap);
+  const eMinY = new Float64Array(totalEdgeCap);
+  const eMaxX = new Float64Array(totalEdgeCap);
+  const eMaxY = new Float64Array(totalEdgeCap);
+  const eArcStart = new Float64Array(totalEdgeCap);
+  const eArcEnd = new Float64Array(totalEdgeCap);
+  const eSegRef = new Array<ToolpathSegment>(totalEdgeCap);
+  const seenEdgeStamp = new Int32Array(totalEdgeCap);
+  let stamp = 1;
+  let edgeCount = 0;
+
+  const edgeGrid = new Map<number, number[]>();
   const issues = new Map<string, CutPathClearanceIssue>();
-  const slitJunctionsByPart = new Map<string, Point2D[]>();
+  const slitJunctionsByPart = new Map<string, number[]>();
   for (const seg of toolpath.segments) {
     if (seg.kind !== 'slit' || !seg.partId || seg.points.length < 2) continue;
-    const list = slitJunctionsByPart.get(seg.partId) ?? [];
-    list.push(seg.points[0], seg.points[seg.points.length - 1]);
-    slitJunctionsByPart.set(seg.partId, list);
+    let list = slitJunctionsByPart.get(seg.partId);
+    if (!list) {
+      list = [];
+      slitJunctionsByPart.set(seg.partId, list);
+    }
+    const p0 = seg.points[0];
+    const p1 = seg.points[seg.points.length - 1];
+    list.push(p0.x, p0.y, p1.x, p1.y);
   }
-  const nearSharedSlitJunction = (a: CutPathEdge, b: CutPathEdge): boolean => {
-    if (!a.segment.partId || a.segment.partId !== b.segment.partId) return false;
-    const junctions = slitJunctionsByPart.get(a.segment.partId);
+
+  const nearSharedSlitJunction = (
+    partId: string,
+    aSx: number,
+    aSy: number,
+    aEx: number,
+    aEy: number,
+    bSx: number,
+    bSy: number,
+    bEx: number,
+    bEy: number,
+  ): boolean => {
+    const junctions = slitJunctionsByPart.get(partId);
     if (!junctions || junctions.length === 0) return false;
-    const isNear = (e: CutPathEdge, j: Point2D, r: number) =>
-      pointToSegmentDist(j, e.start, e.end) <= r;
-    const r = 3.0;
-    for (const j of junctions) {
-      if (isNear(a, j, r) && isNear(b, j, r)) return true;
+    const rSq = 9.0; // 3.0^2
+    for (let j = 0; j < junctions.length; j += 2) {
+      const jx = junctions[j];
+      const jy = junctions[j + 1];
+      if (
+        pointToSegmentDistSqCoords(jx, jy, aSx, aSy, aEx, aEy) <= rSq &&
+        pointToSegmentDistSqCoords(jx, jy, bSx, bSy, bEx, bEy) <= rSq
+      ) {
+        return true;
+      }
     }
     return false;
   };
 
-  const cellKey = (x: number, y: number) => `${x},${y}`;
-  const visitSamples = (edge: CutPathEdge, visit: (point: Point2D) => void) => {
-    const length = dist(edge.start, edge.end);
-    const steps = Math.max(1, Math.ceil(length / sampleSpacingMm));
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      visit({
-        x: edge.start.x + (edge.end.x - edge.start.x) * t,
-        y: edge.start.y + (edge.end.y - edge.start.y) * t,
-      });
-    }
-  };
+  const cellKey = (cx: number, cy: number): number =>
+    (cx + 1048576) * 2097152 + (cy + 1048576);
+
+  const candidateIds: number[] = [];
+  const occupiedCells: number[] = [];
 
   for (let segmentIndex = 0; segmentIndex < toolpath.segments.length; segmentIndex++) {
     const segment = toolpath.segments[segmentIndex];
@@ -143,103 +202,152 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
       segment.kind === 'perimeter' &&
       segment.points.length >= 3 &&
       dist(segment.points[0], segment.points[segment.points.length - 1]) < 1e-2;
+    const segPartId = segment.partId;
+    const segKind = segment.kind;
+
     for (let pointIndex = 0; pointIndex + 1 < segment.points.length; pointIndex++) {
       if (issues.size >= maxIssues) break;
       const startPt = segment.points[pointIndex];
       const endPt = segment.points[pointIndex + 1];
-      const edgeLen = dist(startPt, endPt);
-      const edge: CutPathEdge = {
-        segmentIndex,
-        segment,
-        start: startPt,
-        end: endPt,
-        arcStartMm: arcCursorMm,
-        arcEndMm: arcCursorMm + edgeLen,
-      };
-      arcCursorMm += edgeLen;
-      const candidateIds = new Set<number>();
+      const sx = startPt.x;
+      const sy = startPt.y;
+      const ex = endPt.x;
+      const ey = endPt.y;
+      const dx = ex - sx;
+      const dy = ey - sy;
+      const edgeLen = Math.hypot(dx, dy);
+      const arcStart = arcCursorMm;
+      const arcEnd = arcCursorMm + edgeLen;
+      arcCursorMm = arcEnd;
 
-      visitSamples(edge, (point) => {
-        const cellX = Math.floor(point.x / gridCellMm);
-        const cellY = Math.floor(point.y / gridCellMm);
-        for (let dx = -1; dx <= 1; dx++) {
-          for (let dy = -1; dy <= 1; dy++) {
-            for (const candidateId of edgeGrid.get(cellKey(cellX + dx, cellY + dy)) ?? []) {
-              candidateIds.add(candidateId);
+      const minX = sx < ex ? sx : ex;
+      const maxX = sx > ex ? sx : ex;
+      const minY = sy < ey ? sy : ey;
+      const maxY = sy > ey ? sy : ey;
+      const qMinX = minX - clearanceBoxPad;
+      const qMaxX = maxX + clearanceBoxPad;
+      const qMinY = minY - clearanceBoxPad;
+      const qMaxY = maxY + clearanceBoxPad;
+
+      const steps = Math.max(1, Math.ceil(edgeLen / sampleSpacingMm));
+      candidateIds.length = 0;
+      const curStamp = ++stamp;
+
+      // Fast sample cell neighborhood lookup when short edge sits in <= 1 cell pair
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const px = sx + dx * t;
+        const py = sy + dy * t;
+        const cellX = Math.floor(px / gridCellMm);
+        const cellY = Math.floor(py / gridCellMm);
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const bucket = edgeGrid.get(cellKey(cellX + ox, cellY + oy));
+            if (!bucket) continue;
+            for (let b = 0; b < bucket.length; b++) {
+              const cid = bucket[b];
+              if (seenEdgeStamp[cid] !== curStamp) {
+                seenEdgeStamp[cid] = curStamp;
+                // AABB reject right at discovery avoids touching unrelated edges altogether
+                if (
+                  eMaxX[cid] >= qMinX &&
+                  eMinX[cid] <= qMaxX &&
+                  eMaxY[cid] >= qMinY &&
+                  eMinY[cid] <= qMaxY
+                ) {
+                  candidateIds.push(cid);
+                }
+              }
             }
           }
         }
-      });
+      }
 
-      for (const candidateId of candidateIds) {
-        const previous = edges[candidateId];
-        if (arePairedHoleSlits(edge, previous, toolpath.segments)) continue;
+      for (let c = 0; c < candidateIds.length; c++) {
+        const cid = candidateIds[c];
+        const prevSeg = eSegRef[cid];
+        const prevSegIdx = eSegIdx[cid];
+        const pSx = eSx[cid];
+        const pSy = eSy[cid];
+        const pEx = eEx[cid];
+        const pEy = eEy[cid];
+
         if (
-          (edge.segment.kind === 'loop' || previous.segment.kind === 'loop') &&
-          edge.segment.partId === previous.segment.partId &&
-          edge.segment.partId !== undefined
+          segKind === 'slit' &&
+          prevSeg.kind === 'slit' &&
+          segPartId === prevSeg.partId
         ) {
+          const adx1 = sx - pEx;
+          const ady1 = sy - pEy;
+          const adx2 = ex - pSx;
+          const ady2 = ey - pSy;
+          if (adx1 * adx1 + ady1 * ady1 < 1e-6 && adx2 * adx2 + ady2 * ady2 < 1e-6) {
+            continue;
+          }
+        }
+
+        const samePart = segPartId === prevSeg.partId && segPartId !== undefined;
+        if (samePart && (segKind === 'loop' || prevSeg.kind === 'loop')) {
           continue;
         }
 
         const connectedAtSamePart =
-          edge.segment.partId === previous.segment.partId &&
-          edge.segment.partId !== undefined &&
-          sharesEndpoint(edge, previous);
-        if (connectedAtSamePart && !overlapsBeyondEndpoint(edge, previous)) continue;
+          samePart && sharesEndpointCoords(sx, sy, ex, ey, pSx, pSy, pEx, pEy);
+        const overlapsBeyond = overlapsBeyondEndpointCoords(sx, sy, ex, ey, pSx, pSy, pEx, pEy);
+        if (connectedAtSamePart && !overlapsBeyond) continue;
+
+        const intersectsProper = segmentsIntersectCoords(sx, sy, ex, ey, pSx, pSy, pEx, pEy, true);
 
         // Skip acute-corner / narrow V-tip pairs that sit locally within 25 mm along the same non-overlapping perimeter
         if (
-          edge.segment.kind === 'perimeter' &&
-          edge.segmentIndex === previous.segmentIndex &&
-          !overlapsBeyondEndpoint(edge, previous) &&
-          !segmentsIntersect(edge.start, edge.end, previous.start, previous.end, true)
+          segKind === 'perimeter' &&
+          segmentIndex === prevSegIdx &&
+          !overlapsBeyond &&
+          !intersectsProper
         ) {
-          const directGap = Math.max(0, edge.arcStartMm - previous.arcEndMm);
+          const directGap = Math.max(0, arcStart - eArcEnd[cid]);
           const wrapGap = segClosedLoop
-            ? Math.max(0, previous.arcStartMm + (segment.lengthMm - edge.arcEndMm))
+            ? Math.max(0, eArcStart[cid] + (segment.lengthMm - arcEnd))
             : Infinity;
           if (Math.min(directGap, wrapGap) <= 25) continue;
         }
 
         // Skip non-crossing local tessellation edges right beside a hole slit junction on the same part
         if (
-          edge.segment.partId === previous.segment.partId &&
-          edge.segment.partId !== undefined &&
-          (edge.segment.kind === 'perimeter' || previous.segment.kind === 'perimeter') &&
-          !overlapsBeyondEndpoint(edge, previous) &&
-          !segmentsIntersect(edge.start, edge.end, previous.start, previous.end, true) &&
-          nearSharedSlitJunction(edge, previous)
+          samePart &&
+          (segKind === 'perimeter' || prevSeg.kind === 'perimeter') &&
+          !overlapsBeyond &&
+          !intersectsProper &&
+          nearSharedSlitJunction(segPartId!, sx, sy, ex, ey, pSx, pSy, pEx, pEy)
         ) {
           continue;
         }
 
         // Skip acute-corner / airfoil trailing-edge pairs split by a single same-part corner relief loop
         if (
-          edge.segment.partId === previous.segment.partId &&
-          edge.segment.partId !== undefined &&
-          edge.segment.kind === 'perimeter' &&
-          previous.segment.kind === 'perimeter' &&
-          Math.abs(edge.segmentIndex - previous.segmentIndex) === 2 &&
-          !overlapsBeyondEndpoint(edge, previous) &&
-          !segmentsIntersect(edge.start, edge.end, previous.start, previous.end, true)
+          samePart &&
+          segKind === 'perimeter' &&
+          prevSeg.kind === 'perimeter' &&
+          Math.abs(segmentIndex - prevSegIdx) === 2 &&
+          !overlapsBeyond &&
+          !intersectsProper
         ) {
-          const midSeg = toolpath.segments[Math.min(edge.segmentIndex, previous.segmentIndex) + 1];
-          const firstSeg = previous.segmentIndex < edge.segmentIndex ? previous.segment : edge.segment;
-          const secondSeg = previous.segmentIndex < edge.segmentIndex ? edge.segment : previous.segment;
-          if (midSeg?.kind === 'loop' && midSeg.partId === edge.segment.partId && midSeg.points.length > 0) {
+          const midSeg = toolpath.segments[Math.min(segmentIndex, prevSegIdx) + 1];
+          const firstSeg = prevSegIdx < segmentIndex ? prevSeg : segment;
+          const secondSeg = prevSegIdx < segmentIndex ? segment : prevSeg;
+          if (midSeg?.kind === 'loop' && midSeg.partId === segPartId && midSeg.points.length > 0) {
             const cornerPt = midSeg.points[0];
             const nearLoopCorner =
-              pointToSegmentDist(cornerPt, edge.start, edge.end) <= 25 &&
-              pointToSegmentDist(cornerPt, previous.start, previous.end) <= 25;
+              pointToSegmentDistSqCoords(cornerPt.x, cornerPt.y, sx, sy, ex, ey) <= 625 &&
+              pointToSegmentDistSqCoords(cornerPt.x, cornerPt.y, pSx, pSy, pEx, pEy) <= 625;
             const closurePt = firstSeg.points[0];
             const secondEnd = secondSeg.points[secondSeg.points.length - 1];
             const nearWrapClosure =
               closurePt !== undefined &&
               secondEnd !== undefined &&
               dist(closurePt, secondEnd) < 1e-2 &&
-              pointToSegmentDist(closurePt, edge.start, edge.end) <= 25 &&
-              pointToSegmentDist(closurePt, previous.start, previous.end) <= 25;
+              pointToSegmentDistSqCoords(closurePt.x, closurePt.y, sx, sy, ex, ey) <= 625 &&
+              pointToSegmentDistSqCoords(closurePt.x, closurePt.y, pSx, pSy, pEx, pEy) <= 625;
             if (nearLoopCorner || nearWrapClosure) {
               continue;
             }
@@ -249,50 +357,50 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
         // Skip acute-corner / kerf-bevel edges meeting across the same part's closed entry/exit
         // junction when the outer loop was split by an inner hole detour or corner loop.
         if (
-          edge.segment.partId === previous.segment.partId &&
-          edge.segment.partId !== undefined &&
-          edge.segment.kind === 'perimeter' &&
-          previous.segment.kind === 'perimeter' &&
-          edge.segmentIndex !== previous.segmentIndex &&
-          !overlapsBeyondEndpoint(edge, previous) &&
-          !segmentsIntersect(edge.start, edge.end, previous.start, previous.end, true)
+          samePart &&
+          segKind === 'perimeter' &&
+          prevSeg.kind === 'perimeter' &&
+          segmentIndex !== prevSegIdx &&
+          !overlapsBeyond &&
+          !intersectsProper
         ) {
-          const firstSeg = previous.segmentIndex < edge.segmentIndex ? previous.segment : edge.segment;
-          const secondSeg = previous.segmentIndex < edge.segmentIndex ? edge.segment : previous.segment;
-          const firstEdge = previous.segmentIndex < edge.segmentIndex ? previous : edge;
-          const secondEdge = previous.segmentIndex < edge.segmentIndex ? edge : previous;
+          const firstSeg = prevSegIdx < segmentIndex ? prevSeg : segment;
+          const secondSeg = prevSegIdx < segmentIndex ? segment : prevSeg;
+          const firstArcStart = prevSegIdx < segmentIndex ? eArcStart[cid] : arcStart;
+          const secondArcEnd = prevSegIdx < segmentIndex ? arcEnd : eArcEnd[cid];
           const closureStart = firstSeg.points[0];
           const closureEnd = secondSeg.points[secondSeg.points.length - 1];
-          const allSamePartBetween = (() => {
-            const lo = Math.min(previous.segmentIndex, edge.segmentIndex);
-            const hi = Math.max(previous.segmentIndex, edge.segmentIndex);
-            for (let k = lo + 1; k < hi; k++) {
-              if (toolpath.segments[k].partId !== edge.segment.partId) return false;
+          let allSamePartBetween = true;
+          const lo = Math.min(prevSegIdx, segmentIndex);
+          const hi = Math.max(prevSegIdx, segmentIndex);
+          for (let k = lo + 1; k < hi; k++) {
+            if (toolpath.segments[k].partId !== segPartId) {
+              allSamePartBetween = false;
+              break;
             }
-            return true;
-          })();
+          }
           if (
             allSamePartBetween &&
             closureStart !== undefined &&
             closureEnd !== undefined &&
             dist(closureStart, closureEnd) < 1e-2 &&
-            firstEdge.arcStartMm <= 25 &&
-            secondSeg.lengthMm - secondEdge.arcEndMm <= 25
+            firstArcStart <= 25 &&
+            secondSeg.lengthMm - secondArcEnd <= 25
           ) {
             continue;
           }
         }
 
-        const clearanceMm = cutPathEdgeDistance(edge, previous);
-        if (clearanceMm >= MIN_CUT_PATH_CLEARANCE_MM - 1e-3) continue;
+        const clearanceMm = cutPathEdgeDistanceCoords(sx, sy, ex, ey, pSx, pSy, pEx, pEy);
+        if (clearanceMm >= clearanceLimit) continue;
 
-        const key = `${previous.segmentIndex}:${segmentIndex}`;
+        const key = `${prevSegIdx}:${segmentIndex}`;
         const existingIssue = issues.get(key);
         if (!existingIssue) {
           issues.set(key, {
-            previousSegmentIndex: previous.segmentIndex,
+            previousSegmentIndex: prevSegIdx,
             segmentIndex,
-            previousPartName: previous.segment.partName,
+            previousPartName: prevSeg.partName,
             partName: segment.partName,
             clearanceMm,
           });
@@ -302,23 +410,52 @@ function findCutPathClearanceIssues(toolpath: ComputedToolpath): CutPathClearanc
         }
       }
 
-      const edgeId = edges.push(edge) - 1;
-      const occupiedCells = new Set<string>();
-      visitSamples(edge, (point) => {
-        const cellX = Math.floor(point.x / gridCellMm);
-        const cellY = Math.floor(point.y / gridCellMm);
-        const key = cellKey(cellX, cellY);
-        if (occupiedCells.has(key)) return;
-        occupiedCells.add(key);
-        const cellEdges = edgeGrid.get(key) ?? [];
-        cellEdges.push(edgeId);
-        edgeGrid.set(key, cellEdges);
-      });
+      const edgeId = edgeCount++;
+      eSegIdx[edgeId] = segmentIndex;
+      eSx[edgeId] = sx;
+      eSy[edgeId] = sy;
+      eEx[edgeId] = ex;
+      eEy[edgeId] = ey;
+      eMinX[edgeId] = minX;
+      eMinY[edgeId] = minY;
+      eMaxX[edgeId] = maxX;
+      eMaxY[edgeId] = maxY;
+      eArcStart[edgeId] = arcStart;
+      eArcEnd[edgeId] = arcEnd;
+      eSegRef[edgeId] = segment;
+
+      occupiedCells.length = 0;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const k = cellKey(
+          Math.floor((sx + dx * t) / gridCellMm),
+          Math.floor((sy + dy * t) / gridCellMm),
+        );
+        if (occupiedCells.includes(k)) continue;
+        occupiedCells.push(k);
+        let cellEdges = edgeGrid.get(k);
+        if (!cellEdges) {
+          cellEdges = [edgeId];
+          edgeGrid.set(k, cellEdges);
+        } else {
+          cellEdges.push(edgeId);
+        }
+      }
     }
     if (issues.size >= maxIssues) break;
   }
 
   return [...issues.values()];
+}
+
+interface ValidatedPolyEntry {
+  part: PartContour;
+  ptsFlat: Float64Array;
+  rawPtsFlat: Float64Array;
+  bb: BoundingBox;
+  rawBb: BoundingBox;
+  holes: Point2D[][] | null;
+  idx: number;
 }
 
 /** Validate bed bounds, overlaps, bridge crossings, cut-path clearance, top-down order, top finish, vertical slits, and wire passes under unfinished parts */
@@ -329,46 +466,55 @@ export function validateLayoutAndToolpath(
 ): ValidationResult {
   const orderedParts = [...parts].sort((a, b) => a.order - b.order);
   const kerfOffsetMm = Math.max(0, settings.kerfWidthMm || 0) * 0.5;
-  const polys = orderedParts.map((p) => {
-    const rawPts = getWorldPoints(p);
-    const pts = kerfOffsetMm > 1e-4
-      ? getCachedOffsetClosedContour(p.localPoints, kerfOffsetMm).points.map((pt) =>
-          transformPoint(pt, p.transform),
-        )
-      : rawPts;
-    const holes = kerfOffsetMm > 1e-4
-      ? (p.localHoles ?? []).map((lh) =>
-          getCachedOffsetClosedContour(lh, -kerfOffsetMm).points.map((pt) =>
-            transformPoint(pt, p.transform),
-          ),
-        )
-      : getWorldHoles(p);
+  const polys: ValidatedPolyEntry[] = orderedParts.map((p, idx) => {
+    const rawPtsFlat = transformPointsFlat(getLocalPointsFlat(p.localPoints), p.transform);
+    const rawBb = getBoundingBoxFlat(rawPtsFlat);
+    let ptsFlat = rawPtsFlat;
+    let bb = rawBb;
+    if (kerfOffsetMm > 1e-4) {
+      const offPts = getCachedOffsetClosedContour(p.localPoints, kerfOffsetMm).points;
+      ptsFlat = transformPointsFlat(getLocalPointsFlat(offPts), p.transform);
+      bb = getBoundingBoxFlat(ptsFlat);
+    }
     return {
       part: p,
-      pts,
-      rawPts,
-      holes,
-      bb: getBoundingBox(pts),
-      rawBb: getBoundingBox(rawPts),
+      ptsFlat,
+      rawPtsFlat,
+      bb,
+      rawBb,
+      holes: null,
+      idx,
     };
   });
   const polyById = new Map(polys.map((item) => [item.part.id, item]));
+  const getHolesForEntry = (item: ValidatedPolyEntry): Point2D[][] => {
+    if (!item.holes) {
+      item.holes =
+        kerfOffsetMm > 1e-4
+          ? (item.part.localHoles ?? []).map((lh) =>
+              getCachedOffsetClosedContour(lh, -kerfOffsetMm).points.map((pt) =>
+                transformPoint(pt, item.part.transform),
+              ),
+            )
+          : getWorldHoles(item.part);
+    }
+    return item.holes;
+  };
 
   const outOfBoundsPartIds: string[] = [];
   for (const item of polys) {
-    if (!isPolygonInBed(item.rawPts, settings.bedWidth, settings.bedHeight, 0)) {
+    if (!isPolygonInBedFlat(item.rawPtsFlat, item.rawPtsFlat.length, settings.bedWidth, settings.bedHeight, 0)) {
       outOfBoundsPartIds.push(item.part.id);
     }
   }
 
-  const indexedPolys = polys.map((item, idx) => ({ ...item, idx }));
-  const rawTree = FlatBoxRTree.fromItems(indexedPolys, (item) => item.rawBb);
+  const rawTree = FlatBoxRTree.fromItems(polys, (item) => item.rawBb);
   const cutTree = FlatBoxRTree.fromItems(polys, (item) => item.bb);
 
   const overlapMargin = Math.max(0, settings.clearanceMm * 0.25);
   const overlappingPairs: OverlapPairIssue[] = [];
-  for (let i = 0; i < indexedPolys.length; i++) {
-    const a = indexedPolys[i];
+  for (let i = 0; i < polys.length; i++) {
+    const a = polys[i];
     const hitIndices: number[] = [];
     rawTree.forEachBoxHit(
       a.rawBb.minX - overlapMargin,
@@ -377,14 +523,28 @@ export function validateLayoutAndToolpath(
       a.rawBb.maxY + overlapMargin,
       (b) => {
         if (b.idx <= i) return;
-        if (polygonsOverlapOrTooClose(a.rawPts, a.rawBb, b.rawPts, b.rawBb, overlapMargin)) {
+        if (
+          polygonsOverlapOrTooCloseFlat(
+            a.rawPtsFlat,
+            a.rawPtsFlat.length,
+            0,
+            0,
+            a.rawBb,
+            b.rawPtsFlat,
+            b.rawPtsFlat.length,
+            0,
+            0,
+            b.rawBb,
+            overlapMargin,
+          )
+        ) {
           hitIndices.push(b.idx);
         }
       },
     );
     if (hitIndices.length > 1) hitIndices.sort((x, y) => x - y);
     for (let k = 0; k < hitIndices.length; k++) {
-      const b = indexedPolys[hitIndices[k]];
+      const b = polys[hitIndices[k]];
       overlappingPairs.push({
         partAId: a.part.id,
         partBId: b.part.id,
@@ -402,7 +562,7 @@ export function validateLayoutAndToolpath(
       const a = seg.points[k];
       const b = seg.points[k + 1];
       cutTree.forEachSegmentHit(a.x, a.y, b.x, b.y, 0.02, (item) => {
-        if (segmentCrossesPolygonInterior(a, b, item.pts, item.bb)) {
+        if (segmentCrossesPolygonInteriorFlat(a.x, a.y, b.x, b.y, item.ptsFlat, item.ptsFlat.length, item.bb)) {
           bridgeCrossings.push({
             segmentIndex: segIdx,
             crossedPartId: item.part.id,
@@ -477,7 +637,7 @@ export function validateLayoutAndToolpath(
       let holeIndex = 0;
       if (item) {
         let bestHoleDist = Infinity;
-        item.holes.forEach((hole, hIdx) => {
+        getHolesForEntry(item).forEach((hole, hIdx) => {
           for (const hp of hole) {
             const d = dist(hp, botPt);
             if (d < bestHoleDist) {
@@ -532,7 +692,15 @@ export function validateLayoutAndToolpath(
 
           const overlapsX = segMaxX > item.bb.minX + 0.5 && segMinX < item.bb.maxX - 0.5;
           const passesUnder = isTravelOrSlit && overlapsX && segMinY < item.bb.minY - 0.5;
-          const entersInterior = segmentCrossesPolygonInterior(a, b, item.pts, item.bb);
+          const entersInterior = segmentCrossesPolygonInteriorFlat(
+            a.x,
+            a.y,
+            b.x,
+            b.y,
+            item.ptsFlat,
+            item.ptsFlat.length,
+            item.bb,
+          );
           if (passesUnder || entersInterior) {
             seenUnderKeys.add(underKey);
             uncompletedPartWirePassViolations.push({

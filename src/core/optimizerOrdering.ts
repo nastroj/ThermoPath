@@ -1,4 +1,5 @@
 import type {
+  BoundingBox,
   ComputedToolpath,
   MachineSettings,
   PartContour,
@@ -6,21 +7,25 @@ import type {
   Point2D,
 } from '../types/cad';
 import {
+  DEG_TO_RAD,
   dist,
   getBoundingBox,
+  getBoundingBoxFlat,
+  getLocalPointsFlat,
   getPartCenterOfGravity,
   getSharpCornerTopAngles,
   getWorldHoles,
   getWorldPoints,
   hasTopSharpCornerAtAngle,
-  isPolygonInBed,
+  isPolygonInBedFlat,
   normalizeAngleDeg,
   normalizeVec,
-  polygonsOverlapOrTooClose,
-  segmentCrossesPolygonInterior,
+  polygonsOverlapOrTooCloseFlat,
+  segmentCrossesPolygonInteriorFlat,
+  simplifyFlatLoop,
   transformPoint,
+  transformPointsFlat,
 } from './geometry';
-import { simplifyLoop } from './optimizerNesting';
 import {
   TOP_FINISH_TOLERANCE_MM,
   chooseBestHoleFirstEntry,
@@ -36,8 +41,9 @@ function countBridgeCrossingsFast(
   toolpath: ComputedToolpath,
 ): number {
   const polys = parts.map((p) => {
-    const pts = simplifyLoop(getWorldPoints(p), 20);
-    return { pts, bb: getBoundingBox(pts) };
+    const worldFlat = transformPointsFlat(getLocalPointsFlat(p.localPoints), p.transform);
+    const { flat: pts } = simplifyFlatLoop(worldFlat, worldFlat.length, 20);
+    return { pts, bb: getBoundingBoxFlat(pts) };
   });
   const polyTree = FlatBoxRTree.fromItems(polys, (item) => item.bb);
   let count = 0;
@@ -47,7 +53,7 @@ function countBridgeCrossingsFast(
       const a = seg.points[k];
       const b = seg.points[k + 1];
       polyTree.forEachSegmentHit(a.x, a.y, b.x, b.y, 0.02, (item) => {
-        if (segmentCrossesPolygonInterior(a, b, item.pts, item.bb)) {
+        if (segmentCrossesPolygonInteriorFlat(a.x, a.y, b.x, b.y, item.pts, item.pts.length, item.bb)) {
           count++;
         }
       });
@@ -291,6 +297,14 @@ export function refinePartRotationsForBridges(
 
   const gap = Math.max(1.5, settings.clearanceMm * 0.9);
 
+  const partById = new Map(working.map((p) => [p.id, p]));
+  const localHoleFlatById = new Map<string, Float64Array>();
+  for (const p of working) {
+    if (p.localHoles && p.localHoles.length === 1) {
+      localHoleFlatById.set(p.id, getLocalPointsFlat(p.localHoles[0]));
+    }
+  }
+
   const evalGlobalCost = (list: PartContour[], useDetours: boolean) => {
     const tp = computeToolpath(list, settings, useDetours);
     const crossCount = useDetours ? 0 : countBridgeCrossingsFast(list, tp);
@@ -300,17 +314,27 @@ export function refinePartRotationsForBridges(
     // rotate their shorter-slit corner toward the incoming bridge instead of cutting long diagonal slits!
     let slitCost = 0;
     for (const report of tp.partReports) {
-      const part = list.find((p) => p.id === report.partId);
-      if (!part || !part.localHoles || part.localHoles.length !== 1) continue;
-      const hole = getWorldHoles(part)[0];
-      if (!hole || hole.length === 0) continue;
-      const entryPt = report.entryPoint;
-      let minD = Infinity;
-      for (const hv of hole) {
-        const d = dist(entryPt, hv);
-        if (d < minD) minD = d;
+      const holeFlat = localHoleFlatById.get(report.partId);
+      if (!holeFlat || holeFlat.length === 0) continue;
+      const part = partById.get(report.partId)!;
+      const t = part.transform;
+      const rad = t.rotationDeg * DEG_TO_RAD;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const sx = t.flipX ? -1 : 1;
+      const sy = t.flipY ? -1 : 1;
+      const ex = report.entryPoint.x;
+      const ey = report.entryPoint.y;
+      let minDSq = Infinity;
+      for (let i = 0; i < holeFlat.length; i += 2) {
+        const hx = holeFlat[i] * sx;
+        const hy = holeFlat[i + 1] * sy;
+        const wx = t.x + hx * cos - hy * sin - ex;
+        const wy = t.y + hx * sin + hy * cos - ey;
+        const dSq = wx * wx + wy * wy;
+        if (dSq < minDSq) minDSq = dSq;
       }
-      slitCost += minD * 2.0;
+      slitCost += Math.sqrt(minDSq) * 2.0;
     }
     const gravityCost = settings.balanceGravityRotation ? computeGravityBalancePenalty(tp) : 0;
     return (
@@ -327,10 +351,16 @@ export function refinePartRotationsForBridges(
 
   let currentBestCost = evalGlobalCost(working, false);
 
+  let maxFlatLen = 0;
+  const localFlatById = new Map<string, Float64Array>();
   const workingGeom = working.map((o) => {
-    const pts = getWorldPoints(o);
-    return { pts, bb: getBoundingBox(pts) };
+    const lf = getLocalPointsFlat(o.localPoints);
+    localFlatById.set(o.id, lf);
+    if (lf.length > maxFlatLen) maxFlatLen = lf.length;
+    const flatPts = transformPointsFlat(lf, o.transform);
+    return { flatPts, bb: getBoundingBoxFlat(flatPts) };
   });
+  const workTestFlat = new Float64Array(maxFlatLen);
   let dimSum = 0;
   for (const g of workingGeom) dimSum += Math.max(g.bb.width, g.bb.height);
   const geomCellSize = Math.max(32, Math.min(180, Math.round((dimSum / Math.max(1, workingGeom.length)) + gap)));
@@ -350,8 +380,11 @@ export function refinePartRotationsForBridges(
       const part = working[idx];
       if (part.locked) continue;
 
+      const localFlat = localFlatById.get(part.id)!;
+      const flatLen = localFlat.length;
+
       // Skip rotation sweep on nearly circular parts with zero sharp corners
-      const lbb = getBoundingBox(part.localPoints);
+      const lbb = getBoundingBoxFlat(localFlat, flatLen);
       if (part.corners.length === 0 && Math.abs(lbb.width - lbb.height) < Math.min(lbb.width, lbb.height) * 0.08) {
         continue;
       }
@@ -369,7 +402,7 @@ export function refinePartRotationsForBridges(
       let bestAngle = originalAngle;
       let bestFlipX = originalFlipX;
       let bestCost = currentBestCost;
-      let bestPts = workingGeom[idx].pts;
+      let bestFlatPts = workingGeom[idx].flatPts;
       let bestBb = workingGeom[idx].bb;
 
       const prevPt =
@@ -445,15 +478,15 @@ export function refinePartRotationsForBridges(
 
         for (const ang of anglesToTest) {
           const normAng = normalizeAngleDeg(ang);
-          let testT: PartTransform = {
+          const testT: PartTransform = {
             ...part.transform,
             x: originalX,
             y: originalY,
             rotationDeg: normAng,
             flipX,
           };
-          let testPts = getWorldPoints(part, testT);
-          let testBb = getBoundingBox(testPts);
+          transformPointsFlat(localFlat, testT, workTestFlat);
+          let testBb = getBoundingBoxFlat(workTestFlat, flatLen);
 
           // If rotating near a bed edge clips outside bounds, nudge minimally inward
           let shiftX = 0;
@@ -464,8 +497,8 @@ export function refinePartRotationsForBridges(
           else if (testBb.maxY > settings.bedHeight - bedMargin) shiftY = settings.bedHeight - bedMargin - testBb.maxY;
 
           if (shiftX !== 0 || shiftY !== 0) {
-            testT = { ...testT, x: testT.x + shiftX, y: testT.y + shiftY };
-            testPts = testPts.map((pt) => ({ x: pt.x + shiftX, y: pt.y + shiftY }));
+            testT.x += shiftX;
+            testT.y += shiftY;
             testBb = {
               minX: testBb.minX + shiftX,
               maxX: testBb.maxX + shiftX,
@@ -476,16 +509,24 @@ export function refinePartRotationsForBridges(
             };
           }
 
-          if (!isPolygonInBed(testPts, settings.bedWidth, settings.bedHeight, bedMargin)) continue;
+          if (!isPolygonInBedFlat(workTestFlat, flatLen, settings.bedWidth, settings.bedHeight, bedMargin, shiftX, shiftY)) {
+            continue;
+          }
           const collides = geomIndex.some(
             testBb,
             gap,
             (otherIdx) =>
               otherIdx !== idx &&
-              polygonsOverlapOrTooClose(
-                testPts,
+              polygonsOverlapOrTooCloseFlat(
+                workTestFlat,
+                flatLen,
+                shiftX,
+                shiftY,
                 testBb,
-                workingGeom[otherIdx].pts,
+                workingGeom[otherIdx].flatPts,
+                workingGeom[otherIdx].flatPts.length,
+                0,
+                0,
                 workingGeom[otherIdx].bb,
                 gap,
               ),
@@ -503,7 +544,7 @@ export function refinePartRotationsForBridges(
             bestY = testT.y;
             bestAngle = normAng;
             bestFlipX = flipX;
-            bestPts = testPts;
+            bestFlatPts = transformPointsFlat(localFlat, part.transform);
             bestBb = testBb;
           }
         }
@@ -522,7 +563,7 @@ export function refinePartRotationsForBridges(
       part.transform.rotationDeg = bestAngle;
       part.transform.flipX = bestFlipX;
       if (partChanged) {
-        workingGeom[idx] = { pts: bestPts, bb: bestBb };
+        workingGeom[idx] = { flatPts: bestFlatPts, bb: bestBb };
         rebuildGeomIndex();
       }
       currentBestCost = bestCost;

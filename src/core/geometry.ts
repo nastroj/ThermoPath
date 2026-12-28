@@ -225,18 +225,103 @@ export function offsetClosedContour(
     const finalPts = origArea * newArea < 0 ? rawOut.slice().reverse() : rawOut;
 
     // Map each original vertex to the closest vertex on the offset contour
-    const vertexIndexMap = pts.map((origPt) => {
-      let bestIdx = 0;
-      let bestD = Infinity;
-      for (let j = 0; j < finalPts.length; j++) {
-        const d = distSq(origPt, finalPts[j]);
-        if (d < bestD) {
-          bestD = d;
-          bestIdx = j;
+    const m = finalPts.length;
+    let vertexIndexMap: number[];
+    if (n * m <= 4096) {
+      vertexIndexMap = pts.map((origPt) => {
+        let bestIdx = 0;
+        let bestD = Infinity;
+        for (let j = 0; j < m; j++) {
+          const d = distSq(origPt, finalPts[j]);
+          if (d < bestD) {
+            bestD = d;
+            bestIdx = j;
+          }
+        }
+        return bestIdx;
+      });
+    } else {
+      const cellSize = Math.max(2, Math.abs(outwardOffsetMm) * 2.5);
+      const grid = new Map<number, number[]>();
+      const CELL_OFFSET = 1_048_576;
+      const CELL_STRIDE = 2_097_152;
+      for (let j = 0; j < m; j++) {
+        const cx = Math.floor(finalPts[j].x / cellSize);
+        const cy = Math.floor(finalPts[j].y / cellSize);
+        const key = (cx + CELL_OFFSET) * CELL_STRIDE + (cy + CELL_OFFSET);
+        let bucket = grid.get(key);
+        if (!bucket) {
+          bucket = [j];
+          grid.set(key, bucket);
+        } else {
+          bucket.push(j);
         }
       }
-      return bestIdx;
-    });
+      vertexIndexMap = new Array<number>(n);
+      for (let i = 0; i < n; i++) {
+        const ox = pts[i].x;
+        const oy = pts[i].y;
+        const cx = Math.floor(ox / cellSize);
+        const cy = Math.floor(oy / cellSize);
+        let bestIdx = 0;
+        let bestD = Infinity;
+        for (let dx = -1; dx <= 1; dx++) {
+          const rowBase = (cx + dx + CELL_OFFSET) * CELL_STRIDE + CELL_OFFSET;
+          for (let dy = -1; dy <= 1; dy++) {
+            const bucket = grid.get(rowBase + cy + dy);
+            if (!bucket) continue;
+            for (let k = 0; k < bucket.length; k++) {
+              const j = bucket[k];
+              const vx = finalPts[j].x - ox;
+              const vy = finalPts[j].y - oy;
+              const d = vx * vx + vy * vy;
+              if (d < bestD) {
+                bestD = d;
+                bestIdx = j;
+              }
+            }
+          }
+        }
+        if (bestD === Infinity) {
+          for (let j = 0; j < m; j++) {
+            const vx = finalPts[j].x - ox;
+            const vy = finalPts[j].y - oy;
+            const d = vx * vx + vy * vy;
+            if (d < bestD) {
+              bestD = d;
+              bestIdx = j;
+            }
+          }
+        } else {
+          const r = Math.sqrt(bestD);
+          const minCx = Math.floor((ox - r) / cellSize);
+          const maxCx = Math.floor((ox + r) / cellSize);
+          const minCy = Math.floor((oy - r) / cellSize);
+          const maxCy = Math.floor((oy + r) / cellSize);
+          if (minCx < cx - 1 || maxCx > cx + 1 || minCy < cy - 1 || maxCy > cy + 1) {
+            for (let gx = minCx; gx <= maxCx; gx++) {
+              const rowBase = (gx + CELL_OFFSET) * CELL_STRIDE + CELL_OFFSET;
+              for (let gy = minCy; gy <= maxCy; gy++) {
+                if (gx >= cx - 1 && gx <= cx + 1 && gy >= cy - 1 && gy <= cy + 1) continue;
+                const bucket = grid.get(rowBase + gy);
+                if (!bucket) continue;
+                for (let k = 0; k < bucket.length; k++) {
+                  const j = bucket[k];
+                  const vx = finalPts[j].x - ox;
+                  const vy = finalPts[j].y - oy;
+                  const d = vx * vx + vy * vy;
+                  if (d < bestD) {
+                    bestD = d;
+                    bestIdx = j;
+                  }
+                }
+              }
+            }
+          }
+        }
+        vertexIndexMap[i] = bestIdx;
+      }
+    }
 
     return { points: finalPts, vertexIndexMap };
   } catch {
@@ -384,31 +469,184 @@ export function getOriginalWorldHoles(part: PartContour): Point2D[][] {
   return part.localHoles.map((hole) => transformPoints(hole, part.originalTransform));
 }
 
+const localFlatCache = new WeakMap<readonly Point2D[], Float64Array>();
+
+/** Pack Point2D[] into a flat Float64Array [x0, y0, x1, y1, ...] */
+export function packPointsFlat(pts: readonly Point2D[], out?: Float64Array): Float64Array {
+  const needed = pts.length * 2;
+  const buf = out && out.length >= needed ? out : new Float64Array(needed);
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    buf[i * 2] = p.x;
+    buf[i * 2 + 1] = p.y;
+  }
+  return buf;
+}
+
+/** Cached flat Float64Array buffer for immutable local contour Point2D[] */
+export function getLocalPointsFlat(pts: readonly Point2D[]): Float64Array {
+  let hit = localFlatCache.get(pts);
+  if (!hit) {
+    hit = packPointsFlat(pts);
+    localFlatCache.set(pts, hit);
+  }
+  return hit;
+}
+
+/** Transform flat local vertices into world coords, writing into `out` when large enough */
+export function transformPointsFlat(
+  localFlat: Float64Array,
+  t: PartTransform,
+  out?: Float64Array,
+): Float64Array {
+  const len = localFlat.length;
+  const buf = out && out.length >= len ? out : new Float64Array(len);
+  const rad = t.rotationDeg * DEG_TO_RAD;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const sx = t.flipX ? -1 : 1;
+  const sy = t.flipY ? -1 : 1;
+  const tx = t.x;
+  const ty = t.y;
+  for (let i = 0; i < len; i += 2) {
+    const x = localFlat[i] * sx;
+    const y = localFlat[i + 1] * sy;
+    buf[i] = tx + x * cos - y * sin;
+    buf[i + 1] = ty + x * sin + y * cos;
+  }
+  return buf;
+}
+
+export function getBoundingBoxFlat(
+  flat: Float64Array,
+  len = flat.length,
+  offX = 0,
+  offY = 0,
+): BoundingBox {
+  if (len < 2) {
+    return { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < len; i += 2) {
+    const x = flat[i];
+    const y = flat[i + 1];
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  minX += offX;
+  maxX += offX;
+  minY += offY;
+  maxY += offY;
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: maxX - minX,
+    height: maxY - minY,
+  };
+}
+
+export function isPolygonInBedFlat(
+  flat: Float64Array,
+  len: number,
+  bedWidth: number,
+  bedHeight: number,
+  margin = 0,
+  offX = 0,
+  offY = 0,
+): boolean {
+  if (len < 2) return true;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < len; i += 2) {
+    const x = flat[i];
+    const y = flat[i + 1];
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  return (
+    minX + offX >= margin - 0.1 &&
+    minY + offY >= margin - 0.1 &&
+    maxX + offX <= bedWidth - margin + 0.1 &&
+    maxY + offY <= bedHeight - margin + 0.1
+  );
+}
+
+/** Subsample flat [x0, y0, ...] loop into up to `maxVerts` vertices into `out` */
+export function simplifyFlatLoop(
+  flat: Float64Array,
+  len: number,
+  maxVerts = 18,
+  out?: Float64Array,
+): { flat: Float64Array; len: number } {
+  const numVerts = len >>> 1;
+  if (numVerts <= maxVerts) {
+    if (out && out.length >= len) {
+      out.set(flat.subarray(0, len));
+      return { flat: out, len };
+    }
+    return { flat: flat.slice(0, len), len };
+  }
+  const needed = maxVerts * 2;
+  const buf = out && out.length >= needed ? out : new Float64Array(needed);
+  const step = numVerts / maxVerts;
+  for (let i = 0; i < maxVerts; i++) {
+    const srcIdx = Math.floor(i * step) * 2;
+    buf[i * 2] = flat[srcIdx];
+    buf[i * 2 + 1] = flat[srcIdx + 1];
+  }
+  return { flat: buf, len: needed };
+}
+
 /**
  * Walk back/forward along a closed polygon to get a smoothed tangent direction
  * over at least `minChordMm` distance so micro-chamfers or tiny curve segments
  * don't produce noisy angle readings.
  */
-function sampleChordVec(pts: Point2D[], startIdx: number, step: 1 | -1, minChordMm: number): Point2D {
-  const n = pts.length;
-  const origin = pts[startIdx];
+function sampleChordXY(
+  flat: Float64Array,
+  n: number,
+  startIdx: number,
+  step: 1 | -1,
+  minChordMm: number,
+): [number, number] {
+  const ox = flat[startIdx * 2];
+  const oy = flat[startIdx * 2 + 1];
   let acc = 0;
-  let prev = origin;
+  let px = ox;
+  let py = oy;
+  const limit = Math.min(4, n - 1);
   for (let k = 1; k < n; k++) {
     const idx = (startIdx + step * k + n * 4) % n;
-    const curr = pts[idx];
-    acc += dist(prev, curr);
-    prev = curr;
+    const cx = flat[idx * 2];
+    const cy = flat[idx * 2 + 1];
+    acc += Math.hypot(cx - px, cy - py);
+    px = cx;
+    py = cy;
     if (acc >= minChordMm || k === 1) {
-      const dx = curr.x - origin.x;
-      const dy = curr.y - origin.y;
-      if (Math.hypot(dx, dy) >= minChordMm || k >= Math.min(4, n - 1)) {
-        return normalizeVec({ x: dx, y: dy });
+      const dx = cx - ox;
+      const dy = cy - oy;
+      const len = Math.hypot(dx, dy);
+      if (len >= minChordMm || k >= limit) {
+        return len < 1e-9 ? [1, 0] : [dx / len, dy / len];
       }
     }
   }
-  const fallback = pts[(startIdx + step + n) % n];
-  return normalizeVec({ x: fallback.x - origin.x, y: fallback.y - origin.y });
+  const fbIdx = (startIdx + step + n) % n;
+  const dx = flat[fbIdx * 2] - ox;
+  const dy = flat[fbIdx * 2 + 1] - oy;
+  const len = Math.hypot(dx, dy);
+  return len < 1e-9 ? [1, 0] : [dx / len, dy / len];
 }
 
 /**
@@ -420,57 +658,82 @@ export function detectCorners(localPoints: Point2D[], minCornerAngleDeg: number)
   const n = localPoints.length;
   if (n < 3) return [];
 
-  const bb = getBoundingBox(localPoints);
+  const flat = getLocalPointsFlat(localPoints);
+  const bb = getBoundingBoxFlat(flat, n * 2);
   const chordMm = Math.max(0.4, Math.min(2.5, Math.min(bb.width, bb.height) * 0.02));
   const corners: CornerInfo[] = [];
 
   for (let i = 0; i < n; i++) {
-    const prev = localPoints[(i - 1 + n) % n];
-    const curr = localPoints[i];
-    const next = localPoints[(i + 1) % n];
+    const prevIdx = (i - 1 + n) % n;
+    const nextIdx = (i + 1) % n;
+    const px = flat[prevIdx * 2];
+    const py = flat[prevIdx * 2 + 1];
+    const cx = flat[i * 2];
+    const cy = flat[i * 2 + 1];
+    const nx = flat[nextIdx * 2];
+    const ny = flat[nextIdx * 2 + 1];
 
-    // Direct adjacent unit vectors for exact sharp corners
-    const inRaw = normalizeVec({ x: curr.x - prev.x, y: curr.y - prev.y });
-    const outRaw = normalizeVec({ x: next.x - curr.x, y: next.y - curr.y });
+    const dx1 = cx - px;
+    const dy1 = cy - py;
+    const segInLen = Math.hypot(dx1, dy1);
+    const inRawX = segInLen < 1e-9 ? 1 : dx1 / segInLen;
+    const inRawY = segInLen < 1e-9 ? 0 : dy1 / segInLen;
 
-    const dotRaw = Math.max(-1, Math.min(1, inRaw.x * outRaw.x + inRaw.y * outRaw.y));
+    const dx2 = nx - cx;
+    const dy2 = ny - cy;
+    const segOutLen = Math.hypot(dx2, dy2);
+    const outRawX = segOutLen < 1e-9 ? 1 : dx2 / segOutLen;
+    const outRawY = segOutLen < 1e-9 ? 0 : dy2 / segOutLen;
+
+    const dotRaw = Math.max(-1, Math.min(1, inRawX * outRawX + inRawY * outRawY));
     const turnRawDeg = Math.acos(dotRaw) * RAD_TO_DEG;
 
-    // Also inspect slightly smoothed vectors to reject noisy curve tessellation
-    const backDir = sampleChordVec(localPoints, i, -1, chordMm);
-    const fwdDir = sampleChordVec(localPoints, i, 1, chordMm);
-    const inSmooth = { x: -backDir.x, y: -backDir.y };
-    const outSmooth = fwdDir;
-    const dotSmooth = Math.max(-1, Math.min(1, inSmooth.x * outSmooth.x + inSmooth.y * outSmooth.y));
+    const [backX, backY] = sampleChordXY(flat, n, i, -1, chordMm);
+    const [outSmoothX, outSmoothY] = sampleChordXY(flat, n, i, 1, chordMm);
+    const inSmoothX = -backX;
+    const inSmoothY = -backY;
+    const dotSmooth = Math.max(-1, Math.min(1, inSmoothX * outSmoothX + inSmoothY * outSmoothY));
     const turnSmoothDeg = Math.acos(dotSmooth) * RAD_TO_DEG;
 
-    // A genuine corner stays sharp either locally at a long segment or over the chord window
-    const segInLen = dist(prev, curr);
-    const segOutLen = dist(curr, next);
     const isGenuineEdgePair = segInLen >= 1.5 && segOutLen >= 1.5;
-    const effectiveTurnDeg = isGenuineEdgePair ? Math.max(turnRawDeg, turnSmoothDeg) : Math.min(turnRawDeg, turnSmoothDeg);
+    const effectiveTurnDeg = isGenuineEdgePair
+      ? Math.max(turnRawDeg, turnSmoothDeg)
+      : Math.min(turnRawDeg, turnSmoothDeg);
 
-    // Outward normal for CCW vertex: average of right-hand normals of incoming and outgoing edges
-    const nIn = { x: inSmooth.y, y: -inSmooth.x };
-    const nOut = { x: outSmooth.y, y: -outSmooth.x };
-    const bisector = normalizeVec({ x: nIn.x + nOut.x, y: nIn.y + nOut.y });
+    if (effectiveTurnDeg < minCornerAngleDeg) continue;
 
-    // Convex corner check: cross(in, out) > 0 for CCW polygon
-    const cross = inRaw.x * outRaw.y - inRaw.y * outRaw.x;
-    const outwardNormal = cross >= 0
-      ? normalizeVec({ x: backDir.x + fwdDir.x === 0 && backDir.y + fwdDir.y === 0 ? nIn.x : -(backDir.x + fwdDir.x), y: backDir.x + fwdDir.x === 0 && backDir.y + fwdDir.y === 0 ? nIn.y : -(backDir.y + fwdDir.y) })
-      : bisector;
+    const nInX = inSmoothY;
+    const nInY = -inSmoothX;
+    const nOutX = outSmoothY;
+    const nOutY = -outSmoothX;
 
-    const isSharp = effectiveTurnDeg >= minCornerAngleDeg;
-    if (isSharp) {
-      corners.push({
-        index: i,
-        turnAngleDeg: effectiveTurnDeg,
-        interiorAngleDeg: Math.max(0, 180 - effectiveTurnDeg),
-        isSharp: true,
-        outwardNormal,
-      });
+    const cross = inRawX * outRawY - inRawY * outRawX;
+    let ox: number;
+    let oy: number;
+    if (cross >= 0) {
+      const sx = backX + outSmoothX;
+      const sy = backY + outSmoothY;
+      if (sx === 0 && sy === 0) {
+        ox = nInX;
+        oy = nInY;
+      } else {
+        ox = -sx;
+        oy = -sy;
+      }
+    } else {
+      ox = nInX + nOutX;
+      oy = nInY + nOutY;
     }
+    const oLen = Math.hypot(ox, oy);
+    const outwardNormal: Point2D = oLen < 1e-9 ? { x: 1, y: 0 } : { x: ox / oLen, y: oy / oLen };
+
+    corners.push({
+      index: i,
+      turnAngleDeg: effectiveTurnDeg,
+      interiorAngleDeg: Math.max(0, 180 - effectiveTurnDeg),
+      isSharp: true,
+      outwardNormal,
+    });
   }
 
   // Filter out adjacent micro-cluster duplicates on rounded-sharp corners (keep the sharpest within 2.5mm)
@@ -654,6 +917,27 @@ export function isPointInPolygon(p: Point2D, poly: Point2D[]): boolean {
   return inside;
 }
 
+export function isPointInPolygonFlat(
+  px: number,
+  py: number,
+  polyFlat: Float64Array,
+  polyLen: number,
+  offX = 0,
+  offY = 0,
+): boolean {
+  let inside = false;
+  for (let i = 0, j = polyLen - 2; i < polyLen; j = i, i += 2) {
+    const pix = polyFlat[i] + offX;
+    const piy = polyFlat[i + 1] + offY;
+    const pjx = polyFlat[j] + offX;
+    const pjy = polyFlat[j + 1] + offY;
+    if (piy > py !== pjy > py && px < ((pjx - pix) * (py - piy)) / (pjy - piy + 1e-12) + pix) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
 export function bboxesOverlap(a: BoundingBox, b: BoundingBox, margin = 0): boolean {
   return (
     a.minX - margin <= b.maxX &&
@@ -661,6 +945,34 @@ export function bboxesOverlap(a: BoundingBox, b: BoundingBox, margin = 0): boole
     a.minY - margin <= b.maxY &&
     a.maxY + margin >= b.minY
   );
+}
+
+export function segmentsIntersectCoords(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+  strictInterior = false,
+): boolean {
+  const rX = bx - ax;
+  const rY = by - ay;
+  const sX = dx - cx;
+  const sY = dy - cy;
+  const denom = rX * sY - rY * sX;
+  if (Math.abs(denom) < 1e-10) return false;
+
+  const u = ((cx - ax) * rY - (cy - ay) * rX) / denom;
+  const t = ((cx - ax) * sY - (cy - ay) * sX) / denom;
+
+  if (strictInterior) {
+    const eps = 1e-3;
+    return t > eps && t < 1 - eps && u > eps && u < 1 - eps;
+  }
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1;
 }
 
 /** Proper segment-segment intersection (returns false if touching only at endpoints when strictInterior = true) */
@@ -671,36 +983,152 @@ export function segmentsIntersect(
   d: Point2D,
   strictInterior = false,
 ): boolean {
-  const rX = b.x - a.x;
-  const rY = b.y - a.y;
-  const sX = d.x - c.x;
-  const sY = d.y - c.y;
-  const denom = rX * sY - rY * sX;
-  if (Math.abs(denom) < 1e-10) return false;
-
-  const u = ((c.x - a.x) * rY - (c.y - a.y) * rX) / denom;
-  const t = ((c.x - a.x) * sY - (c.y - a.y) * sX) / denom;
-
-  if (strictInterior) {
-    const eps = 1e-3;
-    return t > eps && t < 1 - eps && u > eps && u < 1 - eps;
-  }
-  return t >= 0 && t <= 1 && u >= 0 && u <= 1;
+  return segmentsIntersectCoords(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y, strictInterior);
 }
 
-export function pointToSegmentDistSq(p: Point2D, a: Point2D, b: Point2D): number {
-  const abx = b.x - a.x;
-  const aby = b.y - a.y;
+export function pointToSegmentDistSqCoords(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
   const lenSq = abx * abx + aby * aby;
-  if (lenSq < 1e-12) return distSq(p, a);
-  const t = Math.max(0, Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq));
-  const dx = p.x - (a.x + t * abx);
-  const dy = p.y - (a.y + t * aby);
+  if (lenSq < 1e-12) {
+    const dx = px - ax;
+    const dy = py - ay;
+    return dx * dx + dy * dy;
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / lenSq));
+  const dx = px - (ax + t * abx);
+  const dy = py - (ay + t * aby);
   return dx * dx + dy * dy;
 }
 
+export function pointToSegmentDistSq(p: Point2D, a: Point2D, b: Point2D): number {
+  return pointToSegmentDistSqCoords(p.x, p.y, a.x, a.y, b.x, b.y);
+}
+
 export function pointToSegmentDist(p: Point2D, a: Point2D, b: Point2D): number {
-  return Math.sqrt(pointToSegmentDistSq(p, a, b));
+  return Math.sqrt(pointToSegmentDistSqCoords(p.x, p.y, a.x, a.y, b.x, b.y));
+}
+
+/** Zero-allocation overlap/clearance check over flat Float64Array polygons with translation offsets */
+export function polygonsOverlapOrTooCloseFlat(
+  flatA: Float64Array,
+  lenA: number,
+  offAx: number,
+  offAy: number,
+  bbA: BoundingBox,
+  flatB: Float64Array,
+  lenB: number,
+  offBx: number,
+  offBy: number,
+  bbB: BoundingBox,
+  minClearanceMm = 0,
+): boolean {
+  if (!bboxesOverlap(bbA, bbB, minClearanceMm)) return false;
+  if (lenA < 2 || lenB < 2) return false;
+
+  // Edge intersections & containment can only happen when zero-margin bboxes overlap
+  if (bboxesOverlap(bbA, bbB, 0)) {
+    const bMinX = bbB.minX;
+    const bMaxX = bbB.maxX;
+    const bMinY = bbB.minY;
+    const bMaxY = bbB.maxY;
+    for (let i = 0; i < lenA; i += 2) {
+      const ni = i + 2 < lenA ? i + 2 : 0;
+      const a1x = flatA[i] + offAx;
+      const a1y = flatA[i + 1] + offAy;
+      const a2x = flatA[ni] + offAx;
+      const a2y = flatA[ni + 1] + offAy;
+      const aMinX = a1x < a2x ? a1x : a2x;
+      const aMaxX = a1x > a2x ? a1x : a2x;
+      if (aMaxX < bMinX || aMinX > bMaxX) continue;
+      const aMinY = a1y < a2y ? a1y : a2y;
+      const aMaxY = a1y > a2y ? a1y : a2y;
+      if (aMaxY < bMinY || aMinY > bMaxY) continue;
+
+      for (let j = 0; j < lenB; j += 2) {
+        const nj = j + 2 < lenB ? j + 2 : 0;
+        const b1x = flatB[j] + offBx;
+        const b1y = flatB[j + 1] + offBy;
+        const b2x = flatB[nj] + offBx;
+        const b2y = flatB[nj + 1] + offBy;
+        if ((b1x < aMinX && b2x < aMinX) || (b1x > aMaxX && b2x > aMaxX)) continue;
+        if ((b1y < aMinY && b2y < aMinY) || (b1y > aMaxY && b2y > aMaxY)) continue;
+        if (segmentsIntersectCoords(a1x, a1y, a2x, a2y, b1x, b1y, b2x, b2y, false)) return true;
+      }
+    }
+
+    if (
+      isPointInPolygonFlat(flatA[0] + offAx, flatA[1] + offAy, flatB, lenB, offBx, offBy) ||
+      isPointInPolygonFlat(flatB[0] + offBx, flatB[1] + offBy, flatA, lenA, offAx, offAy)
+    ) {
+      return true;
+    }
+  }
+
+  // Clearance check via bbox-pruned vertex-to-edge squared distances
+  if (minClearanceMm > 0.05) {
+    const clearSq = minClearanceMm * minClearanceMm;
+    const bExpMinX = bbB.minX - minClearanceMm;
+    const bExpMaxX = bbB.maxX + minClearanceMm;
+    const bExpMinY = bbB.minY - minClearanceMm;
+    const bExpMaxY = bbB.maxY + minClearanceMm;
+    for (let i = 0; i < lenA; i += 2) {
+      const px = flatA[i] + offAx;
+      const py = flatA[i + 1] + offAy;
+      if (px < bExpMinX || px > bExpMaxX || py < bExpMinY || py > bExpMaxY) continue;
+      const pMinX = px - minClearanceMm;
+      const pMaxX = px + minClearanceMm;
+      const pMinY = py - minClearanceMm;
+      const pMaxY = py + minClearanceMm;
+      for (let j = 0; j < lenB; j += 2) {
+        const nj = j + 2 < lenB ? j + 2 : 0;
+        const b1x = flatB[j] + offBx;
+        const b1y = flatB[j + 1] + offBy;
+        const b2x = flatB[nj] + offBx;
+        const b2y = flatB[nj + 1] + offBy;
+        if ((b1x < pMinX && b2x < pMinX) || (b1x > pMaxX && b2x > pMaxX)) continue;
+        if ((b1y < pMinY && b2y < pMinY) || (b1y > pMaxY && b2y > pMaxY)) continue;
+        if (pointToSegmentDistSqCoords(px, py, b1x, b1y, b2x, b2y) < clearSq) {
+          return true;
+        }
+      }
+    }
+
+    const aExpMinX = bbA.minX - minClearanceMm;
+    const aExpMaxX = bbA.maxX + minClearanceMm;
+    const aExpMinY = bbA.minY - minClearanceMm;
+    const aExpMaxY = bbA.maxY + minClearanceMm;
+    for (let j = 0; j < lenB; j += 2) {
+      const px = flatB[j] + offBx;
+      const py = flatB[j + 1] + offBy;
+      if (px < aExpMinX || px > aExpMaxX || py < aExpMinY || py > aExpMaxY) continue;
+      const pMinX = px - minClearanceMm;
+      const pMaxX = px + minClearanceMm;
+      const pMinY = py - minClearanceMm;
+      const pMaxY = py + minClearanceMm;
+      for (let i = 0; i < lenA; i += 2) {
+        const ni = i + 2 < lenA ? i + 2 : 0;
+        const a1x = flatA[i] + offAx;
+        const a1y = flatA[i + 1] + offAy;
+        const a2x = flatA[ni] + offAx;
+        const a2y = flatA[ni + 1] + offAy;
+        if ((a1x < pMinX && a2x < pMinX) || (a1x > pMaxX && a2x > pMaxX)) continue;
+        if ((a1y < pMinY && a2y < pMinY) || (a1y > pMaxY && a2y > pMaxY)) continue;
+        if (pointToSegmentDistSqCoords(px, py, a1x, a1y, a2x, a2y) < clearSq) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 }
 
 export function polygonsOverlapOrTooClose(
@@ -792,6 +1220,69 @@ export function polygonsOverlapOrTooClose(
   return false;
 }
 
+export function segmentCrossesPolygonInteriorFlat(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  polyFlat: Float64Array,
+  polyLen: number,
+  bb?: BoundingBox,
+): boolean {
+  const segMinX = ax < bx ? ax : bx;
+  const segMaxX = ax > bx ? ax : bx;
+  const segMinY = ay < by ? ay : by;
+  const segMaxY = ay > by ? ay : by;
+  if (
+    bb &&
+    (segMaxX + 0.01 < bb.minX ||
+      segMinX - 0.01 > bb.maxX ||
+      segMaxY + 0.01 < bb.minY ||
+      segMinY - 0.01 > bb.maxY)
+  ) {
+    return false;
+  }
+
+  for (let i = 0; i < polyLen; i += 2) {
+    const ni = i + 2 < polyLen ? i + 2 : 0;
+    const p1x = polyFlat[i];
+    const p1y = polyFlat[i + 1];
+    const p2x = polyFlat[ni];
+    const p2y = polyFlat[ni + 1];
+    if ((p1x < segMinX && p2x < segMinX) || (p1x > segMaxX && p2x > segMaxX)) continue;
+    if ((p1y < segMinY && p2y < segMinY) || (p1y > segMaxY && p2y > segMaxY)) continue;
+    if (segmentsIntersectCoords(ax, ay, bx, by, p1x, p1y, p2x, p2y, true)) {
+      return true;
+    }
+  }
+
+  const isStrictlyInside = (ptx: number, pty: number, edgePad: number): boolean => {
+    if (!isPointInPolygonFlat(ptx, pty, polyFlat, polyLen)) return false;
+    const padSq = edgePad * edgePad;
+    const pMinX = ptx - edgePad;
+    const pMaxX = ptx + edgePad;
+    const pMinY = pty - edgePad;
+    const pMaxY = pty + edgePad;
+    for (let i = 0; i < polyLen; i += 2) {
+      const ni = i + 2 < polyLen ? i + 2 : 0;
+      const p1x = polyFlat[i];
+      const p1y = polyFlat[i + 1];
+      const p2x = polyFlat[ni];
+      const p2y = polyFlat[ni + 1];
+      if ((p1x < pMinX && p2x < pMinX) || (p1x > pMaxX && p2x > pMaxX)) continue;
+      if ((p1y < pMinY && p2y < pMinY) || (p1y > pMaxY && p2y > pMaxY)) continue;
+      if (pointToSegmentDistSqCoords(ptx, pty, p1x, p1y, p2x, p2y) <= padSq) return false;
+    }
+    return true;
+  };
+
+  if (isStrictlyInside((ax + bx) * 0.5, (ay + by) * 0.5, 0.25)) return true;
+  if (isStrictlyInside(ax * 0.75 + bx * 0.25, ay * 0.75 + by * 0.25, 0.4)) return true;
+  if (isStrictlyInside(ax * 0.25 + bx * 0.75, ay * 0.25 + by * 0.75, 0.4)) return true;
+
+  return false;
+}
+
 /** Check whether a straight bridge segment cuts through the interior of a polygon */
 export function segmentCrossesPolygonInterior(
   a: Point2D,
@@ -824,32 +1315,29 @@ export function segmentCrossesPolygonInterior(
     }
   }
 
-  const isStrictlyInside = (pt: Point2D, edgePad: number): boolean => {
-    if (!isPointInPolygon(pt, poly)) return false;
+  const isStrictlyInside = (ptx: number, pty: number, edgePad: number): boolean => {
+    if (!isPointInPolygon({ x: ptx, y: pty }, poly)) return false;
     const padSq = edgePad * edgePad;
-    const pMinX = pt.x - edgePad;
-    const pMaxX = pt.x + edgePad;
-    const pMinY = pt.y - edgePad;
-    const pMaxY = pt.y + edgePad;
+    const pMinX = ptx - edgePad;
+    const pMaxX = ptx + edgePad;
+    const pMinY = pty - edgePad;
+    const pMaxY = pty + edgePad;
     for (let i = 0; i < n; i++) {
       const p1 = poly[i];
       const p2 = poly[(i + 1) % n];
       if ((p1.x < pMinX && p2.x < pMinX) || (p1.x > pMaxX && p2.x > pMaxX)) continue;
       if ((p1.y < pMinY && p2.y < pMinY) || (p1.y > pMaxY && p2.y > pMaxY)) continue;
-      if (pointToSegmentDistSq(pt, p1, p2) <= padSq) return false;
+      if (pointToSegmentDistSqCoords(ptx, pty, p1.x, p1.y, p2.x, p2.y) <= padSq) return false;
     }
     return true;
   };
 
   // Midpoint inside polygon
-  const mid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
-  if (isStrictlyInside(mid, 0.25)) return true;
+  if (isStrictlyInside((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, 0.25)) return true;
 
   // Also test quarter points in case bridge enters and exits via two existing vertices
-  const q1 = { x: a.x * 0.75 + b.x * 0.25, y: a.y * 0.75 + b.y * 0.25 };
-  if (isStrictlyInside(q1, 0.4)) return true;
-  const q2 = { x: a.x * 0.25 + b.x * 0.75, y: a.y * 0.25 + b.y * 0.75 };
-  if (isStrictlyInside(q2, 0.4)) return true;
+  if (isStrictlyInside(a.x * 0.75 + b.x * 0.25, a.y * 0.75 + b.y * 0.25, 0.4)) return true;
+  if (isStrictlyInside(a.x * 0.25 + b.x * 0.75, a.y * 0.25 + b.y * 0.75, 0.4)) return true;
 
   return false;
 }

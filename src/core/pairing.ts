@@ -63,13 +63,37 @@ function findPair(part: PartContour, gap: number) {
   return best as { area: number; deg: number; shift: Point2D } | null;
 }
 
+const pairingShapeSigCache = new WeakMap<Point2D[], string>();
+
+function getPairingShapeSignature(pts: Point2D[]): string {
+  let cached = pairingShapeSigCache.get(pts);
+  if (!cached) {
+    if (pts.length <= 64) {
+      cached = JSON.stringify(pts.map((v) => [Math.round(v.x), Math.round(v.y)]));
+    } else {
+      let h1 = 2166136261;
+      let h2 = 2166136261;
+      for (let i = 0; i < pts.length; i++) {
+        const rx = Math.round(pts[i].x);
+        const ry = Math.round(pts[i].y);
+        h1 = Math.imul(h1 ^ rx, 16777619);
+        h1 = Math.imul(h1 ^ ry, 16777619);
+        h2 = Math.imul(h2 ^ (rx * 31 + ry), 16777619);
+      }
+      cached = `${pts.length}:${h1 >>> 0}:${h2 >>> 0}`;
+    }
+    pairingShapeSigCache.set(pts, cached);
+  }
+  return cached;
+}
+
 /** Packs identical parts as rotated pairs. Returns null when pairing does not apply. */
 export function packAsPairs(parts: PartContour[], settings: MachineSettings): PartContour[] | null {
   if (settings.rotationMode === 'locked') return null;
   const gap = Math.max(1, settings.clearanceMm + Math.max(0, settings.kerfWidthMm || 0)) + 0.2;
   const groups = new Map<string, PartContour[]>();
   for (const p of parts.filter((q) => !q.locked).sort((a, b) => a.id.localeCompare(b.id))) {
-    const key = JSON.stringify([p.localPoints.map((v) => [Math.round(v.x), Math.round(v.y)]), p.transform.flipX, p.transform.flipY]);
+    const key = `${getPairingShapeSignature(p.localPoints)}|${p.transform.flipX ? 1 : 0}|${p.transform.flipY ? 1 : 0}`;
     const group = groups.get(key);
     if (group) group.push(p);
     else groups.set(key, [p]);
