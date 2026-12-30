@@ -41,6 +41,10 @@ export interface PartContour {
   source: PartSourceFormat;
   importGroupId?: string;
   importFileName?: string;
+  /** User-created assembly group ID (parts sharing a groupId select/move/rotate/scale together) */
+  groupId?: string;
+  /** Optional display label for the assembly group (e.g. "Group 1") */
+  groupName?: string;
   /** Closed polygon vertices centered around local origin (0,0), ordered CCW, in mm */
   localPoints: Point2D[];
   /** Optional inner cutout loops centered around the same local origin (0,0), ordered CW, in mm */

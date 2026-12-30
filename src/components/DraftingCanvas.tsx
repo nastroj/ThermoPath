@@ -22,10 +22,17 @@ import {
   normalizeAngleDeg,
   samplePointAtDistance,
 } from '../core/geometry';
+import {
+  doesMarqueeIntersectPart,
+  getCommonGroupInfo,
+  getSelectionBounds,
+  getTargetSelectionIds,
+} from '../core/assembly';
 
 interface DraftingCanvasProps {
   parts: PartContour[];
-  selectedPartId: string | null;
+  selectedPartIds: string[];
+  multiSelectMode: boolean;
   settings: MachineSettings;
   toolpath: ComputedToolpath;
   validation: ValidationResult;
@@ -35,6 +42,10 @@ interface DraftingCanvasProps {
   isSimulating: boolean;
   onChangeTool: (tool: CanvasTool) => void;
   onSelectPart: (partId: string | null) => void;
+  onToggleSelectPart: (partId: string) => void;
+  onSelectPartIds: (partIds: string[]) => void;
+  onSetMultiSelectMode: (active: boolean) => void;
+  onBatchUpdatePartTransforms: (updates: Record<string, Partial<PartContour['transform']>>) => void;
   onUpdatePartTransform: (partId: string, patch: Partial<PartContour['transform']>) => void;
   onBeginDragHistory: () => void;
   onPinCorner: (partId: string, cornerIndex: number, asExit: boolean) => void;
@@ -43,6 +54,7 @@ interface DraftingCanvasProps {
   onRemoveLastRouteWaypoint: () => void;
   onFinishTravelRoute: (action: 'save' | 'clear' | 'cancel') => void;
   zoomActionsRef?: { current: { zoomIn: () => void; zoomOut: () => void; fitBed: () => void } | null };
+  fitBedTrigger?: number;
   onZoomScaleChange?: (scale: number) => void;
   autoRotatePortrait?: boolean;
   onIsPortraitChange?: (isPortrait: boolean) => void;
@@ -93,7 +105,8 @@ function drawArrowHead(
 
 export function DraftingCanvas({
   parts,
-  selectedPartId,
+  selectedPartIds,
+  multiSelectMode,
   settings,
   toolpath,
   validation,
@@ -103,6 +116,10 @@ export function DraftingCanvas({
   isSimulating,
   onChangeTool,
   onSelectPart,
+  onToggleSelectPart,
+  onSelectPartIds,
+  onSetMultiSelectMode,
+  onBatchUpdatePartTransforms,
   onUpdatePartTransform,
   onBeginDragHistory,
   onPinCorner,
@@ -111,6 +128,7 @@ export function DraftingCanvas({
   onRemoveLastRouteWaypoint,
   onFinishTravelRoute,
   zoomActionsRef,
+  fitBedTrigger = 0,
   onZoomScaleChange,
   autoRotatePortrait = true,
   onIsPortraitChange,
@@ -130,11 +148,32 @@ export function DraftingCanvas({
   } | null>(null);
   const [routeFeedback, setRouteFeedback] = useState<string | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
+  const [marqueeBox, setMarqueeBox] = useState<{
+    startMm: Point2D;
+    currentMm: Point2D;
+    additive: boolean;
+    baseIds: string[];
+  } | null>(null);
+  const [longPressPulse, setLongPressPulse] = useState<Point2D | null>(null);
   const hasUserAdjustedViewRef = useRef(false);
   const isPortraitPhone = size.width < 640 && size.height > size.width;
   const rotatePortraitView = Boolean(autoRotatePortrait);
   const viewWidth = rotatePortraitView ? size.height : size.width;
   const viewHeight = rotatePortraitView ? size.width : size.height;
+
+  const selectedSet = useMemo(() => new Set(selectedPartIds), [selectedPartIds]);
+  const selectedParts = useMemo(
+    () => parts.filter((p) => selectedSet.has(p.id)),
+    [parts, selectedSet],
+  );
+  const selectionBounds = useMemo(
+    () => getSelectionBounds(parts, selectedPartIds),
+    [parts, selectedPartIds],
+  );
+  const commonGroup = useMemo(
+    () => getCommonGroupInfo(parts, selectedPartIds),
+    [parts, selectedPartIds],
+  );
 
   // Playback and pointer movement redraw the canvas frequently. Reuse world
   // geometry until the parts change, independently of the current view.
@@ -148,6 +187,25 @@ export function DraftingCanvas({
     }] as const;
   })), [parts]);
   const sortedParts = useMemo(() => [...parts].sort((a, b) => a.order - b.order), [parts]);
+  const marqueePreviewSet = useMemo(() => {
+    if (!marqueeBox) return null;
+    const minX = Math.min(marqueeBox.startMm.x, marqueeBox.currentMm.x);
+    const maxX = Math.max(marqueeBox.startMm.x, marqueeBox.currentMm.x);
+    const minY = Math.min(marqueeBox.startMm.y, marqueeBox.currentMm.y);
+    const maxY = Math.max(marqueeBox.startMm.y, marqueeBox.currentMm.y);
+    const hits = new Set<string>(marqueeBox.additive ? marqueeBox.baseIds : []);
+    for (const part of parts) {
+      const geo = partGeometry.get(part);
+      if (!geo) continue;
+      if (doesMarqueeIntersectPart(geo.points, geo.bounds, minX, minY, maxX, maxY)) {
+        for (const id of getTargetSelectionIds(parts, part.id)) {
+          hits.add(id);
+        }
+      }
+    }
+    return hits;
+  }, [marqueeBox, parts, partGeometry]);
+
   const drawingIndexes = useMemo(() => {
     const overlap = new Set<string>();
     for (const pair of validation.overlappingPairs) {
@@ -166,6 +224,32 @@ export function DraftingCanvas({
     onIsPortraitChange?.(isPortraitPhone);
   }, [isPortraitPhone, onIsPortraitChange]);
 
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStateRef = useRef<{
+    pointerId: number;
+    startScreenX: number;
+    startScreenY: number;
+    partId: string;
+    prevSelectedIds: string[];
+    triggered: boolean;
+  } | null>(null);
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStateRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+      }
+    };
+  }, []);
+
   const activePointersRef = useRef<Map<number, Point2D>>(new Map());
   const dragRef = useRef<
     | { kind: 'none' }
@@ -180,17 +264,27 @@ export function DraftingCanvas({
       }
     | {
         kind: 'move';
-        partId: string;
+        anchorId: string;
         startMm: Point2D;
-        origX: number;
-        origY: number;
+        startScreenX: number;
+        startScreenY: number;
+        hasMoved: boolean;
+        toggleOnClickPartId?: string;
+        snapshots: { id: string; origX: number; origY: number }[];
+        historyRecorded: boolean;
       }
     | {
         kind: 'rotate';
-        partId: string;
         centerMm: Point2D;
         startAngleDeg: number;
-        origRotDeg: number;
+        snapshots: { id: string; origX: number; origY: number; origRotDeg: number }[];
+        historyRecorded: boolean;
+      }
+    | {
+        kind: 'marquee';
+        startMm: Point2D;
+        additive: boolean;
+        baseIds: string[];
       }
   >({ kind: 'none' });
 
@@ -269,6 +363,15 @@ export function DraftingCanvas({
     }
   }, [hasMeasuredSize, fitBedToView]);
 
+  const lastFitBedTriggerRef = useRef(fitBedTrigger);
+  useLayoutEffect(() => {
+    if (fitBedTrigger !== lastFitBedTriggerRef.current) {
+      lastFitBedTriggerRef.current = fitBedTrigger;
+      hasUserAdjustedViewRef.current = false;
+      fitBedToView();
+    }
+  }, [fitBedTrigger, fitBedToView]);
+
   // Keyboard shortcuts (Space pan, V select, C corner, H pan, F fit, Arrow nudge)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -291,21 +394,22 @@ export function DraftingCanvas({
       } else if (e.key === 'f' || e.key === 'F') {
         handleFitBedClick();
       } else if (
-        selectedPartId &&
+        selectedPartIds.length > 0 &&
         ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)
       ) {
-        const sel = parts.find((p) => p.id === selectedPartId);
-        if (!sel) return;
+        const selParts = parts.filter((p) => selectedSet.has(p.id));
+        if (selParts.length === 0) return;
         e.preventDefault();
         const baseStep = settings.snapEnabled && settings.gridSnapMm > 0 ? settings.gridSnapMm : 1;
         const step = e.shiftKey ? baseStep * 10 : baseStep;
         const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
         const dy = e.key === 'ArrowDown' ? -step : e.key === 'ArrowUp' ? step : 0;
         onBeginDragHistory();
-        onUpdatePartTransform(sel.id, {
-          x: sel.transform.x + dx,
-          y: sel.transform.y + dy,
-        });
+        const updates: Record<string, Partial<PartContour['transform']>> = {};
+        for (const p of selParts) {
+          updates[p.id] = { x: p.transform.x + dx, y: p.transform.y + dy };
+        }
+        onBatchUpdatePartTransforms(updates);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -320,12 +424,13 @@ export function DraftingCanvas({
   }, [
     onChangeTool,
     handleFitBedClick,
-    selectedPartId,
+    selectedPartIds.length,
+    selectedSet,
     parts,
     settings.snapEnabled,
     settings.gridSnapMm,
     onBeginDragHistory,
-    onUpdatePartTransform,
+    onBatchUpdatePartTransforms,
   ]);
 
   const mmToScreen = useCallback(
@@ -350,14 +455,11 @@ export function DraftingCanvas({
     [rotatePortraitView, size.width],
   );
 
-  const getRotateHandleScreen = useCallback(
-    (part: PartContour): Point2D => {
-      const bb = partGeometry.get(part)!.bounds;
-      const topMid = mmToScreen({ x: (bb.minX + bb.maxX) * 0.5, y: bb.maxY });
-      return { x: topMid.x, y: topMid.y - 26 };
-    },
-    [mmToScreen, partGeometry],
-  );
+  const getSelectionRotateHandleScreen = useCallback((): Point2D | null => {
+    if (!selectionBounds) return null;
+    const topMid = mmToScreen({ x: selectionBounds.center.x, y: selectionBounds.maxY });
+    return { x: topMid.x, y: topMid.y - 26 };
+  }, [mmToScreen, selectionBounds]);
 
   // Main High-DPI Canvas Render Loop
   useEffect(() => {
@@ -548,7 +650,7 @@ export function DraftingCanvas({
         const { points: wPts, holes } = partGeometry.get(part)!;
         const sPts = wPts.map(mmToScreen);
         const sHoles = holes.map((h) => h.map(mmToScreen));
-        const isSelected = part.id === selectedPartId;
+        const isSelected = selectedSet.has(part.id) || Boolean(marqueePreviewSet?.has(part.id));
         const hasError = oobSet.has(part.id) || overlapSet.has(part.id);
 
         ctx.save();
@@ -565,7 +667,7 @@ export function DraftingCanvas({
           ctx.strokeStyle = '#dc2626';
           ctx.lineWidth = isSelected ? 2.2 : 1.5;
         } else if (isSelected) {
-          ctx.fillStyle = 'rgba(29, 78, 216, 0.09)';
+          ctx.fillStyle = 'rgba(29, 78, 216, 0.1)';
           ctx.strokeStyle = '#1d4ed8';
           ctx.lineWidth = 2;
         } else {
@@ -705,7 +807,7 @@ export function DraftingCanvas({
         const report = reportByPart.get(part.id);
 
         // Draw subtle candidate corner dots when Corner tool is active or part is selected
-        if (activeTool === 'corner' || part.id === selectedPartId) {
+        if (activeTool === 'corner' || selectedSet.has(part.id)) {
           const candidateIndices = new Set(candidates.map((corner) => corner.index));
           if (activeTool === 'corner') {
             for (let index = 0; index < wPts.length; index++) {
@@ -831,7 +933,7 @@ export function DraftingCanvas({
         const report = reportByPart.get(part.id);
         const cog = report?.centerOfGravity ?? getPartCenterOfGravity(part);
         const sp = mmToScreen(cog);
-        const isSel = part.id === selectedPartId;
+        const isSel = selectedSet.has(part.id);
 
         ctx.save();
         // For selected part, show breakout finish plumb drop & horizontal lever arm
@@ -929,53 +1031,92 @@ export function DraftingCanvas({
         const metrics = ctx.measureText(label);
         const bw = Math.max(18, metrics.width + 10);
         const bh = 18;
-        ctx.fillStyle = part.id === selectedPartId ? '#1d4ed8' : 'rgba(255,255,255,0.9)';
-        ctx.strokeStyle = part.id === selectedPartId ? '#1d4ed8' : '#cbd5e1';
+        ctx.fillStyle = selectedSet.has(part.id) ? '#1d4ed8' : 'rgba(255,255,255,0.9)';
+        ctx.strokeStyle = selectedSet.has(part.id) ? '#1d4ed8' : '#cbd5e1';
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.roundRect(cx - bw * 0.5, cy - bh * 0.5, bw, bh, 4);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = part.id === selectedPartId ? '#ffffff' : '#0f172a';
+        ctx.fillStyle = selectedSet.has(part.id) ? '#ffffff' : '#0f172a';
         ctx.fillText(label, cx, cy + 0.5);
         ctx.restore();
       }
     }
 
-    // 8. Selected part bounding box & rotation handle
-    if (selectedPartId && activeTool === 'select') {
-      const sel = parts.find((p) => p.id === selectedPartId);
-      if (sel) {
-        const bb = partGeometry.get(sel)!.bounds;
-        const tl = mmToScreen({ x: bb.minX, y: bb.maxY });
-        const br = mmToScreen({ x: bb.maxX, y: bb.minY });
-        const handle = getRotateHandleScreen(sel);
-        const topMid = { x: (tl.x + br.x) * 0.5, y: tl.y };
+    // 8. Selected part / assembly bounding box & rotation handle
+    if (selectionBounds && (activeTool === 'select' || selectedParts.length >= 2)) {
+      const tl = mmToScreen({ x: selectionBounds.minX, y: selectionBounds.maxY });
+      const br = mmToScreen({ x: selectionBounds.maxX, y: selectionBounds.minY });
 
-        ctx.save();
-        ctx.setLineDash([4, 3]);
-        ctx.strokeStyle = 'rgba(29, 78, 216, 0.55)';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(tl.x - 4, tl.y - 4, br.x - tl.x + 8, br.y - tl.y + 8);
-        ctx.setLineDash([]);
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle =
+        selectedParts.length >= 2 ? 'rgba(29, 78, 216, 0.7)' : 'rgba(29, 78, 216, 0.55)';
+      ctx.lineWidth = selectedParts.length >= 2 ? 1.3 : 1;
+      ctx.strokeRect(tl.x - 4, tl.y - 4, br.x - tl.x + 8, br.y - tl.y + 8);
+      ctx.setLineDash([]);
 
-        // Rotation stem & knob
-        ctx.beginPath();
-        ctx.moveTo(topMid.x, topMid.y - 4);
-        ctx.lineTo(handle.x, handle.y);
-        ctx.strokeStyle = '#1d4ed8';
-        ctx.lineWidth = 1.25;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(handle.x, handle.y, 5.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.strokeStyle = '#1d4ed8';
-        ctx.lineWidth = 2;
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
+      if (selectedParts.length >= 2 && commonGroup.groupName) {
+        ctx.font = '600 10px "IBM Plex Mono", monospace';
+        ctx.fillStyle = '#1d4ed8';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(commonGroup.groupName, tl.x - 2, tl.y - 7);
       }
+
+      if (activeTool === 'select') {
+        const handle = getSelectionRotateHandleScreen();
+        if (handle) {
+          const topMid = { x: (tl.x + br.x) * 0.5, y: tl.y };
+          // Rotation stem & knob
+          ctx.beginPath();
+          ctx.moveTo(topMid.x, topMid.y - 4);
+          ctx.lineTo(handle.x, handle.y);
+          ctx.strokeStyle = '#1d4ed8';
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(handle.x, handle.y, 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#1d4ed8';
+          ctx.lineWidth = 2;
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 8.5. Active marquee selection box & long-press ring
+    if (marqueeBox) {
+      const a = mmToScreen(marqueeBox.startMm);
+      const b = mmToScreen(marqueeBox.currentMm);
+      const mx = Math.min(a.x, b.x);
+      const my = Math.min(a.y, b.y);
+      const mw = Math.abs(b.x - a.x);
+      const mh = Math.abs(b.y - a.y);
+      ctx.save();
+      ctx.fillStyle = 'rgba(29, 78, 216, 0.08)';
+      ctx.strokeStyle = '#1d4ed8';
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([4, 3]);
+      ctx.fillRect(mx, my, mw, mh);
+      ctx.strokeRect(mx, my, mw, mh);
+      ctx.restore();
+    }
+
+    if (longPressPulse) {
+      ctx.save();
+      ctx.strokeStyle = '#1d4ed8';
+      ctx.fillStyle = 'rgba(29, 78, 216, 0.14)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(longPressPulse.x, longPressPulse.y, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
     }
 
     // 9. Animated Hot-Wire Cut Simulation Overlay
@@ -1127,7 +1268,13 @@ export function DraftingCanvas({
     size,
     view,
     parts,
-    selectedPartId,
+    selectedSet,
+    selectedParts.length,
+    selectionBounds,
+    commonGroup.groupName,
+    marqueeBox,
+    marqueePreviewSet,
+    longPressPulse,
     settings,
     toolpath,
     validation,
@@ -1139,7 +1286,7 @@ export function DraftingCanvas({
     isSimulating,
     mmToScreen,
     screenToMm,
-    getRotateHandleScreen,
+    getSelectionRotateHandleScreen,
     rotatePortraitView,
     viewWidth,
     viewHeight,
@@ -1179,6 +1326,19 @@ export function DraftingCanvas({
     return best;
   };
 
+  const hitTestTopPart = useCallback(
+    (mm: Point2D): PartContour | null => {
+      for (let i = sortedParts.length - 1; i >= 0; i--) {
+        const part = sortedParts[i];
+        if (isPointInPolygon(mm, partGeometry.get(part)!.points)) {
+          return part;
+        }
+      }
+      return null;
+    },
+    [partGeometry, sortedParts],
+  );
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const point = toViewPoint(e.clientX - rect.left, e.clientY - rect.top);
@@ -1190,11 +1350,19 @@ export function DraftingCanvas({
     activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
 
     if (activePointersRef.current.size >= 2) {
+      clearLongPress();
+      setMarqueeBox(null);
       const prevDrag = dragRef.current;
       if (prevDrag.kind === 'move') {
-        onUpdatePartTransform(prevDrag.partId, { x: prevDrag.origX, y: prevDrag.origY });
+        const restore: Record<string, Partial<PartContour['transform']>> = {};
+        for (const s of prevDrag.snapshots) restore[s.id] = { x: s.origX, y: s.origY };
+        onBatchUpdatePartTransforms(restore);
       } else if (prevDrag.kind === 'rotate') {
-        onUpdatePartTransform(prevDrag.partId, { rotationDeg: prevDrag.origRotDeg });
+        const restore: Record<string, Partial<PartContour['transform']>> = {};
+        for (const s of prevDrag.snapshots) {
+          restore[s.id] = { x: s.origX, y: s.origY, rotationDeg: s.origRotDeg };
+        }
+        onBatchUpdatePartTransforms(restore);
       }
       const [p1, p2] = Array.from(activePointersRef.current.values());
       dragRef.current = {
@@ -1210,8 +1378,48 @@ export function DraftingCanvas({
 
     const isTouch = e.pointerType === 'touch';
 
-    // Middle button, Space key, or Pan tool -> pan
-    if (e.button === 1 || spacePressed || activeTool === 'pan') {
+    // Middle button or Space key -> always pan
+    if (e.button === 1 || spacePressed) {
+      clearLongPress();
+      dragRef.current = {
+        kind: 'pan',
+        startX: sx,
+        startY: sy,
+        startPanX: view.panX,
+        startPanY: view.panY,
+      };
+      return;
+    }
+
+    const isCtrlOrCmdPanClick =
+      activeTool === 'pan' && e.button === 0 && !spacePressed && (e.ctrlKey || e.metaKey);
+    const panHitPart = isCtrlOrCmdPanClick ? hitTestTopPart(mm) : null;
+
+    if (activeTool === 'pan' && !panHitPart) {
+      const hitPart = hitTestTopPart(mm);
+      if (hitPart) {
+        clearLongPress();
+        longPressStateRef.current = {
+          pointerId: e.pointerId,
+          startScreenX: sx,
+          startScreenY: sy,
+          partId: hitPart.id,
+          prevSelectedIds: [...selectedPartIds],
+          triggered: false,
+        };
+        longPressTimerRef.current = window.setTimeout(() => {
+          const lp = longPressStateRef.current;
+          if (!lp || lp.pointerId !== e.pointerId) return;
+          lp.triggered = true;
+          dragRef.current = { kind: 'none' };
+          onChangeTool('select');
+          onSetMultiSelectMode(true);
+          const groupIds = getTargetSelectionIds(parts, lp.partId);
+          onSelectPartIds([...lp.prevSelectedIds, ...groupIds]);
+          setLongPressPulse({ x: sx, y: sy });
+          window.setTimeout(() => setLongPressPulse(null), 260);
+        }, 420);
+      }
       dragRef.current = {
         kind: 'pan',
         startX: sx,
@@ -1239,47 +1447,153 @@ export function DraftingCanvas({
       return;
     }
 
-    // Select tool: check rotation knob first
-    if (selectedPartId) {
-      const sel = parts.find((p) => p.id === selectedPartId);
-      if (sel) {
-        const handle = getRotateHandleScreen(sel);
-        if (Math.hypot(sx - handle.x, sy - handle.y) <= (isTouch ? 24 : 10)) {
-          onBeginDragHistory();
-          const startAng = (Math.atan2(mm.y - sel.transform.y, mm.x - sel.transform.x) * 180) / Math.PI;
-          dragRef.current = {
-            kind: 'rotate',
-            partId: sel.id,
-            centerMm: { x: sel.transform.x, y: sel.transform.y },
-            startAngleDeg: startAng,
-            origRotDeg: sel.transform.rotationDeg,
-          };
-          return;
-        }
+    // Select tool: check rotation knob first (for single part or selected assembly)
+    if (selectionBounds && selectedParts.length > 0 && activeTool === 'select') {
+      const handle = getSelectionRotateHandleScreen();
+      if (handle && Math.hypot(sx - handle.x, sy - handle.y) <= (isTouch ? 24 : 11)) {
+        clearLongPress();
+        const startAng =
+          (Math.atan2(mm.y - selectionBounds.center.y, mm.x - selectionBounds.center.x) * 180) /
+          Math.PI;
+        dragRef.current = {
+          kind: 'rotate',
+          centerMm: selectionBounds.center,
+          startAngleDeg: startAng,
+          snapshots: selectedParts.map((p) => ({
+            id: p.id,
+            origX: p.transform.x,
+            origY: p.transform.y,
+            origRotDeg: p.transform.rotationDeg,
+          })),
+          historyRecorded: false,
+        };
+        return;
       }
     }
 
-    // Hit-test parts in reverse order (topmost)
-    let hitPart: PartContour | null = null;
-    for (let i = sortedParts.length - 1; i >= 0; i--) {
-      const part = sortedParts[i];
-      if (isPointInPolygon(mm, partGeometry.get(part)!.points)) {
-        hitPart = part;
-        break;
-      }
-    }
+    const hitPart = panHitPart ?? hitTestTopPart(mm);
 
     if (hitPart) {
-      onSelectPart(hitPart.id);
-      onBeginDragHistory();
+      const isCtrlOrCmd = e.ctrlKey || e.metaKey;
+      const isMulti = multiSelectMode || isCtrlOrCmd;
+      const targetIds = getTargetSelectionIds(parts, hitPart.id);
+      const wasSelected = selectedSet.has(hitPart.id);
+
+      if (isMulti) {
+        if (!wasSelected) {
+          onToggleSelectPart(hitPart.id);
+          // Part just added to selection -> allow dragging the newly expanded selection if moved
+          const nextParts = parts.filter(
+            (p) => selectedSet.has(p.id) || targetIds.includes(p.id),
+          );
+          dragRef.current = {
+            kind: 'move',
+            anchorId: hitPart.id,
+            startMm: mm,
+            startScreenX: sx,
+            startScreenY: sy,
+            hasMoved: false,
+            snapshots: nextParts.map((p) => ({
+              id: p.id,
+              origX: p.transform.x,
+              origY: p.transform.y,
+            })),
+            historyRecorded: false,
+          };
+        } else {
+          // Already selected: dragging moves all selected parts; stationary click toggles it off
+          dragRef.current = {
+            kind: 'move',
+            anchorId: hitPart.id,
+            startMm: mm,
+            startScreenX: sx,
+            startScreenY: sy,
+            hasMoved: false,
+            toggleOnClickPartId: hitPart.id,
+            snapshots: selectedParts.map((p) => ({
+              id: p.id,
+              origX: p.transform.x,
+              origY: p.transform.y,
+            })),
+            historyRecorded: false,
+          };
+        }
+        return;
+      }
+
+      // Standard click/press on part in Move tool:
+      // If part is already in a multi-selection/group, drag the whole group; otherwise select it/its group.
+      const prevIds = [...selectedPartIds];
+      let movingParts: PartContour[];
+      if (wasSelected && selectedParts.length > 0) {
+        movingParts = selectedParts;
+      } else {
+        onSelectPart(hitPart.id);
+        const targetSet = new Set(targetIds);
+        movingParts = parts.filter((p) => targetSet.has(p.id));
+      }
+
+      // Arm long-press so touch/stylus users can also hold a part to enter Multi-select mode
+      clearLongPress();
+      longPressStateRef.current = {
+        pointerId: e.pointerId,
+        startScreenX: sx,
+        startScreenY: sy,
+        partId: hitPart.id,
+        prevSelectedIds: prevIds,
+        triggered: false,
+      };
+      longPressTimerRef.current = window.setTimeout(() => {
+        const lp = longPressStateRef.current;
+        if (!lp || lp.pointerId !== e.pointerId) return;
+        lp.triggered = true;
+        if (dragRef.current.kind === 'move' && dragRef.current.historyRecorded) {
+          const restore: Record<string, Partial<PartContour['transform']>> = {};
+          for (const s of dragRef.current.snapshots) restore[s.id] = { x: s.origX, y: s.origY };
+          onBatchUpdatePartTransforms(restore);
+        }
+        dragRef.current = { kind: 'none' };
+        onSetMultiSelectMode(true);
+        const merged = Array.from(
+          new Set([...lp.prevSelectedIds, ...getTargetSelectionIds(parts, lp.partId)]),
+        );
+        onSelectPartIds(merged);
+        setLongPressPulse({ x: sx, y: sy });
+        window.setTimeout(() => setLongPressPulse(null), 260);
+      }, 420);
+
       dragRef.current = {
         kind: 'move',
-        partId: hitPart.id,
+        anchorId: hitPart.id,
         startMm: mm,
-        origX: hitPart.transform.x,
-        origY: hitPart.transform.y,
+        startScreenX: sx,
+        startScreenY: sy,
+        hasMoved: false,
+        snapshots: movingParts.map((p) => ({
+          id: p.id,
+          origX: p.transform.x,
+          origY: p.transform.y,
+        })),
+        historyRecorded: false,
       };
+    } else if (multiSelectMode || e.shiftKey) {
+      // Empty canvas drag when Multi-select is active (or Shift held) -> Marquee selection box
+      clearLongPress();
+      dragRef.current = {
+        kind: 'marquee',
+        startMm: mm,
+        additive: multiSelectMode || e.ctrlKey || e.metaKey,
+        baseIds: [...selectedPartIds],
+      };
+      setMarqueeBox({
+        startMm: mm,
+        currentMm: mm,
+        additive: multiSelectMode || e.ctrlKey || e.metaKey,
+        baseIds: [...selectedPartIds],
+      });
     } else {
+      // Empty canvas drag when Multi-select is off -> clear selection only if tapped without panning, and pan
+      clearLongPress();
       onSelectPart(null);
       dragRef.current = {
         kind: 'pan',
@@ -1299,6 +1613,13 @@ export function DraftingCanvas({
 
     if (activePointersRef.current.has(e.pointerId)) {
       activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+    }
+
+    const lp = longPressStateRef.current;
+    if (lp && lp.pointerId === e.pointerId && !lp.triggered) {
+      if (Math.hypot(sx - lp.startScreenX, sy - lp.startScreenY) > 6) {
+        clearLongPress();
+      }
     }
 
     const d = dragRef.current;
@@ -1339,31 +1660,91 @@ export function DraftingCanvas({
         panX: d.startPanX + (sx - d.startX),
         panY: d.startPanY + (sy - d.startY),
       }));
+    } else if (d.kind === 'marquee') {
+      setMarqueeBox({
+        startMm: d.startMm,
+        currentMm: mm,
+        additive: d.additive,
+        baseIds: d.baseIds,
+      });
     } else if (d.kind === 'move') {
-      let nx = d.origX + (mm.x - d.startMm.x);
-      let ny = d.origY + (mm.y - d.startMm.y);
-      if (settings.snapEnabled && settings.gridSnapMm > 0) {
-        nx = Math.round(nx / settings.gridSnapMm) * settings.gridSnapMm;
-        ny = Math.round(ny / settings.gridSnapMm) * settings.gridSnapMm;
+      if (!d.hasMoved && Math.hypot(sx - d.startScreenX, sy - d.startScreenY) > 4) {
+        d.hasMoved = true;
       }
-      onUpdatePartTransform(d.partId, { x: nx, y: ny });
+      if (!d.hasMoved && d.toggleOnClickPartId) {
+        return;
+      }
+      const anchorSnap = d.snapshots.find((s) => s.id === d.anchorId) ?? d.snapshots[0];
+      if (!anchorSnap) return;
+      let deltaX = mm.x - d.startMm.x;
+      let deltaY = mm.y - d.startMm.y;
+      if (settings.snapEnabled && settings.gridSnapMm > 0) {
+        const snappedX = Math.round((anchorSnap.origX + deltaX) / settings.gridSnapMm) * settings.gridSnapMm;
+        const snappedY = Math.round((anchorSnap.origY + deltaY) / settings.gridSnapMm) * settings.gridSnapMm;
+        deltaX = snappedX - anchorSnap.origX;
+        deltaY = snappedY - anchorSnap.origY;
+      }
+      if (!d.historyRecorded && (Math.abs(deltaX) > 0.05 || Math.abs(deltaY) > 0.05)) {
+        onBeginDragHistory();
+        d.historyRecorded = true;
+      }
+      if (d.historyRecorded) {
+        const updates: Record<string, Partial<PartContour['transform']>> = {};
+        for (const s of d.snapshots) {
+          updates[s.id] = { x: s.origX + deltaX, y: s.origY + deltaY };
+        }
+        onBatchUpdatePartTransforms(updates);
+      }
     } else if (d.kind === 'rotate') {
       const curAng = (Math.atan2(mm.y - d.centerMm.y, mm.x - d.centerMm.x) * 180) / Math.PI;
-      let nextRot = d.origRotDeg + (curAng - d.startAngleDeg);
+      let deltaDeg = curAng - d.startAngleDeg;
       if (e.shiftKey) {
-        nextRot = Math.round(nextRot / 15) * 15;
+        deltaDeg = Math.round(deltaDeg / 15) * 15;
       } else if (settings.snapEnabled) {
-        nextRot = Math.round(nextRot / 5) * 5;
+        deltaDeg = Math.round(deltaDeg / 5) * 5;
       }
-      onUpdatePartTransform(d.partId, { rotationDeg: normalizeAngleDeg(nextRot) });
+      if (!d.historyRecorded && Math.abs(deltaDeg) > 0.05) {
+        onBeginDragHistory();
+        d.historyRecorded = true;
+      }
+      if (d.historyRecorded) {
+        const rad = (deltaDeg * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const updates: Record<string, Partial<PartContour['transform']>> = {};
+        for (const s of d.snapshots) {
+          const vx = s.origX - d.centerMm.x;
+          const vy = s.origY - d.centerMm.y;
+          updates[s.id] = {
+            x: d.centerMm.x + vx * cos - vy * sin,
+            y: d.centerMm.y + vx * sin + vy * cos,
+            rotationDeg: normalizeAngleDeg(s.origRotDeg + deltaDeg),
+          };
+        }
+        onBatchUpdatePartTransforms(updates);
+      }
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    clearLongPress();
     activePointersRef.current.delete(e.pointerId);
-    if (dragRef.current.kind === 'pinch' || activePointersRef.current.size === 0) {
+
+    if (dragRef.current.kind === 'move') {
+      if (!dragRef.current.hasMoved && dragRef.current.toggleOnClickPartId) {
+        onToggleSelectPart(dragRef.current.toggleOnClickPartId);
+      }
+      dragRef.current = { kind: 'none' };
+    } else if (dragRef.current.kind === 'marquee') {
+      if (marqueePreviewSet) {
+        onSelectPartIds(Array.from(marqueePreviewSet));
+      }
+      setMarqueeBox(null);
+      dragRef.current = { kind: 'none' };
+    } else if (dragRef.current.kind === 'pinch' || activePointersRef.current.size === 0) {
       dragRef.current = { kind: 'none' };
     }
+
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -1429,7 +1810,7 @@ export function DraftingCanvas({
   const cursorClass =
     spacePressed || activeTool === 'pan'
       ? 'cursor-grab active:cursor-grabbing'
-      : activeTool === 'corner' || activeTool === 'route'
+      : activeTool === 'corner' || activeTool === 'route' || (activeTool === 'select' && multiSelectMode)
         ? 'cursor-crosshair'
         : 'cursor-default';
 
@@ -1518,7 +1899,7 @@ export function DraftingCanvas({
           <div className="text-center px-5 py-4 bg-white/95 border border-slate-200 rounded-md shadow-xs max-w-xs">
             <p className="text-sm font-semibold text-slate-800">Plotter Bed Empty</p>
             <p className="text-xs text-slate-500 mt-1">
-              Choose Import in the toolbar to add an SVG or DXF, or open Samples to explore an example.
+              Choose Add file in the toolbar to add an SVG or DXF, or open Samples to explore an example.
             </p>
           </div>
         </div>

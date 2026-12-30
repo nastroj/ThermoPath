@@ -3,10 +3,14 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  CheckSquare,
   ChevronDown,
+  Copy,
   Crosshair,
   Download,
   File as FileIcon,
+  FilePlus2,
+  Group,
   Hand,
   HelpCircle,
   Layers,
@@ -20,12 +24,14 @@ import {
   Redo2,
   RotateCw,
   Route,
+  SlidersHorizontal,
   Trash2,
   Undo2,
+  Ungroup,
   Unlock,
-  Upload,
   X,
 } from 'lucide-react';
+import { getCommonGroupInfo } from '../core/assembly';
 import type {
   AppView,
   CanvasTool,
@@ -46,7 +52,8 @@ interface TopBarProps {
   onToggleSnap: () => void;
   onToggleLayer: (key: keyof LayerVisibility) => void;
   parts: PartContour[];
-  selectedPartId: string | null;
+  selectedPartIds: string[];
+  multiSelectMode: boolean;
   toolpath: ComputedToolpath;
   routeEdit: CustomTravelRouteEdit | null;
   canUndo: boolean;
@@ -56,7 +63,16 @@ interface TopBarProps {
   onImportFiles: (files: FileList | File[]) => void;
   onUndo: () => void;
   onRedo: () => void;
-  onSelectPart: (partId: string) => void;
+  onSelectPart: (partId: string | null) => void;
+  onToggleSelectPart: (partId: string) => void;
+  onSelectAllParts: () => void;
+  onToggleMultiSelectMode: () => void;
+  onSetMultiSelectMode: (active: boolean) => void;
+  onGroupSelected: () => void;
+  onUngroupSelected: () => void;
+  onLockSelected: (locked: boolean) => void;
+  onDuplicateSelected: () => void;
+  onDeleteSelected: () => void;
   onMoveOrder: (partId: string, dir: -1 | 1) => void;
   onEditTravelRoute: (fromPartId: string, toPartId: string) => void;
   onToggleLock: (partId: string) => void;
@@ -67,6 +83,8 @@ interface TopBarProps {
   onToggleRotatePortrait?: () => void;
   isSidebarOpen: boolean;
   onToggleSidebar: () => void;
+  propertiesOpen?: boolean;
+  onOpenProperties: (partId?: string) => void;
   inspectorButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
@@ -85,10 +103,14 @@ const SHORTCUTS: { keys: string; desc: string }[] = [
   { keys: 'C', desc: 'Pick entry corner tool' },
   { keys: 'H / Space', desc: 'Pan canvas' },
   { keys: 'F', desc: 'Fit bed to viewport' },
+  { keys: 'Ctrl / ⌘ + Click', desc: 'Toggle part in selection' },
+  { keys: 'Shift + Drag', desc: 'Marquee box select' },
+  { keys: 'Ctrl / ⌘ + G', desc: 'Group selected parts' },
+  { keys: 'Ctrl / ⌘ + Shift + G', desc: 'Ungroup selection' },
   { keys: 'Arrow keys', desc: 'Nudge selected part (Shift: 10×)' },
   { keys: 'Ctrl / ⌘ + Z', desc: 'Undo' },
   { keys: 'Ctrl / ⌘ + Shift + Z', desc: 'Redo' },
-  { keys: 'Esc', desc: 'Close dialog or popover' },
+  { keys: 'Esc', desc: 'Clear selection or close dialog' },
 ];
 
 const ROW_BTN_BASE =
@@ -109,7 +131,8 @@ export function TopBar({
   onToggleSnap,
   onToggleLayer,
   parts,
-  selectedPartId,
+  selectedPartIds,
+  multiSelectMode,
   toolpath,
   routeEdit,
   canUndo,
@@ -120,6 +143,15 @@ export function TopBar({
   onUndo,
   onRedo,
   onSelectPart,
+  onToggleSelectPart,
+  onSelectAllParts,
+  onToggleMultiSelectMode,
+  onSetMultiSelectMode,
+  onGroupSelected,
+  onUngroupSelected,
+  onLockSelected,
+  onDuplicateSelected,
+  onDeleteSelected,
   onMoveOrder,
   onEditTravelRoute,
   onToggleLock,
@@ -130,15 +162,19 @@ export function TopBar({
   onToggleRotatePortrait,
   isSidebarOpen,
   onToggleSidebar,
+  propertiesOpen = false,
+  onOpenProperties,
   inspectorButtonRef,
 }: TopBarProps) {
   const [sequenceOpen, setSequenceOpen] = useState(false);
+  const [selectionOpen, setSelectionOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [confirmingNewFile, setConfirmingNewFile] = useState(false);
   const [popoverTopPx, setPopoverTopPx] = useState(96);
   const headerRef = useRef<HTMLElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const selectionPopoverRef = useRef<HTMLDivElement>(null);
   const layersPopoverRef = useRef<HTMLDivElement>(null);
   const shortcutsPopoverRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -163,11 +199,14 @@ export function TopBar({
   }, [activeView]);
 
   useEffect(() => {
-    if (!sequenceOpen && !layersOpen && !shortcutsOpen) return;
+    if (!sequenceOpen && !selectionOpen && !layersOpen && !shortcutsOpen) return;
     const handlePointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (sequenceOpen && popoverRef.current && !popoverRef.current.contains(target)) {
         setSequenceOpen(false);
+      }
+      if (selectionOpen && selectionPopoverRef.current && !selectionPopoverRef.current.contains(target)) {
+        setSelectionOpen(false);
       }
       if (layersOpen && layersPopoverRef.current && !layersPopoverRef.current.contains(target)) {
         setLayersOpen(false);
@@ -183,6 +222,7 @@ export function TopBar({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSequenceOpen(false);
+        setSelectionOpen(false);
         setLayersOpen(false);
         setShortcutsOpen(false);
       }
@@ -193,7 +233,7 @@ export function TopBar({
       document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [sequenceOpen, layersOpen, shortcutsOpen]);
+  }, [sequenceOpen, selectionOpen, layersOpen, shortcutsOpen]);
 
   useEffect(() => {
     if (!confirmingNewFile) return;
@@ -242,9 +282,15 @@ export function TopBar({
   }, [parts.length]);
 
   const orderedParts = [...parts].sort((a, b) => a.order - b.order);
+  const selectedIdSet = new Set(selectedPartIds);
+  const selectedParts = orderedParts.filter((p) => selectedIdSet.has(p.id));
+  const commonGroup = getCommonGroupInfo(parts, selectedPartIds);
+  const allSelectedLocked =
+    selectedParts.length > 0 && selectedParts.every((p) => p.locked);
   const reportByPart = new Map(toolpath.partReports.map((r) => [r.partId, r]));
   const closeMenus = () => {
     setSequenceOpen(false);
+    setSelectionOpen(false);
     setLayersOpen(false);
     setShortcutsOpen(false);
   };
@@ -299,12 +345,12 @@ export function TopBar({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={isOptimizing}
-              title="Import SVG or DXF file"
+              title="Add SVG or DXF file"
               aria-label="Import SVG or DXF file"
               className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${BTN_IDLE}`}
             >
-              <Upload className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Import</span>
+              <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden lg:inline">Add file</span>
             </button>
             <input
               ref={fileInputRef}
@@ -479,21 +525,41 @@ export function TopBar({
                     style={{ top: typeof window !== 'undefined' && window.innerWidth < 640 ? popoverTopPx : undefined }}
                     className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto sm:top-full sm:mt-1.5 sm:w-[396px] max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col max-h-[min(70vh,460px)]"
                   >
-                    <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-200 shrink-0">
-                      <div className="flex items-center gap-2">
+                    <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-200 shrink-0">
+                      <div className="flex items-center gap-2 min-w-0">
                         <span className="text-xs font-semibold text-slate-900">Cut Sequence</span>
                         <span className="font-mono text-[11px] tabular-nums text-slate-500">
                           ({parts.length})
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setSequenceOpen(false)}
-                        aria-label="Close parts list"
-                        className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 -mr-1 text-slate-500 hover:text-slate-900 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {orderedParts.length > 1 && selectedPartIds.length < orderedParts.length && (
+                          <button
+                            type="button"
+                            onClick={onSelectAllParts}
+                            className="text-[11px] font-medium text-blue-700 hover:underline whitespace-nowrap"
+                          >
+                            Select all
+                          </button>
+                        )}
+                        {selectedPartIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectPart(null)}
+                            className="text-[11px] text-slate-500 hover:text-slate-900 whitespace-nowrap"
+                          >
+                            Clear
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSequenceOpen(false)}
+                          aria-label="Close parts list"
+                          className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 -mr-1 text-slate-500 hover:text-slate-900 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
 
                     {orderedParts.length === 0 ? (
@@ -503,7 +569,7 @@ export function TopBar({
                     ) : (
                       <ul className="overflow-y-auto cad-scroll divide-y divide-slate-200/80">
                         {orderedParts.map((part, idx) => {
-                          const isSelected = part.id === selectedPartId;
+                          const isSelected = selectedIdSet.has(part.id);
                           const nextPart = orderedParts[idx + 1];
                           const routeToNext = nextPart ? part.customTravelRoutes?.[nextPart.id] : undefined;
                           const isEditingRoute =
@@ -529,9 +595,22 @@ export function TopBar({
                                 isSelected ? 'bg-blue-50/90' : 'hover:bg-slate-50'
                               }`}
                             >
+                              <label className="min-h-[36px] min-w-[32px] sm:min-h-[28px] sm:min-w-[24px] inline-flex items-center justify-center shrink-0 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  onChange={() => onToggleSelectPart(part.id)}
+                                  aria-label={`Select ${part.name}`}
+                                  className="accent-blue-700 rounded border-slate-300"
+                                />
+                              </label>
                               <button
                                 type="button"
-                                onClick={() => {
+                                onClick={(e) => {
+                                  if (e.ctrlKey || e.metaKey || multiSelectMode) {
+                                    onToggleSelectPart(part.id);
+                                    return;
+                                  }
                                   onSelectPart(part.id);
                                   if (typeof window !== 'undefined' && window.innerWidth < 640) {
                                     setSequenceOpen(false);
@@ -547,10 +626,16 @@ export function TopBar({
                                   <span className="block text-xs text-slate-800 truncate leading-tight">
                                     {part.name}
                                   </span>
-                                  <span className="block text-[10px] text-slate-500 leading-tight tabular-nums">
+                                  <span className="block text-[10px] text-slate-500 leading-tight tabular-nums truncate">
                                     <span className={statusColor}>{statusText}</span>
                                     <span className="mx-1 text-slate-300" aria-hidden="true">·</span>
                                     <span className="font-mono">{part.transform.rotationDeg.toFixed(0)}°</span>
+                                    {part.groupName && (
+                                      <>
+                                        <span className="mx-1 text-slate-300" aria-hidden="true">·</span>
+                                        <span className="text-blue-700 font-medium">{part.groupName}</span>
+                                      </>
+                                    )}
                                     {part.localHoles && part.localHoles.length > 0 && (
                                       <>
                                         <span className="mx-1 text-slate-300" aria-hidden="true">·</span>
@@ -608,6 +693,18 @@ export function TopBar({
                                     <Route className="w-3.5 h-3.5" />
                                   </button>
                                 )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSequenceOpen(false);
+                                      onOpenProperties(part.id);
+                                    }}
+                                    aria-label={`Properties for ${part.name}`}
+                                    title={`Properties for ${part.name}`}
+                                    className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                                  >
+                                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  </button>
                                 <button
                                   type="button"
                                   onClick={() => onToggleLock(part.id)}
@@ -657,6 +754,184 @@ export function TopBar({
                 <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden lg:inline">Move</span>
               </button>
+
+              <div ref={selectionPopoverRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSequenceOpen(false);
+                    setLayersOpen(false);
+                    setShortcutsOpen(false);
+                    const nextOpen = !selectionOpen;
+                    setSelectionOpen(nextOpen);
+                    if (nextOpen && !multiSelectMode) {
+                      if (activeTool !== 'select') onChangeTool('select');
+                      onSetMultiSelectMode(true);
+                    } else if (!nextOpen && multiSelectMode && selectedParts.length <= 1) {
+                      onSetMultiSelectMode(false);
+                    }
+                  }}
+                  title="Selection and grouping actions"
+                  aria-label="Multi-select parts"
+                  aria-pressed={multiSelectMode}
+                  aria-expanded={selectionOpen}
+                  className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                    multiSelectMode || selectionOpen ? BTN_ACTIVE : BTN_IDLE
+                  }`}
+                >
+                  <CheckSquare className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden lg:inline">Multi</span>
+                  {selectedParts.length > 0 && (
+                    <span className="hidden lg:inline font-mono tabular-nums text-[11px] opacity-80">
+                      ({selectedParts.length})
+                    </span>
+                  )}
+                  <ChevronDown
+                    className={`hidden lg:inline w-3 h-3 text-slate-500 transition-transform ${selectionOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
+
+                {selectionOpen && (
+                  <div
+                    role="toolbar"
+                    aria-label="Selection and grouping actions"
+                    style={{ top: typeof window !== 'undefined' && window.innerWidth < 640 ? popoverTopPx : undefined }}
+                    className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto sm:top-full sm:mt-1.5 sm:w-72 max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col"
+                  >
+                    <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-200">
+                      <div className="min-w-0">
+                        <span className="text-xs font-semibold text-slate-900">Selection &amp; Grouping</span>
+                        <span className="ml-1.5 font-mono text-[11px] tabular-nums text-slate-500">
+                          {selectedParts.length} {selectedParts.length === 1 ? 'part' : 'parts'}
+                          {commonGroup.groupName ? ` · ${commonGroup.groupName}` : ''}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectionOpen(false)}
+                        aria-label="Close selection menu"
+                        className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 -mr-1 text-slate-500 hover:text-slate-900 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="p-2.5 space-y-2.5">
+                      <label className="flex items-center gap-2 px-1 py-1 text-xs text-slate-700 hover:bg-slate-50 rounded cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={multiSelectMode}
+                          onChange={onToggleMultiSelectMode}
+                          className="accent-blue-700 rounded"
+                        />
+                        <span>Multi-select mode on canvas</span>
+                      </label>
+
+                      <div className="grid grid-cols-2 gap-1.5 border-t border-slate-100 pt-2">
+                        {!commonGroup.groupId && (
+                          <button
+                            type="button"
+                            disabled={selectedParts.length < 2}
+                            onClick={onGroupSelected}
+                            title="Group selected parts (Ctrl+G)"
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[36px] sm:min-h-[30px] px-2.5 text-xs font-medium rounded border border-blue-600 bg-blue-700 text-white hover:bg-blue-800 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                          >
+                            <Group className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>Group</span>
+                          </button>
+                        )}
+                        {commonGroup.distinctGroupCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={onUngroupSelected}
+                            title="Ungroup assembly (Ctrl+Shift+G)"
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[36px] sm:min-h-[30px] px-2.5 text-xs font-medium rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                          >
+                            <Ungroup className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            <span>Ungroup</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={selectedParts.length === 0}
+                          onClick={() => onLockSelected(!allSelectedLocked)}
+                          aria-pressed={allSelectedLocked}
+                          title={allSelectedLocked ? 'Unlock selected parts' : 'Lock selected parts'}
+                          className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] sm:min-h-[30px] px-2.5 text-xs font-medium rounded border whitespace-nowrap disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                            allSelectedLocked && selectedParts.length > 0
+                              ? 'border-blue-600 bg-blue-50 text-blue-800'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {allSelectedLocked ? (
+                            <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Unlock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{allSelectedLocked && selectedParts.length > 0 ? 'Locked' : 'Lock'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={selectedParts.length === 0}
+                          onClick={onDuplicateSelected}
+                          aria-label="Duplicate selected parts"
+                          title="Duplicate selected parts"
+                          className="inline-flex items-center justify-center gap-1.5 min-h-[36px] sm:min-h-[30px] px-2.5 text-xs font-medium rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:bg-slate-100 disabled:text-slate-400 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                        >
+                          <Copy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Duplicate</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={selectedParts.length === 0}
+                          onClick={onDeleteSelected}
+                          aria-label="Delete selected parts"
+                          title="Delete selected parts"
+                          className="inline-flex items-center justify-center gap-1.5 min-h-[36px] sm:min-h-[30px] px-2.5 text-xs font-medium rounded border border-slate-200 bg-white text-slate-700 hover:text-red-700 hover:bg-red-50 hover:border-red-200 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2 px-0.5">
+                        <button
+                          type="button"
+                          disabled={orderedParts.length === 0 || selectedParts.length === orderedParts.length}
+                          onClick={onSelectAllParts}
+                          className="text-[11px] font-medium text-blue-700 hover:underline disabled:text-slate-400 disabled:no-underline whitespace-nowrap"
+                        >
+                          Select all ({orderedParts.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectionOpen(false);
+                            onOpenProperties();
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:underline whitespace-nowrap"
+                        >
+                          <SlidersHorizontal className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Properties</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={selectedParts.length === 0 && !multiSelectMode}
+                          onClick={() => {
+                            onSelectPart(null);
+                            onSetMultiSelectMode(false);
+                            setSelectionOpen(false);
+                          }}
+                          aria-label="Clear selection"
+                          className="text-[11px] text-slate-600 hover:text-slate-900 disabled:text-slate-400 whitespace-nowrap"
+                        >
+                          Clear selection
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -805,6 +1080,33 @@ export function TopBar({
                 <span>{autoRotatePortrait ? '90°' : '0°'}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => {
+                closeMenus();
+                onOpenProperties();
+              }}
+              disabled={isOptimizing}
+              aria-label="Part properties"
+              aria-pressed={propertiesOpen}
+              title={
+                selectedParts.length > 0
+                  ? `Properties (${selectedParts.length} selected)`
+                  : 'Open part & group properties'
+              }
+              className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                propertiesOpen ? BTN_ACTIVE : BTN_IDLE
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden lg:inline">Properties</span>
+              {selectedParts.length > 0 && (
+                <span className="hidden lg:inline font-mono tabular-nums text-[11px] opacity-80">
+                  ({selectedParts.length})
+                </span>
+              )}
+            </button>
 
             <button
               ref={inspectorButtonRef}

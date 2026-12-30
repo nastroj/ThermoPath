@@ -24,20 +24,20 @@ function parseDxfPairs(text: string): DxfPair[] {
   return pairs;
 }
 
-function insunitsToMm(code: number): { factor: number; label: string } {
+function insunitsToMm(code: number): { factor: number; label: string; recognizedUnit: ImportUnit | null } {
   switch (code) {
     case 1:
-      return { factor: 25.4, label: 'in ($INSUNITS=1)' };
+      return { factor: 25.4, label: 'in ($INSUNITS=1)', recognizedUnit: 'in' };
     case 2:
-      return { factor: 304.8, label: 'ft ($INSUNITS=2)' };
+      return { factor: 304.8, label: 'ft ($INSUNITS=2)', recognizedUnit: null };
     case 4:
-      return { factor: 1, label: 'mm ($INSUNITS=4)' };
+      return { factor: 1, label: 'mm ($INSUNITS=4)', recognizedUnit: 'mm' };
     case 5:
-      return { factor: 10, label: 'cm ($INSUNITS=5)' };
+      return { factor: 10, label: 'cm ($INSUNITS=5)', recognizedUnit: 'cm' };
     case 6:
-      return { factor: 1000, label: 'm ($INSUNITS=6)' };
+      return { factor: 1000, label: 'm ($INSUNITS=6)', recognizedUnit: null };
     default:
-      return { factor: 1, label: 'mm (assumed)' };
+      return { factor: 1, label: 'mm (assumed)', recognizedUnit: null };
   }
 }
 
@@ -471,5 +471,5 @@ export function parseDxfToParts(
     });
   });
 
-  return { parts, detectedUnit, warnings };
+  return { parts, detectedUnit, recognizedUnit: auto.recognizedUnit, warnings };
 }

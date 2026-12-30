@@ -149,6 +149,17 @@ async function waitForSampleLibrary() {
   assert.fail('Sample library did not load');
 }
 
+async function waitForImportModal(): Promise<HTMLElement> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const dialog = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
+    if (dialog && dialog.querySelector('#import-units-select')) return dialog;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  }
+  assert.fail('Import modal did not open');
+}
+
 describe('App simulation reset on loading samples and files', () => {
   beforeEach(() => {
     rafCallbacks.clear();
@@ -273,12 +284,14 @@ describe('App simulation reset on loading samples and files', () => {
     await act(async () => {
       fileInput.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
     });
-    // Import parsers load on demand. Wait for the resulting UI update.
-    for (let attempt = 0; attempt < 100 && getPlayPauseButton().getAttribute('aria-label') !== 'Play simulation'; attempt++) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      });
-    }
+    const importDialog = await waitForImportModal();
+    const addBtn = Array.from(importDialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Add to bed',
+    ) as HTMLButtonElement;
+    assert.ok(addBtn, 'Expected Add to bed button in import modal');
+    act(() => {
+      addBtn.click();
+    });
 
     assert.equal(getPlayPauseButton().getAttribute('aria-label'), 'Play simulation');
     assert.equal(Number(getSlider().value), 0, 'Simulation slider must reset to 0 after file import');
@@ -406,5 +419,413 @@ describe('App simulation reset on loading samples and files', () => {
     });
     assert.equal(container.querySelector('[role="dialog"]'), null);
     assert.equal((container.querySelector('button[aria-label="New file"]') as HTMLButtonElement).disabled, true);
+  });
+
+  it('automatically fits the bed to the viewport when importing a file or loading a sample', async () => {
+    act(() => {
+      root.render(<App />);
+    });
+
+    const getZoomPercentText = () => {
+      const group = container.querySelector('[role="group"][aria-label="Canvas zoom controls"]') as HTMLElement;
+      const span = group.querySelector('span');
+      assert.ok(span, 'Expected zoom percentage indicator');
+      return span.textContent?.trim();
+    };
+
+    const fitBedBtn = container.querySelector('button[aria-label="Fit bed to viewport"]') as HTMLButtonElement;
+    const zoomInBtn = container.querySelector('button[aria-label="Zoom in"]') as HTMLButtonElement;
+    act(() => {
+      fitBedBtn.click();
+    });
+    const fittedZoom = getZoomPercentText();
+
+    // Zoom in manually before importing a file
+    act(() => {
+      zoomInBtn.click();
+      zoomInBtn.click();
+    });
+    assert.notEqual(getZoomPercentText(), fittedZoom, 'Zoom in should change zoom scale');
+
+    const svgContent =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><rect x="10" y="10" width="60" height="40"/></svg>';
+    const svgFile = new domWindow.File([svgContent], 'box.svg', { type: 'image/svg+xml' });
+    const fileInput = container.querySelector('input[type="file"][accept=".svg,.dxf,image/svg+xml"]') as HTMLInputElement;
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [svgFile],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
+    });
+    const importDialog = await waitForImportModal();
+    const addBtn = Array.from(importDialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Add to bed',
+    ) as HTMLButtonElement;
+    act(() => {
+      addBtn.click();
+    });
+    assert.equal(getZoomPercentText(), fittedZoom, 'Importing a file should auto-fit the bed');
+
+    // Zoom in manually, then load a sample
+    act(() => {
+      zoomInBtn.click();
+      zoomInBtn.click();
+    });
+    assert.notEqual(getZoomPercentText(), fittedZoom);
+
+    act(() => {
+      (container.querySelector('button[aria-label="Sample job library"]') as HTMLButtonElement).click();
+    });
+    await waitForSampleLibrary();
+    const loadButtons = Array.from(container.querySelectorAll('button')).filter(
+      (btn) => btn.textContent?.trim() === 'Load raw',
+    ) as HTMLButtonElement[];
+    await act(async () => {
+      loadButtons[0].click();
+    });
+    assert.equal(getZoomPercentText(), fittedZoom, 'Loading a sample should auto-fit the bed');
+  });
+
+  it('removes import UI from Options sidebar and opens import modal with auto-detected units and proportional dimensions', async () => {
+    act(() => {
+      root.render(<App />);
+    });
+
+    // 1. Options sidebar should have no import dropzone, import units, or resize-imported-file section
+    const sidebar = container.querySelector('aside[aria-label="Inspector and settings"]') as HTMLElement | null;
+    assert.ok(sidebar, 'Expected Options sidebar');
+    assert.equal(sidebar.textContent?.includes('Drop or click SVG / DXF files here'), false);
+    assert.equal(sidebar.textContent?.includes('Import units'), false);
+    assert.equal(sidebar.textContent?.includes('Resize imported file'), false);
+
+    // 2. Choose an SVG without unit metadata -> Units select defaults to "auto"
+    const unitlessSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="25"/></svg>';
+    const fileInput = container.querySelector('input[type="file"][accept=".svg,.dxf,image/svg+xml"]') as HTMLInputElement;
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [new domWindow.File([unitlessSvg], 'unitless.svg', { type: 'image/svg+xml' })],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
+    });
+
+    let dialog = await waitForImportModal();
+    let unitSelect = dialog.querySelector('#import-units-select') as HTMLSelectElement;
+    assert.equal(unitSelect.value, 'auto');
+
+    // Switch units to mm -> dimensions update to 50.00 x 25.00 mm
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(domWindow.HTMLSelectElement.prototype, 'value')?.set;
+      setter?.call(unitSelect, 'mm');
+      unitSelect.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    const getModalInputs = (dlg: HTMLElement) => {
+      const labels = Array.from(dlg.querySelectorAll('label'));
+      const widthInput = labels.find((l) => l.textContent?.includes('Width (mm)'))?.querySelector('input') as HTMLInputElement;
+      const heightInput = labels.find((l) => l.textContent?.includes('Height (mm)'))?.querySelector('input') as HTMLInputElement;
+      const keepCheckbox = labels.find((l) => l.textContent?.includes('Keep proportions'))?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      return { widthInput, heightInput, keepCheckbox };
+    };
+
+    const { widthInput: w1, heightInput: h1 } = getModalInputs(dialog);
+    assert.equal(w1.value, '50.00');
+    assert.equal(h1.value, '25.00');
+
+    // Cancel without adding
+    act(() => {
+      (Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Cancel') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+    assert.equal((container.querySelector('button[aria-label="New file"]') as HTMLButtonElement).disabled, true);
+
+    // 3. Choose an SVG with explicit mm units -> Units select auto-selects "mm", Keep proportions is checked by default
+    const mmSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><rect x="10" y="10" width="60" height="40"/></svg>';
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [new domWindow.File([mmSvg], 'part_mm.svg', { type: 'image/svg+xml' })],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
+    });
+
+    dialog = await waitForImportModal();
+    unitSelect = dialog.querySelector('#import-units-select') as HTMLSelectElement;
+    assert.equal(unitSelect.value, 'mm');
+
+    const { widthInput, heightInput, keepCheckbox } = getModalInputs(dialog);
+    assert.equal(widthInput.value, '60.00');
+    assert.equal(heightInput.value, '40.00');
+    assert.equal(keepCheckbox.checked, true);
+
+    // Edit Width -> Height updates proportionally (120 -> 80)
+    const setText = (el: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(domWindow.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(el, val);
+      el.dispatchEvent(new domWindow.Event('input', { bubbles: true }) as unknown as Event);
+      el.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
+    };
+    act(() => setText(widthInput, '120'));
+    assert.equal(heightInput.value, '80.00');
+
+    // Uncheck Keep proportions and edit Height independently -> Width remains 120
+    act(() => {
+      keepCheckbox.click();
+    });
+    assert.equal(keepCheckbox.checked, false);
+    act(() => setText(heightInput, '50'));
+    assert.equal(widthInput.value, '120');
+    assert.equal(heightInput.value, '50');
+
+    // Confirm -> part is added to the bed with target dimensions 120 x 50 mm
+    act(() => {
+      (Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Add to bed') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+    assert.equal((container.querySelector('button[aria-label="New file"]') as HTMLButtonElement).disabled, false);
+
+    // Options sidebar should NOT contain part-specific controls (e.g. Width/Height or Part size)
+    assert.equal(sidebar.textContent?.includes('Part size (mm)'), false);
+
+    // Open Properties modal from Cut Sequence list row button and verify resized 120 x 50 mm dimensions
+    const seqBtnForImported = container.querySelector('button[aria-label^="Cut Sequence"]') as HTMLButtonElement;
+    act(() => {
+      seqBtnForImported.click();
+    });
+    const rowPropsBtn = container.querySelector('button[aria-label^="Properties for "]') as HTMLButtonElement;
+    assert.ok(rowPropsBtn, 'Expected Properties icon button on Cut Sequence row');
+    act(() => {
+      rowPropsBtn.click();
+    });
+
+    const propsModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
+    assert.ok(propsModal, 'Expected Properties modal to open from Cut Sequence');
+    const modalLabels = Array.from(propsModal.querySelectorAll('label'));
+    const partWidthInput = modalLabels.find((l) => l.textContent?.trim() === 'Width')?.querySelector('input') as HTMLInputElement;
+    const partHeightInput = modalLabels.find((l) => l.textContent?.trim() === 'Height')?.querySelector('input') as HTMLInputElement;
+    assert.equal(partWidthInput.value, '120.00');
+    assert.equal(partHeightInput.value, '50.00');
+
+    act(() => {
+      (propsModal.querySelector('button[aria-label="Close properties"]') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+
+    // 4. Choose a DXF with $INSUNITS = 5 (cm) -> Units select auto-selects "cm" and dimensions convert to mm
+    const dxfCm = [
+      '0', 'SECTION',
+      '2', 'HEADER',
+      '9', '$INSUNITS',
+      '70', '5',
+      '0', 'ENDSEC',
+      '0', 'SECTION',
+      '2', 'ENTITIES',
+      '0', 'LWPOLYLINE',
+      '90', '4',
+      '70', '1',
+      '10', '0', '20', '0',
+      '10', '8', '20', '0',
+      '10', '8', '20', '3',
+      '10', '0', '20', '3',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+    ].join('\n');
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [new domWindow.File([dxfCm], 'cm_box.dxf', { type: 'application/dxf' })],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
+    });
+    const dxfDialog = await waitForImportModal();
+    const dxfUnitSelect = dxfDialog.querySelector('#import-units-select') as HTMLSelectElement;
+    assert.equal(dxfUnitSelect.value, 'cm');
+    const { widthInput: dxfW, heightInput: dxfH } = getModalInputs(dxfDialog);
+    assert.equal(dxfW.value, '80.00');
+    assert.equal(dxfH.value, '30.00');
+    act(() => {
+      (Array.from(dxfDialog.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Cancel') as HTMLButtonElement).click();
+    });
+  });
+
+  it('supports multi-selecting parts, grouping into an assembly, rotating/resizing together, locking, ungrouping, and undo', async () => {
+    act(() => {
+      root.render(<App />);
+    });
+
+    // Import an SVG containing two separate rectangles so we have 2 parts on the bed
+    const twoPartSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="100mm" viewBox="0 0 200 100"><rect x="10" y="20" width="40" height="30"/><rect x="80" y="20" width="40" height="30"/></svg>';
+    const fileInput = container.querySelector('input[type="file"][accept=".svg,.dxf,image/svg+xml"]') as HTMLInputElement;
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      value: [new domWindow.File([twoPartSvg], 'two_parts.svg', { type: 'image/svg+xml' })],
+    });
+    await act(async () => {
+      fileInput.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
+    });
+
+    const dialog = await waitForImportModal();
+    act(() => {
+      (Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Add to bed') as HTMLButtonElement).click();
+    });
+
+    // Canvas must NOT render a "Multi-select" button or floating "Selection and grouping actions" toolbar
+    const mainArea = container.querySelector('main') as HTMLElement;
+    assert.ok(mainArea);
+    assert.equal(
+      mainArea.querySelector('[aria-label="Selection and grouping actions"]'),
+      null,
+      'Canvas must not render floating Selection and grouping actions toolbar',
+    );
+    assert.equal(
+      Array.from(mainArea.querySelectorAll('button')).some((b) => b.textContent?.includes('Multi-select')),
+      false,
+      'Canvas area must not display a Multi-select button',
+    );
+
+    // Multi-select button in toolbar starts off (aria-pressed="false")
+    const multiBtn = container.querySelector('button[aria-label="Multi-select parts"]') as HTMLButtonElement;
+    assert.ok(multiBtn, 'Expected Multi-select toolbar button');
+    assert.equal(multiBtn.getAttribute('aria-pressed'), 'false');
+
+    // Open Cut Sequence popover and check both parts via row checkboxes WITHOUT clicking Multi first
+    const seqBtn = container.querySelector('button[aria-label^="Cut Sequence"]') as HTMLButtonElement;
+    assert.ok(seqBtn);
+    act(() => {
+      seqBtn.click();
+    });
+    const seqPopover = seqBtn.parentElement as HTMLElement;
+    const rowCheckboxes = Array.from(seqPopover.querySelectorAll('ul input[type="checkbox"]')) as HTMLInputElement[];
+    assert.equal(rowCheckboxes.length, 2, 'Expected 2 checkboxes in Cut Sequence');
+    for (const cb of rowCheckboxes) {
+      if (!cb.checked) {
+        act(() => {
+          cb.click();
+        });
+      }
+    }
+    assert.equal(rowCheckboxes.every((cb) => cb.checked), true);
+    assert.equal(
+      multiBtn.getAttribute('aria-pressed'),
+      'true',
+      'Multi-select should auto-activate as soon as more than one part is selected',
+    );
+
+    // Clicking the active Multi button opens "Selection and grouping actions" popover inside header under Multi
+    act(() => {
+      multiBtn.click();
+    });
+    const selectionPopover = multiBtn.parentElement?.querySelector(
+      '[aria-label="Selection and grouping actions"]',
+    ) as HTMLElement | null;
+    assert.ok(selectionPopover, 'Expected Selection and grouping actions popover under Multi button');
+    assert.equal(mainArea.querySelector('[aria-label="Selection and grouping actions"]'), null);
+    // Close it again so sidebar interactions stay clean
+    act(() => {
+      multiBtn.click();
+    });
+
+    // Options sidebar must NOT render multi-part / assembly controls anymore
+    const sidebar = container.querySelector('aside[aria-label="Inspector and settings"]') as HTMLElement;
+    assert.equal(sidebar.textContent?.includes('Multi-part selection'), false);
+    assert.equal(sidebar.textContent?.includes('Assembly size (mm)'), false);
+
+    // Open Properties modal from main toolbar button
+    const propsToolbarBtn = container.querySelector('button[aria-label="Part properties"]') as HTMLButtonElement;
+    assert.ok(propsToolbarBtn, 'Expected Part properties toolbar button');
+    act(() => {
+      propsToolbarBtn.click();
+    });
+
+    const propsModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    assert.ok(propsModal, 'Expected Properties modal to open from toolbar');
+    assert.ok(propsModal.textContent?.includes('2 parts'));
+
+    const groupBtn = Array.from(propsModal.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Group') as HTMLButtonElement;
+    assert.ok(groupBtn, 'Expected Group button in Properties modal');
+
+    act(() => {
+      groupBtn.click();
+    });
+    assert.ok(propsModal.textContent?.includes('Group 1'), 'Expected assembly to be labeled Group 1');
+    assert.ok(propsModal.textContent?.includes('Grouped assembly'));
+
+    // Read assembly dimensions (initial bounds: [x:10..120 -> 110 wide, y:20..50 -> 30 tall])
+    const getModalInput = (labelText: string): HTMLInputElement => {
+      const label = Array.from(propsModal.querySelectorAll('label')).find((l) => l.textContent?.trim() === labelText);
+      assert.ok(label, `Expected label "${labelText}" in Properties modal`);
+      return label.querySelector('input') as HTMLInputElement;
+    };
+
+    const asmWidthBefore = Number(getModalInput('Width').value);
+    const asmHeightBefore = Number(getModalInput('Height').value);
+    assert.ok(Math.abs(asmWidthBefore - 110) < 0.2, `Expected width ~110, got ${asmWidthBefore}`);
+    assert.ok(Math.abs(asmHeightBefore - 30) < 0.2, `Expected height ~30, got ${asmHeightBefore}`);
+
+    // Rotate assembly 90° CCW -> width and height swap
+    const rotateCcwBtn = propsModal.querySelector('button[aria-label="Rotate assembly 90° counter-clockwise"]') as HTMLButtonElement;
+    assert.ok(rotateCcwBtn);
+    act(() => {
+      rotateCcwBtn.click();
+    });
+    const asmWidthAfterRot = Number(getModalInput('Width').value);
+    const asmHeightAfterRot = Number(getModalInput('Height').value);
+    assert.ok(Math.abs(asmWidthAfterRot - 30) < 0.2, `Expected swapped width ~30, got ${asmWidthAfterRot}`);
+    assert.ok(Math.abs(asmHeightAfterRot - 110) < 0.2, `Expected swapped height ~110, got ${asmHeightAfterRot}`);
+
+    // Resize assembly proportionally to 2x (width = 60 -> height = 220)
+    const setText = (el: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(domWindow.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(el, val);
+      el.dispatchEvent(new domWindow.Event('input', { bubbles: true }) as unknown as Event);
+      el.dispatchEvent(new domWindow.Event('change', { bubbles: true }) as unknown as Event);
+    };
+    const widthInput = getModalInput('Width');
+    act(() => setText(widthInput, '60'));
+    assert.equal(getModalInput('Height').value, '220.00');
+    const resizeBtn = Array.from(propsModal.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Resize assembly') as HTMLButtonElement;
+    act(() => {
+      resizeBtn.click();
+    });
+    assert.ok(Math.abs(Number(getModalInput('Width').value) - 60) < 0.2);
+    assert.ok(Math.abs(Number(getModalInput('Height').value) - 220) < 0.2);
+
+    // Lock assembly and verify Locked state
+    const lockBtn = Array.from(propsModal.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Lock') as HTMLButtonElement;
+    assert.ok(lockBtn);
+    act(() => {
+      lockBtn.click();
+    });
+    assert.equal(lockBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(lockBtn.textContent?.trim(), 'Locked');
+
+    // Ungroup assembly -> Group button returns, then Undo restores Group 1
+    const ungroupBtn = Array.from(propsModal.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Ungroup') as HTMLButtonElement;
+    assert.ok(ungroupBtn);
+    act(() => {
+      ungroupBtn.click();
+    });
+    assert.ok(propsModal.textContent?.includes('Ungrouped'));
+
+    // Close modal so Undo toolbar button is clicked cleanly outside backdrop
+    act(() => {
+      (propsModal.querySelector('button[aria-label="Close properties"]') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+
+    const undoBtn = container.querySelector('button[aria-label="Undo"]') as HTMLButtonElement;
+    act(() => {
+      undoBtn.click();
+    });
+    act(() => {
+      propsToolbarBtn.click();
+    });
+    const reopenedModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    assert.ok(reopenedModal.textContent?.includes('Group 1'), 'Expected Undo to restore Group 1');
   });
 });

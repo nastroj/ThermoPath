@@ -39,6 +39,7 @@ const { act, useState } = React;
 const { createRoot } = await import('react-dom/client');
 const { NumericInput } = await import('./NumericInput');
 const { InspectorPanel } = await import('./InspectorPanel');
+const { PropertiesModal } = await import('./PropertiesModal');
 const { DEFAULT_MACHINE_SETTINGS } = await import('../types/cad');
 const { computeToolpath, validateLayoutAndToolpath } = await import('../core/optimizer');
 const { detectCorners } = await import('../core/geometry');
@@ -222,41 +223,21 @@ describe('NumericInput and InspectorPanel input handling', () => {
     assert.equal(input.value, '-14.3');
   });
 
-  it('preserves input focus in mobile drawer across parent re-renders, unmemoized onClose, and window resize', () => {
-    const historyCalls: boolean[] = [];
-
+  it('preserves input focus in mobile Options drawer across parent re-renders, unmemoized onClose, and window resize', () => {
     function InspectorHarness() {
       const [settings, setSettings] = useState<MachineSettings>(DEFAULT_MACHINE_SETTINGS);
-      const [parts, setParts] = useState<PartContour[]>(() => [makeSamplePart()]);
+      const [parts] = useState<PartContour[]>(() => [makeSamplePart()]);
       const toolpath = computeToolpath(parts, settings);
       const validation = validateLayoutAndToolpath(parts, toolpath, settings);
 
       return (
         <InspectorPanel
           parts={parts}
-          selectedPartId="part_1"
           settings={settings}
           toolpath={toolpath}
           validation={validation}
           lastSummary={null}
-          importUnit="auto"
-          importStatus={null}
-          onChangeImportUnit={() => {}}
-          onImportFiles={() => {}}
           onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
-          onUpdatePartTransform={(id, patch, recordHistory) => {
-            historyCalls.push(Boolean(recordHistory));
-            setParts((prev) =>
-              prev.map((p) => (p.id === id ? { ...p, transform: { ...p.transform, ...patch } } : p)),
-            );
-          }}
-          onResizePart={() => {}}
-          onResizeImportGroup={() => {}}
-          onResetPartTransform={() => {}}
-          onDuplicatePart={() => {}}
-          onClearPin={() => {}}
-          onSetPinnedCorner={() => {}}
-          onSetPinnedExitCorner={() => {}}
           // Deliberately pass a fresh inline callback on every render to verify stability
           onClose={() => {}}
         />
@@ -279,6 +260,13 @@ describe('NumericInput and InspectorPanel input handling', () => {
       assert.ok(input, `Expected input inside label "${labelPrefix}"`);
       return input;
     };
+
+    // Part-specific controls must not live in the remade Options sidebar
+    assert.equal(
+      Array.from(container.querySelectorAll('label')).some((l) => l.textContent?.trim() === 'X (mm)'),
+      false,
+    );
+    assert.equal(container.textContent?.includes('Part size (mm)'), false);
 
     const bedXInput = findInputByLabelText('Bed X (mm)');
     focusInput(bedXInput);
@@ -304,7 +292,69 @@ describe('NumericInput and InspectorPanel input handling', () => {
     assert.equal(bedXInput.value, '950');
     assert.equal(domWindow.document.activeElement as unknown, bedXInput);
 
-    // Edit selected part X (mm) and verify single history push + focus preserved
+    // Edit Material name preset input
+    const nameInput = container.querySelector('input[placeholder="Material name"]') as HTMLInputElement;
+    focusInput(nameInput);
+    act(() => setInputValue(nameInput, 'EPS 20'));
+    assert.equal(nameInput.value, 'EPS 20');
+    assert.equal(domWindow.document.activeElement as unknown, nameInput);
+  });
+
+  it('commits single history entry and preserves focus for part inputs inside PropertiesModal', () => {
+    const historyCalls: boolean[] = [];
+
+    function PropertiesHarness() {
+      const [settings] = useState<MachineSettings>(DEFAULT_MACHINE_SETTINGS);
+      const [parts, setParts] = useState<PartContour[]>(() => [makeSamplePart()]);
+      const toolpath = computeToolpath(parts, settings);
+
+      return (
+        <PropertiesModal
+          parts={parts}
+          selectedPartIds={['part_1']}
+          settings={settings}
+          toolpath={toolpath}
+          onSelectPart={() => {}}
+          onUpdatePartTransform={(id, patch, recordHistory) => {
+            historyCalls.push(Boolean(recordHistory));
+            setParts((prev) =>
+              prev.map((p) => (p.id === id ? { ...p, transform: { ...p.transform, ...patch } } : p)),
+            );
+          }}
+          onResizePart={() => {}}
+          onResetPartTransform={() => {}}
+          onDuplicatePart={() => {}}
+          onClearPin={() => {}}
+          onSetPinnedCorner={() => {}}
+          onSetPinnedExitCorner={() => {}}
+          onGroupSelected={() => {}}
+          onUngroupSelected={() => {}}
+          onTranslateSelected={() => {}}
+          onRotateSelectedAroundCenter={() => {}}
+          onFlipSelectedAroundCenter={() => {}}
+          onResizeAssembly={() => {}}
+          onLockSelected={() => {}}
+          onResetSelectedTransforms={() => {}}
+          onDuplicateSelected={() => {}}
+          onDeleteSelected={() => {}}
+          onClose={() => {}}
+        />
+      );
+    }
+
+    act(() => {
+      root.render(<PropertiesHarness />);
+    });
+
+    const findInputByLabelText = (labelPrefix: string): HTMLInputElement => {
+      const labels = Array.from(container.querySelectorAll('label'));
+      const match = labels.find((l) => l.textContent?.includes(labelPrefix));
+      assert.ok(match, `Expected label containing "${labelPrefix}"`);
+      const input = match.querySelector('input') as HTMLInputElement | null;
+      assert.ok(input, `Expected input inside label "${labelPrefix}"`);
+      return input;
+    };
+
     const xInput = findInputByLabelText('X (mm)');
     focusInput(xInput);
     assert.equal(domWindow.document.activeElement as unknown, xInput);
@@ -327,12 +377,5 @@ describe('NumericInput and InspectorPanel input handling', () => {
     act(() => setInputValue(qtyInput, '14'));
     assert.equal(qtyInput.value, '14');
     assert.equal(domWindow.document.activeElement as unknown, qtyInput);
-
-    // Edit Material name preset input
-    const nameInput = container.querySelector('input[placeholder="Material name"]') as HTMLInputElement;
-    focusInput(nameInput);
-    act(() => setInputValue(nameInput, 'EPS 20'));
-    assert.equal(nameInput.value, 'EPS 20');
-    assert.equal(domWindow.document.activeElement as unknown, nameInput);
   });
 });

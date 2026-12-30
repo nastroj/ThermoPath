@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, X } from 'lucide-react';
 import {
   DEFAULT_CANVAS_TOOL,
   type AppView,
@@ -20,6 +21,19 @@ import {
   pointToSegmentDist,
   samplePointAtDistance,
 } from './core/geometry';
+import {
+  flipSelectedPartsAroundCenter,
+  getCommonGroupInfo,
+  getSelectionBounds,
+  getTargetSelectionIds,
+  groupSelectedParts,
+  nextGroupName,
+  rotateSelectedPartsAroundCenter,
+  scaleSelectedPartsAroundCenter,
+  toggleSelectionTarget,
+  translateSelectedParts,
+  ungroupSelectedParts,
+} from './core/assembly';
 import { findImportPlacement } from './core/placement';
 import {
   computeToolpath,
@@ -40,7 +54,13 @@ import { TopBar } from './components/TopBar';
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { SimulationBar } from './components/SimulationBar';
 import { InspectorPanel } from './components/InspectorPanel';
+import { PropertiesModal } from './components/PropertiesModal';
 import { OptimizeProgressModal } from './components/OptimizeProgressModal';
+import {
+  ImportFileModal,
+  type ImportPreviewData,
+  type StagedImportFile,
+} from './components/ImportFileModal';
 
 const ExportView = lazy(() => import('./components/ExportView').then((module) => ({ default: module.ExportView })));
 const SamplesView = lazy(() => import('./components/SamplesView').then((module) => ({ default: module.SamplesView })));
@@ -69,13 +89,23 @@ function cloneParts(parts: PartContour[]): PartContour[] {
 export default function App() {
   const [settings, setSettings] = useState<MachineSettings>(() => loadMachineSettings());
   const [parts, setParts] = useState<PartContour[]>(() => loadJob());
-  const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
+  const [selectedPartIds, setSelectedPartIds] = useState<string[]>([]);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const validSelectedPartIds = useMemo(() => {
+    if (selectedPartIds.length === 0) return [];
+    const idSet = new Set(parts.map((p) => p.id));
+    return selectedPartIds.filter((id) => idSet.has(id));
+  }, [parts, selectedPartIds]);
   const [activeView, setActiveView] = useState<AppView>('workspace');
   const [activeTool, setActiveTool] = useState<CanvasTool>(() => loadCanvasTool());
   const lastNonRouteToolRef = useRef<CanvasTool>(activeTool === 'route' ? DEFAULT_CANVAS_TOOL : activeTool);
   const [routeEdit, setRouteEdit] = useState<CustomTravelRouteEdit | null>(null);
   const [layers, setLayers] = useState<LayerVisibility>(() => loadLayerVisibility());
-  const [importUnit, setImportUnit] = useState<ImportUnit>('auto');
+  const [pendingImport, setPendingImport] = useState<{
+    files: StagedImportFile[];
+    unit: ImportUnit;
+    preview: ImportPreviewData;
+  } | null>(null);
   const [importStatus, setImportStatus] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   const [lastSummary, setLastSummary] = useState<OptimizationSummary | null>(null);
   const [optimizingJob, setOptimizingJob] = useState<{ label: string; partCount: number } | null>(null);
@@ -83,7 +113,9 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
+  const [propertiesModalOpen, setPropertiesModalOpen] = useState(false);
   const [canvasZoomScale, setCanvasZoomScale] = useState(0.65);
+  const [fitBedTrigger, setFitBedTrigger] = useState(0);
   const canvasZoomActionsRef = useRef<{
     zoomIn: () => void;
     zoomOut: () => void;
@@ -155,6 +187,7 @@ export default function App() {
     if (nextView !== 'workspace') {
       lastFrameRef.current = null;
       setIsPlaying(false);
+      setPropertiesModalOpen(false);
     }
     setActiveView(nextView);
   }, []);
@@ -302,108 +335,267 @@ export default function App() {
     setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
 
-  const handleImportFiles = useCallback(
-    async (files: FileList | File[]) => {
-      const list = Array.from(files);
-      if (list.length === 0) return;
+  const parseStagedFiles = useCallback(
+    async (
+      stagedFiles: StagedImportFile[],
+      unit: ImportUnit,
+      startingOrder: number,
+    ): Promise<ImportPreviewData> => {
+      const hasSvg = stagedFiles.some((f) => f.ext === 'svg');
+      const hasDxf = stagedFiles.some((f) => f.ext === 'dxf');
+      const [{ parseSvgToParts }, { parseDxfToParts }] = await Promise.all([
+        hasSvg ? import('./core/svgParser') : Promise.resolve({ parseSvgToParts: null }),
+        hasDxf ? import('./core/dxfParser') : Promise.resolve({ parseDxfToParts: null }),
+      ]);
 
-      const addedParts: PartContour[] = [];
+      const partsByFile: { fileName: string; parts: PartContour[] }[] = [];
       const warnings: string[] = [];
-      const unitNotes: string[] = [];
-      let orderCursor = parts.length;
+      const detectedLabels: string[] = [];
+      const recognizedUnits: (ImportUnit | null)[] = [];
+      let orderCursor = startingOrder;
 
       try {
-        for (const file of list) {
-          const text = await file.text();
-          const ext = file.name.toLowerCase().split('.').pop() ?? '';
-          let res;
-          if (ext === 'svg') {
-            const { parseSvgToParts } = await import('./core/svgParser');
-            res = parseSvgToParts(
-              text,
-              file.name,
-              importUnit,
-              settings.minCornerAngleDeg,
-              orderCursor,
-              settings.bedWidth,
-              settings.bedHeight,
-            );
-          } else if (ext === 'dxf') {
-            const { parseDxfToParts } = await import('./core/dxfParser');
-            res = parseDxfToParts(
-              text,
-              file.name,
-              importUnit,
-              settings.minCornerAngleDeg,
-              orderCursor,
-              settings.bedWidth,
-              settings.bedHeight,
-            );
-          } else {
-            throw new Error(`Unsupported file type ".${ext}". Please import SVG or DXF files.`);
-          }
+        for (const file of stagedFiles) {
+          const res =
+            file.ext === 'svg'
+              ? parseSvgToParts!(
+                  file.text,
+                  file.fileName,
+                  unit,
+                  settings.minCornerAngleDeg,
+                  orderCursor,
+                  settings.bedWidth,
+                  settings.bedHeight,
+                )
+              : parseDxfToParts!(
+                  file.text,
+                  file.fileName,
+                  unit,
+                  settings.minCornerAngleDeg,
+                  orderCursor,
+                  settings.bedWidth,
+                  settings.bedHeight,
+                );
+          partsByFile.push({ fileName: file.fileName, parts: res.parts });
+          orderCursor += res.parts.length;
+          detectedLabels.push(res.detectedUnit);
+          recognizedUnits.push(res.recognizedUnit);
+          warnings.push(...res.warnings.filter((w) => !w.includes('exceeds the')));
+        }
 
-          const placement = findImportPlacement(
-            res.parts,
-            [...parts, ...addedParts],
-            settings.bedWidth,
-            settings.bedHeight,
-            settings.clearanceMm,
-          );
-          if (!placement) {
-            warnings.push(`No free bed position was found for ${file.name}; check for overlaps or resize the file.`);
-          }
-          const offset = placement ?? { x: 0, y: 0 };
-          const importGroupId = crypto.randomUUID();
-          addedParts.push(
-            ...res.parts.map((part) => ({
+        // Compute combined bounds of the imported file batch (stacking multi-file previews neatly)
+        const placedForBounds: PartContour[] = [];
+        for (const entry of partsByFile) {
+          const offset =
+            placedForBounds.length === 0
+              ? { x: 0, y: 0 }
+              : findImportPlacement(
+                  entry.parts,
+                  placedForBounds,
+                  settings.bedWidth,
+                  settings.bedHeight,
+                  settings.clearanceMm,
+                ) ?? {
+                  x: getBoundingBox(placedForBounds.flatMap((part) => getWorldPoints(part))).maxX + settings.clearanceMm,
+                  y: 0,
+                };
+          for (const part of entry.parts) {
+            placedForBounds.push({
               ...part,
-              importGroupId,
-              importFileName: file.name,
               transform: {
                 ...part.transform,
                 x: part.transform.x + offset.x,
                 y: part.transform.y + offset.y,
               },
-              originalTransform: {
-                ...part.originalTransform,
-                x: part.originalTransform.x + offset.x,
-                y: part.originalTransform.y + offset.y,
-              },
-            })),
-          );
-          orderCursor += res.parts.length;
-          unitNotes.push(res.detectedUnit);
-          warnings.push(...res.warnings);
+            });
+          }
         }
+        const combinedBounds = getBoundingBox(placedForBounds.flatMap((part) => getWorldPoints(part)));
+        const firstRecognized = recognizedUnits[0] ?? null;
+        const commonRecognized =
+          firstRecognized !== null && recognizedUnits.every((u) => u === firstRecognized)
+            ? firstRecognized
+            : null;
 
-        if (addedParts.length > 0) {
-          pushHistory(parts);
-          setParts((prev) => [...prev, ...addedParts]);
-          setSelectedPartId(addedParts[0].id);
-          setLastSummary(null);
-          resetSimulation();
-          const uniqueUnits = Array.from(new Set(unitNotes)).join(', ');
-          const msg =
-            warnings.length > 0
-              ? `Imported ${addedParts.length} contour(s) [${uniqueUnits}]. ${warnings.join(' ')}`
-              : `Imported ${addedParts.length} contour(s) [${uniqueUnits}].`;
-          setImportStatus({ kind: warnings.length > 0 ? 'error' : 'ok', message: msg });
-        }
+        return {
+          partsByFile,
+          baseWidth: combinedBounds.width,
+          baseHeight: combinedBounds.height,
+          detectedUnitsLabel: Array.from(new Set(detectedLabels)).join(', '),
+          recognizedUnit: commonRecognized,
+          warnings,
+          error: null,
+        };
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Failed to parse file.';
-        setImportStatus({ kind: 'error', message });
+        return {
+          partsByFile: [],
+          baseWidth: 0,
+          baseHeight: 0,
+          detectedUnitsLabel: '',
+          recognizedUnit: null,
+          warnings: [],
+          error: err instanceof Error ? err.message : 'Failed to parse file.',
+        };
       }
+    },
+    [settings.bedHeight, settings.bedWidth, settings.clearanceMm, settings.minCornerAngleDeg],
+  );
+
+  const handleStageImportFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+
+      const staged: StagedImportFile[] = [];
+      for (const file of list) {
+        const ext = file.name.toLowerCase().split('.').pop() ?? '';
+        if (ext !== 'svg' && ext !== 'dxf') {
+          setPendingImport({
+            files: [{ fileName: file.name, ext: 'svg', text: '' }],
+            unit: 'auto',
+            preview: {
+              partsByFile: [],
+              baseWidth: 0,
+              baseHeight: 0,
+              detectedUnitsLabel: '',
+              recognizedUnit: null,
+              warnings: [],
+              error: `Unsupported file type ".${ext}". Please import SVG or DXF files.`,
+            },
+          });
+          return;
+        }
+        staged.push({
+          fileName: file.name,
+          ext,
+          text: await file.text(),
+        });
+      }
+
+      const initialPreview = await parseStagedFiles(staged, 'auto', parts.length);
+      const initialUnit: ImportUnit = initialPreview.recognizedUnit ?? 'auto';
+      const preview =
+        initialUnit !== 'auto' && !initialPreview.error
+          ? await parseStagedFiles(staged, initialUnit, parts.length)
+          : initialPreview;
+
+      setPendingImport({
+        files: staged,
+        unit: initialUnit,
+        preview,
+      });
+    },
+    [parseStagedFiles, parts.length],
+  );
+
+  const handleChangePendingImportUnit = useCallback(
+    async (nextUnit: ImportUnit) => {
+      if (!pendingImport) return;
+      const preview = await parseStagedFiles(pendingImport.files, nextUnit, parts.length);
+      setPendingImport((current) =>
+        current ? { ...current, unit: nextUnit, preview } : current,
+      );
+    },
+    [parseStagedFiles, parts.length, pendingImport],
+  );
+
+  const handleConfirmImport = useCallback(
+    (targetWidthMm: number, targetHeightMm: number) => {
+      if (!pendingImport || pendingImport.preview.error) return;
+      const { preview } = pendingImport;
+      if (preview.baseWidth <= 0 || preview.baseHeight <= 0) return;
+
+      const scaleX = targetWidthMm / preview.baseWidth;
+      const scaleY = targetHeightMm / preview.baseHeight;
+      const needsScale = Math.abs(scaleX - 1) > 1e-4 || Math.abs(scaleY - 1) > 1e-4;
+
+      const addedParts: PartContour[] = [];
+      const placementWarnings: string[] = [];
+
+      for (const entry of preview.partsByFile) {
+        const scaledFileParts: PartContour[] = needsScale
+          ? entry.parts.map((part) => {
+              const localPoints = part.localPoints.map((pt) => ({
+                x: pt.x * scaleX,
+                y: pt.y * scaleY,
+              }));
+              const localHoles = part.localHoles?.map((hole) =>
+                hole.map((pt) => ({ x: pt.x * scaleX, y: pt.y * scaleY })),
+              );
+              const nextTransform = {
+                ...part.transform,
+                x: part.transform.x * scaleX,
+                y: part.transform.y * scaleY,
+              };
+              return {
+                ...part,
+                localPoints,
+                localHoles,
+                transform: nextTransform,
+                originalTransform: { ...nextTransform },
+                corners: detectCorners(localPoints, settings.minCornerAngleDeg),
+              };
+            })
+          : entry.parts;
+
+        const placement = findImportPlacement(
+          scaledFileParts,
+          [...parts, ...addedParts],
+          settings.bedWidth,
+          settings.bedHeight,
+          settings.clearanceMm,
+        );
+        if (!placement) {
+          placementWarnings.push(
+            `No free bed position was found for ${entry.fileName}; check for overlaps or resize parts.`,
+          );
+        }
+        const offset = placement ?? { x: 0, y: 0 };
+        const importGroupId = crypto.randomUUID();
+        addedParts.push(
+          ...scaledFileParts.map((part) => ({
+            ...part,
+            importGroupId,
+            importFileName: entry.fileName,
+            transform: {
+              ...part.transform,
+              x: part.transform.x + offset.x,
+              y: part.transform.y + offset.y,
+            },
+            originalTransform: {
+              ...part.originalTransform,
+              x: part.originalTransform.x + offset.x,
+              y: part.originalTransform.y + offset.y,
+            },
+          })),
+        );
+      }
+
+      if (addedParts.length > 0) {
+        pushHistory(parts);
+        setParts((prev) => [...prev, ...addedParts]);
+        setSelectedPartIds([addedParts[0].id]);
+        setLastSummary(null);
+        resetSimulation();
+        setFitBedTrigger((n) => n + 1);
+        setActiveView('workspace');
+        setImportStatus(
+          placementWarnings.length > 0
+            ? { kind: 'error', message: placementWarnings.join(' ') }
+            : null,
+        );
+      }
+      setPendingImport(null);
     },
     [
       parts,
-      importUnit,
-      settings.minCornerAngleDeg,
-      settings.bedWidth,
-      settings.bedHeight,
-      settings.clearanceMm,
+      pendingImport,
       pushHistory,
       resetSimulation,
+      settings.bedHeight,
+      settings.bedWidth,
+      settings.clearanceMm,
+      settings.minCornerAngleDeg,
     ],
   );
 
@@ -458,10 +650,82 @@ export default function App() {
     });
   }, [parts]);
 
+  const handleSelectPart = useCallback(
+    (partId: string | null) => {
+      if (!partId) {
+        setSelectedPartIds([]);
+        return;
+      }
+      setSelectedPartIds(getTargetSelectionIds(parts, partId));
+    },
+    [parts],
+  );
+
+  const handleToggleSelectPart = useCallback(
+    (partId: string, expandGroup = true) => {
+      setSelectedPartIds((prev) => toggleSelectionTarget(parts, prev, partId, expandGroup));
+    },
+    [parts],
+  );
+
+  const handleSelectPartIds = useCallback((ids: string[]) => {
+    setSelectedPartIds(Array.from(new Set(ids)));
+  }, []);
+
+  const handleOpenProperties = useCallback(
+    (partId?: string) => {
+      if (partId) {
+        const keepMulti =
+          validSelectedPartIds.length > 1 && validSelectedPartIds.includes(partId);
+        if (!keepMulti) {
+          setSelectedPartIds(getTargetSelectionIds(parts, partId));
+        }
+      }
+      setPropertiesModalOpen(true);
+    },
+    [parts, validSelectedPartIds],
+  );
+
+  const handleToggleMultiSelectMode = useCallback(() => {
+    setMultiSelectMode((prev) => {
+      const next = !prev;
+      if (next && activeTool !== 'select') {
+        setActiveTool('select');
+      }
+      return next;
+    });
+  }, [activeTool]);
+
+  const prevSelectedCountRef = useRef(0);
+  useEffect(() => {
+    const count = validSelectedPartIds.length;
+    if (count > 1 && count > prevSelectedCountRef.current) {
+      setMultiSelectMode(true);
+    } else if (count === 0 && prevSelectedCountRef.current > 0) {
+      setMultiSelectMode(false);
+    }
+    prevSelectedCountRef.current = count;
+  }, [validSelectedPartIds.length]);
+
+  const handleGroupSelected = useCallback(() => {
+    const grouped = groupSelectedParts(parts, validSelectedPartIds);
+    if (!grouped) return;
+    pushHistory(parts);
+    setParts(grouped.parts);
+  }, [parts, pushHistory, validSelectedPartIds]);
+
+  const handleUngroupSelected = useCallback(() => {
+    const hasGrouped = validSelectedPartIds.some((id) =>
+      parts.find((p) => p.id === id)?.groupId,
+    );
+    if (!hasGrouped) return;
+    pushHistory(parts);
+    setParts(ungroupSelectedParts(parts, validSelectedPartIds));
+  }, [parts, pushHistory, validSelectedPartIds]);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (optimizingJob) return;
-      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       if (
         event.target instanceof HTMLElement &&
         (event.target.isContentEditable ||
@@ -469,6 +733,24 @@ export default function App() {
       ) {
         return;
       }
+
+      if (
+        event.key === 'Escape' &&
+        !pendingImport &&
+        !propertiesModalOpen &&
+        activeView === 'workspace'
+      ) {
+        if (multiSelectMode) {
+          setMultiSelectMode(false);
+          return;
+        }
+        if (validSelectedPartIds.length > 0 && !routeEdit) {
+          setSelectedPartIds([]);
+          return;
+        }
+      }
+
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
 
       const key = event.key.toLowerCase();
       if (key === 'z') {
@@ -478,12 +760,33 @@ export default function App() {
       } else if (key === 'y') {
         event.preventDefault();
         handleRedo();
+      } else if (key === 'g' && activeView === 'workspace') {
+        event.preventDefault();
+        if (event.shiftKey) handleUngroupSelected();
+        else handleGroupSelected();
+      } else if (key === 'a' && activeView === 'workspace') {
+        if (parts.length === 0) return;
+        event.preventDefault();
+        setSelectedPartIds(parts.map((p) => p.id));
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleRedo, handleUndo, optimizingJob]);
+  }, [
+    activeView,
+    handleGroupSelected,
+    handleRedo,
+    handleUndo,
+    handleUngroupSelected,
+    multiSelectMode,
+    optimizingJob,
+    parts,
+    pendingImport,
+    propertiesModalOpen,
+    routeEdit,
+    validSelectedPartIds.length,
+  ]);
 
   const handleBeginDragHistory = useCallback(() => {
     pushHistory(parts);
@@ -498,6 +801,112 @@ export default function App() {
     },
     [parts, pushHistory],
   );
+
+  const handleBatchUpdatePartTransforms = useCallback(
+    (updates: Record<string, Partial<PartContour['transform']>>) => {
+      setParts((prev) =>
+        prev.map((p) => {
+          const patch = updates[p.id];
+          return patch ? { ...p, transform: { ...p.transform, ...patch } } : p;
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleTranslateSelectedParts = useCallback(
+    (dx: number, dy: number, recordHistory = false) => {
+      if (validSelectedPartIds.length === 0) return;
+      if (recordHistory) pushHistory(parts);
+      setParts((prev) => translateSelectedParts(prev, validSelectedPartIds, dx, dy));
+    },
+    [parts, pushHistory, validSelectedPartIds],
+  );
+
+  const handleRotateSelectedAroundCenter = useCallback(
+    (deltaDeg: number, recordHistory = true) => {
+      if (validSelectedPartIds.length === 0 || Math.abs(deltaDeg) < 1e-6) return;
+      const bounds = getSelectionBounds(parts, validSelectedPartIds);
+      if (!bounds) return;
+      if (recordHistory) pushHistory(parts);
+      setParts((prev) =>
+        rotateSelectedPartsAroundCenter(prev, validSelectedPartIds, bounds.center, deltaDeg),
+      );
+    },
+    [parts, pushHistory, validSelectedPartIds],
+  );
+
+  const handleFlipSelectedAroundCenter = useCallback(
+    (axis: 'x' | 'y') => {
+      if (validSelectedPartIds.length === 0) return;
+      const bounds = getSelectionBounds(parts, validSelectedPartIds);
+      if (!bounds) return;
+      pushHistory(parts);
+      setParts((prev) =>
+        flipSelectedPartsAroundCenter(prev, validSelectedPartIds, bounds.center, axis),
+      );
+    },
+    [parts, pushHistory, validSelectedPartIds],
+  );
+
+  const handleResizeAssembly = useCallback(
+    (targetWidth: number, targetHeight: number) => {
+      if (validSelectedPartIds.length === 0) return;
+      const result = scaleSelectedPartsAroundCenter(
+        parts,
+        validSelectedPartIds,
+        targetWidth,
+        targetHeight,
+        settings.minCornerAngleDeg,
+        settings.bedWidth,
+        settings.bedHeight,
+      );
+      if (!result.parts) {
+        if (result.error) {
+          setImportStatus({ kind: 'error', message: result.error });
+        }
+        return;
+      }
+      pushHistory(parts);
+      setParts(result.parts);
+      setImportStatus(null);
+    },
+    [
+      parts,
+      pushHistory,
+      settings.bedHeight,
+      settings.bedWidth,
+      settings.minCornerAngleDeg,
+      validSelectedPartIds,
+    ],
+  );
+
+  const handleLockSelectedParts = useCallback(
+    (locked: boolean) => {
+      if (validSelectedPartIds.length === 0) return;
+      const selSet = new Set(validSelectedPartIds);
+      setParts((prev) => prev.map((p) => (selSet.has(p.id) ? { ...p, locked } : p)));
+    },
+    [validSelectedPartIds],
+  );
+
+  const handleResetSelectedTransforms = useCallback(() => {
+    if (validSelectedPartIds.length === 0) return;
+    const selSet = new Set(validSelectedPartIds);
+    pushHistory(parts);
+    setParts((prev) =>
+      prev.map((p) =>
+        selSet.has(p.id)
+          ? {
+              ...p,
+              transform: { ...p.originalTransform },
+              pinnedEntryCornerIndex: null,
+              pinnedExitCornerIndex: null,
+            }
+          : p,
+      ),
+    );
+  }, [parts, pushHistory, validSelectedPartIds]);
 
   const handleResizePart = useCallback(
     (partId: string, width: number, height: number) => {
@@ -558,109 +967,6 @@ export default function App() {
       setParts((prev) =>
         prev.map((item) => (item.id === partId ? positionedPart : item)),
       );
-      setImportStatus(null);
-    },
-    [
-      parts,
-      pushHistory,
-      settings.bedHeight,
-      settings.bedWidth,
-      settings.clearanceMm,
-      settings.minCornerAngleDeg,
-    ],
-  );
-
-  const handleResizeImportGroup = useCallback(
-    (importGroupId: string, width: number, height: number) => {
-      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
-      if (width > settings.bedWidth || height > settings.bedHeight) {
-        setImportStatus({
-          kind: 'error',
-          message: 'Resize cancelled: the requested file dimensions exceed the plotter bed.',
-        });
-        return;
-      }
-      const groupParts = parts.filter((part) => part.importGroupId === importGroupId);
-      if (groupParts.length === 0) return;
-      const bounds = getBoundingBox(groupParts.flatMap((part) => getWorldPoints(part)));
-      if (bounds.width <= 0 || bounds.height <= 0) return;
-
-      const scaleX = width / bounds.width;
-      const scaleY = height / bounds.height;
-      const centerX = (bounds.minX + bounds.maxX) * 0.5;
-      const centerY = (bounds.minY + bounds.maxY) * 0.5;
-      const scaleLocalPoint = (point: PartContour['localPoints'][number], transform: PartContour['transform']) => {
-        const radians = transform.rotationDeg * Math.PI / 180;
-        const cos = Math.cos(radians);
-        const sin = Math.sin(radians);
-        const flippedX = transform.flipX ? -point.x : point.x;
-        const flippedY = transform.flipY ? -point.y : point.y;
-        const worldX = (flippedX * cos - flippedY * sin) * scaleX;
-        const worldY = (flippedX * sin + flippedY * cos) * scaleY;
-        const localX = worldX * cos + worldY * sin;
-        const localY = -worldX * sin + worldY * cos;
-        return {
-          x: transform.flipX ? -localX : localX,
-          y: transform.flipY ? -localY : localY,
-        };
-      };
-      const scaleTranslation = (transform: PartContour['transform']) => ({
-        ...transform,
-        x: centerX + (transform.x - centerX) * scaleX,
-        y: centerY + (transform.y - centerY) * scaleY,
-      });
-
-      const resizedGroup = groupParts.map((part) => {
-        const localPoints = part.localPoints.map((point) =>
-          scaleLocalPoint(point, part.transform),
-        );
-        return {
-          ...part,
-          localPoints,
-          localHoles: part.localHoles?.map((hole) =>
-            hole.map((point) => scaleLocalPoint(point, part.transform)),
-          ),
-          transform: scaleTranslation(part.transform),
-          originalTransform: scaleTranslation(part.originalTransform),
-          corners: detectCorners(localPoints, settings.minCornerAngleDeg),
-        };
-      });
-      const otherParts = parts.filter((part) => part.importGroupId !== importGroupId);
-      const placement = findImportPlacement(
-        resizedGroup,
-        otherParts,
-        settings.bedWidth,
-        settings.bedHeight,
-        settings.clearanceMm,
-        { x: 0, y: 0 },
-      );
-      if (!placement) {
-        setImportStatus({
-          kind: 'error',
-          message: 'Resize cancelled: the resized file does not fit in the remaining bed space.',
-        });
-        return;
-      }
-
-      const positionedGroup = resizedGroup.map((part) => ({
-        ...part,
-        transform: {
-          ...part.transform,
-          x: part.transform.x + placement.x,
-          y: part.transform.y + placement.y,
-        },
-        originalTransform: {
-          ...part.originalTransform,
-          x: part.originalTransform.x + placement.x,
-          y: part.originalTransform.y + placement.y,
-        },
-      }));
-      const positionedById = new Map(positionedGroup.map((part) => [part.id, part]));
-      pushHistory(parts);
-      setParts((prev) => prev.map((part) => positionedById.get(part.id) ?? part));
-      setLastSummary(null);
-      setProgressDistMm(0);
-      setIsPlaying(false);
       setImportStatus(null);
     },
     [
@@ -850,6 +1156,8 @@ export default function App() {
         ...orig,
         id: `${orig.id}_copy_${Date.now()}_${n}`,
         name: `${orig.name} copy`,
+        groupId: undefined,
+        groupName: undefined,
         order: parts.length + n,
         locked: false,
         customTravelRoutes: undefined,
@@ -861,36 +1169,122 @@ export default function App() {
         originalTransform: { ...orig.transform },
       }));
       setParts((prev) => [...prev, ...copies]);
-      setSelectedPartId(copies[0].id);
+      setSelectedPartIds([copies[0].id]);
     },
     [parts, settings.bedWidth, settings.bedHeight, pushHistory],
   );
 
+  const handleDuplicateSelectedParts = useCallback(() => {
+    if (validSelectedPartIds.length === 0) return;
+    if (validSelectedPartIds.length === 1) {
+      handleDuplicatePart(validSelectedPartIds[0], 1);
+      return;
+    }
+    const selSet = new Set(validSelectedPartIds);
+    const sourceParts = parts.filter((p) => selSet.has(p.id));
+    if (sourceParts.length === 0) return;
+
+    const bounds = getSelectionBounds(parts, validSelectedPartIds);
+    const dx = bounds ? Math.min(40, Math.max(0, settings.bedWidth - bounds.maxX)) : 40;
+    const dy = bounds ? Math.min(30, Math.max(0, settings.bedHeight - bounds.maxY)) : 30;
+    const groupInfo = getCommonGroupInfo(parts, validSelectedPartIds);
+    const copyGroupId = groupInfo.groupId
+      ? `grp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      : undefined;
+    const copyGroupName = copyGroupId ? nextGroupName(parts) : undefined;
+    const stamp = Date.now();
+    const copies: PartContour[] = sourceParts.map((orig, idx) => ({
+      ...orig,
+      id: `${orig.id}_copy_${stamp}_${idx}`,
+      name: `${orig.name} copy`,
+      groupId: copyGroupId,
+      groupName: copyGroupName,
+      order: parts.length + idx,
+      locked: false,
+      customTravelRoutes: undefined,
+      transform: {
+        ...orig.transform,
+        x: orig.transform.x + dx,
+        y: orig.transform.y + dy,
+      },
+      originalTransform: { ...orig.transform },
+    }));
+
+    pushHistory(parts);
+    setParts((prev) => [...prev, ...copies]);
+    setSelectedPartIds(copies.map((c) => c.id));
+  }, [
+    handleDuplicatePart,
+    parts,
+    pushHistory,
+    settings.bedHeight,
+    settings.bedWidth,
+    validSelectedPartIds,
+  ]);
+
   const handleDeletePart = useCallback(
     (partId: string) => {
       pushHistory(parts);
-      setParts((prev) =>
-        prev
+      setParts((prev) => {
+        const remaining = prev
           .filter((p) => p.id !== partId)
-          .sort((a, b) => a.order - b.order)
-          .map((p, idx) => {
-            const routes = { ...p.customTravelRoutes };
-            delete routes[partId];
-            return {
-              ...p,
-              order: idx,
-              customTravelRoutes: Object.keys(routes).length > 0 ? routes : undefined,
-            };
-          }),
-      );
+          .sort((a, b) => a.order - b.order);
+        const groupCounts = new Map<string, number>();
+        for (const p of remaining) {
+          if (p.groupId) groupCounts.set(p.groupId, (groupCounts.get(p.groupId) ?? 0) + 1);
+        }
+        return remaining.map((p, idx) => {
+          const routes = { ...p.customTravelRoutes };
+          delete routes[partId];
+          const dissolveGroup = p.groupId && (groupCounts.get(p.groupId) ?? 0) < 2;
+          return {
+            ...p,
+            order: idx,
+            ...(dissolveGroup ? { groupId: undefined, groupName: undefined } : {}),
+            customTravelRoutes: Object.keys(routes).length > 0 ? routes : undefined,
+          };
+        });
+      });
       if (routeEdit?.fromPartId === partId || routeEdit?.toPartId === partId) {
         setRouteEdit(null);
         setActiveTool(lastNonRouteToolRef.current);
       }
-      if (selectedPartId === partId) setSelectedPartId(null);
+      setSelectedPartIds((prev) => prev.filter((id) => id !== partId));
     },
-    [parts, routeEdit, selectedPartId, pushHistory],
+    [parts, routeEdit, pushHistory],
   );
+
+  const handleDeleteSelectedParts = useCallback(() => {
+    if (validSelectedPartIds.length === 0) return;
+    const delSet = new Set(validSelectedPartIds);
+    pushHistory(parts);
+    setParts((prev) => {
+      const remaining = prev
+        .filter((p) => !delSet.has(p.id))
+        .sort((a, b) => a.order - b.order);
+      const groupCounts = new Map<string, number>();
+      for (const p of remaining) {
+        if (p.groupId) groupCounts.set(p.groupId, (groupCounts.get(p.groupId) ?? 0) + 1);
+      }
+      return remaining.map((p, idx) => {
+        const routes = { ...p.customTravelRoutes };
+        for (const id of delSet) delete routes[id];
+        const dissolveGroup = p.groupId && (groupCounts.get(p.groupId) ?? 0) < 2;
+        return {
+          ...p,
+          order: idx,
+          ...(dissolveGroup ? { groupId: undefined, groupName: undefined } : {}),
+          customTravelRoutes: Object.keys(routes).length > 0 ? routes : undefined,
+        };
+      });
+    });
+    if (routeEdit && (delSet.has(routeEdit.fromPartId) || delSet.has(routeEdit.toPartId))) {
+      setRouteEdit(null);
+      setActiveTool(lastNonRouteToolRef.current);
+    }
+    setSelectedPartIds([]);
+    setMultiSelectMode(false);
+  }, [parts, pushHistory, routeEdit, validSelectedPartIds]);
 
   const handleClearAll = useCallback(() => {
     if (parts.length === 0) return;
@@ -898,7 +1292,9 @@ export default function App() {
     setParts([]);
     setRouteEdit(null);
     setActiveTool((prev) => (prev === 'route' ? lastNonRouteToolRef.current : prev));
-    setSelectedPartId(null);
+    setSelectedPartIds([]);
+    setMultiSelectMode(false);
+    setPropertiesModalOpen(false);
     setLastSummary(null);
     resetSimulation();
     setImportStatus({ kind: 'ok', message: 'Cleared bed for new file. Press Undo (Ctrl+Z) to restore.' });
@@ -909,6 +1305,7 @@ export default function App() {
       if (isOptimizingRef.current) return;
       resetSimulation();
       setRouteEdit(null);
+      setPropertiesModalOpen(false);
       setActiveTool((prev) => (prev === 'route' ? lastNonRouteToolRef.current : prev));
       const prevParts = cloneParts(parts);
       const loaded = sample.buildParts(settings.minCornerAngleDeg);
@@ -917,8 +1314,10 @@ export default function App() {
         pushHistory(prevParts);
         setParts(loaded);
         setLastSummary(null);
-        setSelectedPartId(null);
+        setSelectedPartIds([]);
+        setMultiSelectMode(false);
         resetSimulation();
+        setFitBedTrigger((n) => n + 1);
         setImportStatus({ kind: 'ok', message: `Loaded "${sample.title}" (${sample.partCount} parts).` });
         setActiveView('workspace');
         return;
@@ -934,8 +1333,10 @@ export default function App() {
         pushHistory(prevParts);
         setParts(result.parts);
         setLastSummary(result.summary);
-        setSelectedPartId(null);
+        setSelectedPartIds([]);
+        setMultiSelectMode(false);
         resetSimulation();
+        setFitBedTrigger((n) => n + 1);
         setImportStatus({ kind: 'ok', message: `Loaded "${sample.title}" (${sample.partCount} parts).` });
         setActiveView('workspace');
       } catch (err) {
@@ -982,7 +1383,8 @@ export default function App() {
         onToggleSnap={() => handleUpdateSettings({ snapEnabled: !settings.snapEnabled })}
         onToggleLayer={handleToggleLayer}
         parts={parts}
-        selectedPartId={selectedPartId}
+        selectedPartIds={validSelectedPartIds}
+        multiSelectMode={multiSelectMode}
         toolpath={toolpath}
         routeEdit={routeEdit}
         canUndo={undoStack.length > 0}
@@ -990,12 +1392,20 @@ export default function App() {
         isOptimizing={optimizingJob !== null}
         onNewFile={handleClearAll}
         onImportFiles={(files) => {
-          void handleImportFiles(files);
-          setActiveView('workspace');
+          void handleStageImportFiles(files);
         }}
         onUndo={handleUndo}
         onRedo={handleRedo}
-        onSelectPart={setSelectedPartId}
+        onSelectPart={handleSelectPart}
+        onToggleSelectPart={(id) => handleToggleSelectPart(id, true)}
+        onSelectAllParts={() => handleSelectPartIds(parts.map((p) => p.id))}
+        onToggleMultiSelectMode={handleToggleMultiSelectMode}
+        onSetMultiSelectMode={setMultiSelectMode}
+        onGroupSelected={handleGroupSelected}
+        onUngroupSelected={handleUngroupSelected}
+        onLockSelected={handleLockSelectedParts}
+        onDuplicateSelected={handleDuplicateSelectedParts}
+        onDeleteSelected={handleDeleteSelectedParts}
         onMoveOrder={handleMoveOrder}
         onEditTravelRoute={handleEditTravelRoute}
         onToggleLock={handleToggleLock}
@@ -1006,6 +1416,8 @@ export default function App() {
         onToggleRotatePortrait={handleToggleRotatePortrait}
         isSidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((open) => !open)}
+        propertiesOpen={propertiesModalOpen}
+        onOpenProperties={handleOpenProperties}
         inspectorButtonRef={inspectorButtonRef}
       />
 
@@ -1019,10 +1431,28 @@ export default function App() {
             />
           )}
 
-          <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden">
+            {importStatus?.kind === 'error' && (
+              <div
+                role="alert"
+                className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-md w-[calc(100%-2rem)] flex items-start gap-2 px-3 py-2 bg-red-50 border border-red-200 text-red-800 text-xs rounded-md shadow-md"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span className="flex-1 leading-snug">{importStatus.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setImportStatus(null)}
+                  aria-label="Dismiss notice"
+                  className="p-0.5 text-red-600 hover:text-red-900 rounded"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             <DraftingCanvas
               parts={parts}
-              selectedPartId={selectedPartId}
+              selectedPartIds={validSelectedPartIds}
+              multiSelectMode={multiSelectMode}
               settings={settings}
               toolpath={toolpath}
               validation={validation}
@@ -1031,7 +1461,11 @@ export default function App() {
               simulationDistMm={progressDistMm}
               isSimulating={isPlaying}
               onChangeTool={setActiveTool}
-              onSelectPart={setSelectedPartId}
+              onSelectPart={handleSelectPart}
+              onToggleSelectPart={(id) => handleToggleSelectPart(id, true)}
+              onSelectPartIds={handleSelectPartIds}
+              onSetMultiSelectMode={setMultiSelectMode}
+              onBatchUpdatePartTransforms={handleBatchUpdatePartTransforms}
               onUpdatePartTransform={(id, patch) => handleUpdatePartTransform(id, patch, false)}
               onBeginDragHistory={handleBeginDragHistory}
               onPinCorner={handlePinCorner}
@@ -1040,6 +1474,7 @@ export default function App() {
               onRemoveLastRouteWaypoint={handleRemoveLastTravelWaypoint}
               onFinishTravelRoute={handleFinishTravelRoute}
               zoomActionsRef={canvasZoomActionsRef}
+              fitBedTrigger={fitBedTrigger}
               onZoomScaleChange={setCanvasZoomScale}
               autoRotatePortrait={autoRotatePortrait}
               onIsPortraitChange={setIsPortraitCanvas}
@@ -1071,25 +1506,11 @@ export default function App() {
           {sidebarOpen && (
             <InspectorPanel
               parts={parts}
-              selectedPartId={selectedPartId}
               settings={settings}
               toolpath={toolpath}
               validation={validation}
               lastSummary={lastSummary}
-              importUnit={importUnit}
-              importStatus={importStatus}
-              isOptimizing={optimizingJob !== null}
-              onChangeImportUnit={setImportUnit}
-              onImportFiles={handleImportFiles}
               onUpdateSettings={handleUpdateSettings}
-              onUpdatePartTransform={handleUpdatePartTransform}
-              onResizePart={handleResizePart}
-              onResizeImportGroup={handleResizeImportGroup}
-              onResetPartTransform={handleResetPartTransform}
-              onDuplicatePart={handleDuplicatePart}
-              onClearPin={(id) => handleSetPinnedCorner(id, null)}
-              onSetPinnedCorner={handleSetPinnedCorner}
-              onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
               onClose={handleCloseSidebar}
             />
           )}
@@ -1123,6 +1544,49 @@ export default function App() {
         label={optimizingJob?.label ?? ''}
         partCount={optimizingJob?.partCount ?? 0}
       />
+
+      {propertiesModalOpen && (
+        <PropertiesModal
+          parts={parts}
+          selectedPartIds={validSelectedPartIds}
+          settings={settings}
+          toolpath={toolpath}
+          onSelectPart={(id) => handleSelectPart(id)}
+          onUpdatePartTransform={handleUpdatePartTransform}
+          onResizePart={handleResizePart}
+          onResetPartTransform={handleResetPartTransform}
+          onDuplicatePart={handleDuplicatePart}
+          onClearPin={(id) => handleSetPinnedCorner(id, null)}
+          onSetPinnedCorner={handleSetPinnedCorner}
+          onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
+          onGroupSelected={handleGroupSelected}
+          onUngroupSelected={handleUngroupSelected}
+          onTranslateSelected={handleTranslateSelectedParts}
+          onRotateSelectedAroundCenter={handleRotateSelectedAroundCenter}
+          onFlipSelectedAroundCenter={handleFlipSelectedAroundCenter}
+          onResizeAssembly={handleResizeAssembly}
+          onLockSelected={handleLockSelectedParts}
+          onResetSelectedTransforms={handleResetSelectedTransforms}
+          onDuplicateSelected={handleDuplicateSelectedParts}
+          onDeleteSelected={handleDeleteSelectedParts}
+          onClose={() => setPropertiesModalOpen(false)}
+        />
+      )}
+
+      {pendingImport && (
+        <ImportFileModal
+          files={pendingImport.files}
+          unit={pendingImport.unit}
+          preview={pendingImport.preview}
+          bedWidth={settings.bedWidth}
+          bedHeight={settings.bedHeight}
+          onChangeUnit={(nextUnit) => {
+            void handleChangePendingImportUnit(nextUnit);
+          }}
+          onCancel={() => setPendingImport(null)}
+          onConfirm={handleConfirmImport}
+        />
+      )}
     </div>
   );
 }

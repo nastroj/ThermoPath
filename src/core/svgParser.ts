@@ -447,7 +447,23 @@ function ellipseToPoints(cx: number, cy: number, rx: number, ry: number, segs = 
 export interface ParseResult {
   parts: PartContour[];
   detectedUnit: string;
+  recognizedUnit: ImportUnit | null;
   warnings: string[];
+}
+
+function mapSvgUnitToImportUnit(unit: string): ImportUnit | null {
+  switch (unit) {
+    case 'mm':
+      return 'mm';
+    case 'cm':
+      return 'cm';
+    case 'in':
+      return 'in';
+    case 'px':
+      return 'px96';
+    default:
+      return null;
+  }
 }
 
 export function parseSvgToParts(
@@ -472,11 +488,14 @@ export function parseSvgToParts(
 
   // Determine mm per SVG user unit
   const widthAttr = parseLengthAttr(svgEl.getAttribute('width'));
+  const heightAttr = parseLengthAttr(svgEl.getAttribute('height'));
   const viewBoxRaw = svgEl.getAttribute('viewBox');
   let autoFactor = 25.4 / 96;
   let detectedUnit = 'px @96dpi';
+  let recognizedUnit: ImportUnit | null = null;
 
   if (widthAttr && widthAttr.unit) {
+    recognizedUnit = mapSvgUnitToImportUnit(widthAttr.unit);
     const physicalMm = widthAttr.value * unitToMmFactor(widthAttr.unit);
     if (viewBoxRaw) {
       const vb = viewBoxRaw.trim().split(/[\s,]+/).map(Number);
@@ -491,6 +510,22 @@ export function parseSvgToParts(
       autoFactor = unitToMmFactor(widthAttr.unit);
       detectedUnit = widthAttr.unit;
     }
+  } else if (heightAttr && heightAttr.unit) {
+    recognizedUnit = mapSvgUnitToImportUnit(heightAttr.unit);
+    const physicalMm = heightAttr.value * unitToMmFactor(heightAttr.unit);
+    if (viewBoxRaw) {
+      const vb = viewBoxRaw.trim().split(/[\s,]+/).map(Number);
+      if (vb.length === 4 && vb[3] > 0) {
+        autoFactor = physicalMm / vb[3];
+        detectedUnit = `${heightAttr.unit} (viewBox mapped)`;
+      } else {
+        autoFactor = unitToMmFactor(heightAttr.unit);
+        detectedUnit = heightAttr.unit;
+      }
+    } else {
+      autoFactor = unitToMmFactor(heightAttr.unit);
+      detectedUnit = heightAttr.unit;
+    }
   } else if (viewBoxRaw) {
     // Common CAD exports use mm viewBox directly when width is omitted
     detectedUnit = 'px @96dpi (no unit)';
@@ -498,18 +533,22 @@ export function parseSvgToParts(
   }
 
   let scaleMm = autoFactor;
-  if (unitOverride === 'mm') {
-    scaleMm = 1;
-    detectedUnit = 'mm (override)';
-  } else if (unitOverride === 'cm') {
-    scaleMm = 10;
-    detectedUnit = 'cm (override)';
-  } else if (unitOverride === 'in') {
-    scaleMm = 25.4;
-    detectedUnit = 'in (override)';
-  } else if (unitOverride === 'px96') {
-    scaleMm = 25.4 / 96;
-    detectedUnit = 'px @96dpi (override)';
+  if (unitOverride !== 'auto') {
+    if (recognizedUnit && unitOverride === recognizedUnit) {
+      scaleMm = autoFactor;
+    } else if (unitOverride === 'mm') {
+      scaleMm = 1;
+      detectedUnit = 'mm (override)';
+    } else if (unitOverride === 'cm') {
+      scaleMm = 10;
+      detectedUnit = 'cm (override)';
+    } else if (unitOverride === 'in') {
+      scaleMm = 25.4;
+      detectedUnit = 'in (override)';
+    } else if (unitOverride === 'px96') {
+      scaleMm = 25.4 / 96;
+      detectedUnit = 'px @96dpi (override)';
+    }
   }
 
   const rawPaths: { name: string; pts: Point2D[] }[] = [];
@@ -697,5 +736,5 @@ export function parseSvgToParts(
     });
   });
 
-  return { parts, detectedUnit, warnings };
+  return { parts, detectedUnit, recognizedUnit, warnings };
 }
