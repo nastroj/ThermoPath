@@ -284,4 +284,127 @@ describe('App simulation reset on loading samples and files', () => {
     assert.equal(Number(getSlider().value), 0, 'Simulation slider must reset to 0 after file import');
     assert.equal(rafCallbacks.size, 0, 'Simulation must not continue running after file import');
   });
+
+  it('defaults to Pan tool, puts Original Position last and unticked in Layers, and persists changes', () => {
+    act(() => {
+      root.render(<App />);
+    });
+
+    const panBtn = container.querySelector('button[aria-label="Pan Bed"]') as HTMLButtonElement | null;
+    const moveBtn = container.querySelector('button[aria-label="Select and Move"]') as HTMLButtonElement | null;
+    assert.ok(panBtn && moveBtn, 'Expected Pan Bed and Select and Move toolbar buttons');
+    assert.equal(panBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(moveBtn.getAttribute('aria-pressed'), 'false');
+
+    const layersBtn = container.querySelector('button[aria-label="Layer visibility"]') as HTMLButtonElement | null;
+    assert.ok(layersBtn, 'Expected Layer visibility button');
+    act(() => {
+      layersBtn.click();
+    });
+
+    const layersPopoverContainer = layersBtn.parentElement as HTMLElement;
+    const layerLabels = Array.from(layersPopoverContainer.querySelectorAll('label')).filter((label) =>
+      label.querySelector('input[type="checkbox"]'),
+    );
+    const labelTexts = layerLabels.map((label) => label.textContent?.trim());
+    assert.equal(labelTexts[labelTexts.length - 1], 'Original Position');
+
+    const originalCheckbox = layerLabels[layerLabels.length - 1].querySelector('input[type="checkbox"]') as HTMLInputElement;
+    assert.equal(originalCheckbox.checked, false);
+    for (let i = 0; i < layerLabels.length - 1; i++) {
+      const cb = layerLabels[i].querySelector('input[type="checkbox"]') as HTMLInputElement;
+      assert.equal(cb.checked, true, `Expected layer "${labelTexts[i]}" to be checked by default`);
+    }
+
+    // Change active tool and layer checkboxes, then verify persistence across remount
+    act(() => {
+      originalCheckbox.click();
+      (layerLabels[0].querySelector('input[type="checkbox"]') as HTMLInputElement).click();
+      moveBtn.click();
+    });
+
+    act(() => {
+      root.unmount();
+    });
+    container = domWindow.document.createElement('div') as unknown as HTMLDivElement;
+    domWindow.document.body.innerHTML = '';
+    domWindow.document.body.appendChild(container as unknown as Parameters<typeof domWindow.document.body.appendChild>[0]);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(<App />);
+    });
+
+    const remountedPanBtn = container.querySelector('button[aria-label="Pan Bed"]') as HTMLButtonElement;
+    const remountedMoveBtn = container.querySelector('button[aria-label="Select and Move"]') as HTMLButtonElement;
+    assert.equal(remountedPanBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(remountedMoveBtn.getAttribute('aria-pressed'), 'true');
+
+    const remountedLayersBtn = container.querySelector('button[aria-label="Layer visibility"]') as HTMLButtonElement;
+    act(() => {
+      remountedLayersBtn.click();
+    });
+
+    const remountedLayersPopoverContainer = remountedLayersBtn.parentElement as HTMLElement;
+    const remountedLayerLabels = Array.from(remountedLayersPopoverContainer.querySelectorAll('label')).filter((label) =>
+      label.querySelector('input[type="checkbox"]'),
+    );
+    const remountedFirstCb = remountedLayerLabels[0].querySelector('input[type="checkbox"]') as HTMLInputElement;
+    const remountedOriginalCb = remountedLayerLabels[remountedLayerLabels.length - 1].querySelector('input[type="checkbox"]') as HTMLInputElement;
+    assert.equal(remountedFirstCb.checked, false);
+    assert.equal(remountedOriginalCb.checked, true);
+  });
+
+  it('opens a confirmation modal when clicking New file and clears bed only on confirmation', async () => {
+    act(() => {
+      root.render(<App />);
+    });
+
+    // Load a sample so New file is enabled
+    act(() => {
+      (container.querySelector('button[aria-label="Sample job library"]') as HTMLButtonElement).click();
+    });
+    await waitForSampleLibrary();
+    const loadButtons = Array.from(container.querySelectorAll('button')).filter(
+      (btn) => btn.textContent?.trim() === 'Load raw',
+    ) as HTMLButtonElement[];
+    await act(async () => {
+      loadButtons[0].click();
+    });
+
+    const newFileBtn = container.querySelector('button[aria-label="New file"]') as HTMLButtonElement;
+    assert.equal(newFileBtn.disabled, false);
+
+    // Click New file -> confirmation modal opens, parts remain intact
+    act(() => {
+      newFileBtn.click();
+    });
+    const dialog = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
+    assert.ok(dialog, 'Expected confirmation modal dialog to open');
+
+    const cancelBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    assert.ok(cancelBtn, 'Expected Cancel button in modal');
+    act(() => {
+      cancelBtn.click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+    assert.equal(newFileBtn.disabled, false, 'Parts should still be present after canceling');
+
+    // Re-open and confirm Clear bed
+    act(() => {
+      newFileBtn.click();
+    });
+    const confirmDialog = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    const clearBtn = Array.from(confirmDialog.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Clear bed',
+    ) as HTMLButtonElement;
+    assert.ok(clearBtn, 'Expected Clear bed button in modal');
+    act(() => {
+      clearBtn.click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+    assert.equal((container.querySelector('button[aria-label="New file"]') as HTMLButtonElement).disabled, true);
+  });
 });

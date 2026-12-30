@@ -281,12 +281,14 @@ export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   leadInRampMm: 0,
 };
 
+export const DEFAULT_CANVAS_TOOL: CanvasTool = 'pan';
+
 export const DEFAULT_LAYERS: LayerVisibility = {
   parts: true,
   corners: true,
   bridges: true,
   directionArrows: true,
-  ghostOriginal: true,
   labels: true,
   centerOfGravity: true,
+  ghostOriginal: false,
 };

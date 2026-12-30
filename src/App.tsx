@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  DEFAULT_LAYERS,
+  DEFAULT_CANVAS_TOOL,
   type AppView,
   type CanvasTool,
   type CustomTravelRouteEdit,
@@ -26,7 +26,16 @@ import {
   validateLayoutAndToolpath,
 } from './core/optimizer';
 import { OptimizeCancelledError, runOptimizeAsync } from './core/runOptimizeAsync';
-import { loadJob, loadMachineSettings, saveJob, saveMachineSettings } from './core/storage';
+import {
+  loadCanvasTool,
+  loadJob,
+  loadLayerVisibility,
+  loadMachineSettings,
+  saveCanvasTool,
+  saveJob,
+  saveLayerVisibility,
+  saveMachineSettings,
+} from './core/storage';
 import { TopBar } from './components/TopBar';
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { SimulationBar } from './components/SimulationBar';
@@ -62,9 +71,10 @@ export default function App() {
   const [parts, setParts] = useState<PartContour[]>(() => loadJob());
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<AppView>('workspace');
-  const [activeTool, setActiveTool] = useState<CanvasTool>('select');
+  const [activeTool, setActiveTool] = useState<CanvasTool>(() => loadCanvasTool());
+  const lastNonRouteToolRef = useRef<CanvasTool>(activeTool === 'route' ? DEFAULT_CANVAS_TOOL : activeTool);
   const [routeEdit, setRouteEdit] = useState<CustomTravelRouteEdit | null>(null);
-  const [layers, setLayers] = useState<LayerVisibility>(DEFAULT_LAYERS);
+  const [layers, setLayers] = useState<LayerVisibility>(() => loadLayerVisibility());
   const [importUnit, setImportUnit] = useState<ImportUnit>('auto');
   const [importStatus, setImportStatus] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   const [lastSummary, setLastSummary] = useState<OptimizationSummary | null>(null);
@@ -160,10 +170,21 @@ export default function App() {
     };
   }, [parts]);
 
-  // Persist settings locally
+  // Persist settings, active tool, and layer visibility locally
   useEffect(() => {
     saveMachineSettings(settings);
   }, [settings]);
+
+  useEffect(() => {
+    if (activeTool !== 'route') {
+      lastNonRouteToolRef.current = activeTool;
+    }
+    saveCanvasTool(activeTool);
+  }, [activeTool]);
+
+  useEffect(() => {
+    saveLayerVisibility(layers);
+  }, [layers]);
 
   const pushHistory = useCallback((snapshot: PartContour[]) => {
     setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneParts(snapshot)]);
@@ -796,7 +817,7 @@ export default function App() {
         }
       }
       setRouteEdit(null);
-      setActiveTool('select');
+      setActiveTool(lastNonRouteToolRef.current);
     },
     [parts, pushHistory, routeEdit],
   );
@@ -864,7 +885,7 @@ export default function App() {
       );
       if (routeEdit?.fromPartId === partId || routeEdit?.toPartId === partId) {
         setRouteEdit(null);
-        setActiveTool('select');
+        setActiveTool(lastNonRouteToolRef.current);
       }
       if (selectedPartId === partId) setSelectedPartId(null);
     },
@@ -876,7 +897,7 @@ export default function App() {
     pushHistory(parts);
     setParts([]);
     setRouteEdit(null);
-    setActiveTool('select');
+    setActiveTool((prev) => (prev === 'route' ? lastNonRouteToolRef.current : prev));
     setSelectedPartId(null);
     setLastSummary(null);
     resetSimulation();
@@ -888,7 +909,7 @@ export default function App() {
       if (isOptimizingRef.current) return;
       resetSimulation();
       setRouteEdit(null);
-      setActiveTool('select');
+      setActiveTool((prev) => (prev === 'route' ? lastNonRouteToolRef.current : prev));
       const prevParts = cloneParts(parts);
       const loaded = sample.buildParts(settings.minCornerAngleDeg);
 

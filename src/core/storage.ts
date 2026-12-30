@@ -1,7 +1,11 @@
 import {
+  DEFAULT_CANVAS_TOOL,
+  DEFAULT_LAYERS,
   DEFAULT_MACHINE_SETTINGS,
   MAX_FEED_RATE_MM_PER_SEC,
   MIN_FEED_RATE_MM_PER_SEC,
+  type CanvasTool,
+  type LayerVisibility,
   type MachineSettings,
   type PartContour,
 } from '../types/cad';
@@ -112,6 +116,68 @@ export function loadJob(): PartContour[] {
 export function saveJob(parts: PartContour[]): void {
   try {
     window.localStorage.setItem(JOB_KEY, JSON.stringify(parts));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+const LAYERS_KEY = 'thermopath_layers_v1';
+
+export function loadLayerVisibility(): LayerVisibility {
+  try {
+    const raw = window.localStorage.getItem(LAYERS_KEY);
+    if (!raw) return { ...DEFAULT_LAYERS };
+    const parsed = JSON.parse(raw) as Partial<Record<keyof LayerVisibility, unknown>>;
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_LAYERS };
+    return {
+      parts: typeof parsed.parts === 'boolean' ? parsed.parts : DEFAULT_LAYERS.parts,
+      corners: typeof parsed.corners === 'boolean' ? parsed.corners : DEFAULT_LAYERS.corners,
+      bridges: typeof parsed.bridges === 'boolean' ? parsed.bridges : DEFAULT_LAYERS.bridges,
+      directionArrows:
+        typeof parsed.directionArrows === 'boolean'
+          ? parsed.directionArrows
+          : DEFAULT_LAYERS.directionArrows,
+      labels: typeof parsed.labels === 'boolean' ? parsed.labels : DEFAULT_LAYERS.labels,
+      centerOfGravity:
+        typeof parsed.centerOfGravity === 'boolean'
+          ? parsed.centerOfGravity
+          : DEFAULT_LAYERS.centerOfGravity,
+      ghostOriginal:
+        typeof parsed.ghostOriginal === 'boolean'
+          ? parsed.ghostOriginal
+          : DEFAULT_LAYERS.ghostOriginal,
+    };
+  } catch {
+    return { ...DEFAULT_LAYERS };
+  }
+}
+
+export function saveLayerVisibility(layers: LayerVisibility): void {
+  try {
+    window.localStorage.setItem(LAYERS_KEY, JSON.stringify(layers));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+const ACTIVE_TOOL_KEY = 'thermopath_active_tool_v1';
+
+export function loadCanvasTool(): CanvasTool {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_TOOL_KEY);
+    if (raw === 'pan' || raw === 'select' || raw === 'corner') {
+      return raw;
+    }
+    return DEFAULT_CANVAS_TOOL;
+  } catch {
+    return DEFAULT_CANVAS_TOOL;
+  }
+}
+
+export function saveCanvasTool(tool: CanvasTool): void {
+  if (tool === 'route') return;
+  try {
+    window.localStorage.setItem(ACTIVE_TOOL_KEY, tool);
   } catch {
     // Ignore storage quota errors
   }

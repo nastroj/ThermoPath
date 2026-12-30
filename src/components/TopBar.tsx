@@ -6,7 +6,7 @@ import {
   ChevronDown,
   Crosshair,
   Download,
-  FilePlus2,
+  File as FileIcon,
   Hand,
   HelpCircle,
   Layers,
@@ -76,8 +76,8 @@ const LAYER_ITEMS: { key: keyof LayerVisibility; label: string }[] = [
   { key: 'corners', label: 'Corner Markers' },
   { key: 'centerOfGravity', label: 'Center of Gravity' },
   { key: 'directionArrows', label: 'Direction Arrows' },
-  { key: 'ghostOriginal', label: 'Original Position' },
   { key: 'labels', label: 'Cut Order Index' },
+  { key: 'ghostOriginal', label: 'Original Position' },
 ];
 
 const SHORTCUTS: { keys: string; desc: string }[] = [
@@ -142,6 +142,9 @@ export function TopBar({
   const layersPopoverRef = useRef<HTMLDivElement>(null);
   const shortcutsPopoverRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const newFileModalRef = useRef<HTMLDivElement>(null);
+  const cancelNewFileBtnRef = useRef<HTMLButtonElement>(null);
+  const prevFocusedNewFileRef = useRef<HTMLElement | null>(null);
 
   useLayoutEffect(() => {
     const el = headerRef.current;
@@ -157,7 +160,7 @@ export function TopBar({
       ro.disconnect();
       window.removeEventListener('resize', measure);
     };
-  }, [activeView, confirmingNewFile]);
+  }, [activeView]);
 
   useEffect(() => {
     if (!sequenceOpen && !layersOpen && !shortcutsOpen) return;
@@ -194,8 +197,44 @@ export function TopBar({
 
   useEffect(() => {
     if (!confirmingNewFile) return;
-    const timer = window.setTimeout(() => setConfirmingNewFile(false), 5000);
-    return () => window.clearTimeout(timer);
+    prevFocusedNewFileRef.current = document.activeElement as HTMLElement | null;
+    cancelNewFileBtnRef.current?.focus();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setConfirmingNewFile(false);
+        return;
+      }
+      if (e.key === 'Tab') {
+        const container = newFileModalRef.current;
+        if (!container) return;
+        const focusable = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusable.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      prevFocusedNewFileRef.current?.focus();
+    };
   }, [confirmingNewFile]);
 
   useEffect(() => {
@@ -211,6 +250,7 @@ export function TopBar({
   };
 
   return (
+    <>
     <header ref={headerRef} className="relative z-40 shrink-0 bg-white border-b border-slate-200 select-none">
       {/* Row 1: Brand + primary file/history/export actions + Help */}
       <div className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-4 py-1.5 bg-slate-50/90">
@@ -239,45 +279,20 @@ export function TopBar({
         <div className="relative flex-1 min-w-0">
           <div className="flex flex-nowrap overflow-x-auto sm:overflow-visible items-center gap-1 sm:gap-1.5 pr-3 sm:pr-0">
             {/* New file */}
-            {confirmingNewFile ? (
-              <div className="inline-flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onNewFile();
-                    setConfirmingNewFile(false);
-                    setSequenceOpen(false);
-                    if (activeView !== 'workspace') onChangeView('workspace');
-                  }}
-                  className="inline-flex items-center gap-1.5 h-9 lg:h-8 px-2.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                  title="Confirm clearing the bed and starting a new file"
-                >
-                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Clear bed?</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmingNewFile(false)}
-                  className={`${ROW_BTN_BASE} w-9 lg:w-8 ${BTN_IDLE}`}
-                  title="Cancel"
-                  aria-label="Cancel clear bed"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={parts.length === 0 || isOptimizing}
-                onClick={() => setConfirmingNewFile(true)}
-                title="Clear bed and start a new file"
-                aria-label="New file"
-                className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} border-slate-300 bg-white text-slate-700 hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white`}
-              >
-                <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden lg:inline">New file</span>
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={parts.length === 0 || isOptimizing}
+              onClick={() => {
+                closeMenus();
+                setConfirmingNewFile(true);
+              }}
+              title="Clear bed and start a new file"
+              aria-label="New file"
+              className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} border-slate-300 bg-white text-slate-700 hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:text-slate-400 disabled:border-slate-200 disabled:hover:bg-white`}
+            >
+              <FileIcon className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden lg:inline">New file</span>
+            </button>
 
             {/* Import */}
             <button
@@ -818,5 +833,66 @@ export function TopBar({
         </div>
       )}
     </header>
+    {confirmingNewFile && (
+      <div
+        ref={newFileModalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="new-file-dialog-title"
+        aria-describedby="new-file-dialog-desc"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) setConfirmingNewFile(false);
+        }}
+        className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/35 backdrop-blur-[2px]"
+      >
+        <div className="w-full max-w-sm bg-white border border-slate-200 rounded-lg shadow-xl p-5 space-y-4">
+          <div className="flex items-start gap-3.5">
+            <div className="w-9 h-9 rounded-md bg-red-50 border border-red-100 flex items-center justify-center shrink-0">
+              <FileIcon className="w-4 h-4 text-red-700" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h2
+                id="new-file-dialog-title"
+                className="text-sm font-semibold text-slate-900 leading-snug"
+              >
+                Start a new file?
+              </h2>
+              <p
+                id="new-file-dialog-desc"
+                className="text-xs text-slate-600 mt-1 leading-relaxed"
+              >
+                This will clear all <span className="font-mono tabular-nums">{parts.length}</span>{' '}
+                {parts.length === 1 ? 'part' : 'parts'} from the bed. You can restore them with Undo
+                (Ctrl+Z).
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              ref={cancelNewFileBtnRef}
+              type="button"
+              onClick={() => setConfirmingNewFile(false)}
+              className="min-h-[38px] sm:min-h-0 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onNewFile();
+                setConfirmingNewFile(false);
+                setSequenceOpen(false);
+                if (activeView !== 'workspace') onChangeView('workspace');
+              }}
+              className="inline-flex items-center gap-1.5 min-h-[38px] sm:min-h-0 px-3.5 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Clear bed</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+    </>
   );
 }
