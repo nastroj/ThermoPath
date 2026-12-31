@@ -449,6 +449,7 @@ export function TopBar({
             type="button"
             onClick={() => {
               setSequenceOpen(false);
+              setSelectionOpen(false);
               setLayersOpen(false);
               setShortcutsOpen((o) => !o);
             }}
@@ -499,6 +500,7 @@ export function TopBar({
                 <button
                   type="button"
                   onClick={() => {
+                    setSelectionOpen(false);
                     setLayersOpen(false);
                     setShortcutsOpen(false);
                     setSequenceOpen((open) => !open);
@@ -1010,6 +1012,7 @@ export function TopBar({
                   type="button"
                   onClick={() => {
                     setSequenceOpen(false);
+                    setSelectionOpen(false);
                     setShortcutsOpen(false);
                     setLayersOpen((o) => !o);
                   }}
