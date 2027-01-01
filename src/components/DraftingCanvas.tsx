@@ -10,6 +10,7 @@ import type {
   ValidationResult,
 } from '../types/cad';
 import {
+  computeRemnantMetrics,
   dist,
   getBoundingBox,
   getCandidateCorners,
@@ -544,43 +545,45 @@ export function DraftingCanvas({
     ctx.lineWidth = 1.25;
     ctx.strokeRect(bedX, bedY, bedW, bedH);
 
-    // Subtle vertical guillotine cut line highlighting reusable right-hand Styrodur remnant
+    // Subtle vertical guillotine cut line highlighting reusable Styrodur remnant (left or right side)
     if (parts.length > 0) {
-      let maxPartX = 0;
-      for (const p of parts) {
-        const bb = partGeometry.get(p)!.bounds;
-        if (bb.maxX > maxPartX) maxPartX = bb.maxX;
-      }
-      const cutLineX = Math.min(
-        settings.bedWidth,
-        Math.ceil(maxPartX + Math.max(4, settings.clearanceMm)),
-      );
-      const remnantW = settings.bedWidth - cutLineX;
-      if (remnantW >= 80) {
-        const cutSx = mmToScreen({ x: cutLineX, y: 0 }).x;
-        const remPxW = bedX + bedW - cutSx;
+      const rem = computeRemnantMetrics(parts, settings);
+      if (rem.remnantWidthMm >= 40 || !rem.meetsMinWidth) {
+        const cutSx = mmToScreen({ x: rem.cutLineX, y: 0 }).x;
+        const zoneStartX = rem.remnantSide === 'left' ? bedX : cutSx;
+        const zoneEndX = rem.remnantSide === 'left' ? cutSx : bedX + bedW;
+        const remPxW = Math.max(0, zoneEndX - zoneStartX);
+        const meetsMin = rem.meetsMinWidth;
         ctx.save();
-        ctx.fillStyle = 'rgba(16, 185, 129, 0.04)';
-        ctx.fillRect(cutSx, bedY, remPxW, bedH);
-        ctx.setLineDash([5, 5]);
-        ctx.strokeStyle = 'rgba(5, 150, 105, 0.55)';
-        ctx.lineWidth = 1.1;
+        ctx.fillStyle = meetsMin
+          ? 'rgba(16, 185, 129, 0.045)'
+          : 'rgba(217, 119, 6, 0.05)';
+        ctx.fillRect(zoneStartX, bedY, remPxW, bedH);
+        ctx.setLineDash(settings.includeRemnantCut ? [7, 4] : [5, 5]);
+        ctx.strokeStyle = meetsMin
+          ? 'rgba(5, 150, 105, 0.6)'
+          : 'rgba(217, 119, 6, 0.72)';
+        ctx.lineWidth = settings.includeRemnantCut ? 1.4 : 1.1;
         ctx.beginPath();
         ctx.moveTo(cutSx, bedY);
         ctx.lineTo(cutSx, bedY + bedH);
         ctx.stroke();
         ctx.setLineDash([]);
-        const remLabel = `Remnant ${remnantW} × ${settings.bedHeight} mm`;
+        const remLabel = meetsMin
+          ? `Remnant ${rem.remnantWidthMm} × ${rem.remnantHeightMm} mm`
+          : `Remnant ${rem.remnantWidthMm} mm (< ${settings.minRemnantWidthMm} min)`;
         ctx.font = '500 10px "IBM Plex Mono", monospace';
         const remTextW = ctx.measureText(remLabel).width;
         const canDrawRemLabel = rotatePortraitView
           ? remPxW >= 24 && bedH >= remTextW + 12
           : remPxW >= 110;
         if (canDrawRemLabel) {
-          ctx.fillStyle = 'rgba(4, 120, 87, 0.78)';
+          ctx.fillStyle = meetsMin
+            ? 'rgba(4, 120, 87, 0.82)'
+            : 'rgba(180, 83, 9, 0.88)';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          const rx = cutSx + remPxW * 0.5;
+          const rx = zoneStartX + remPxW * 0.5;
           const ry = bedY + bedH * 0.5;
           if (rotatePortraitView) {
             ctx.save();
@@ -712,6 +715,10 @@ export function DraftingCanvas({
         } else if (seg.kind === 'loop') {
           ctx.strokeStyle = '#0d9488';
           ctx.lineWidth = 1.55;
+        } else if (seg.kind === 'remnant_cut') {
+          ctx.strokeStyle = '#059669';
+          ctx.lineWidth = 2.0;
+          ctx.setLineDash([8, 4]);
         } else if (seg.kind === 'bridge') {
           ctx.strokeStyle = '#ea580c';
           ctx.lineWidth = 1.9;
@@ -735,38 +742,51 @@ export function DraftingCanvas({
           ctx.restore();
         }
 
-        // Direction arrowhead placed on the longest actual sub-segment of the bridge
-        if (layers.directionArrows && isTravel && sPts.length >= 2) {
-          let bestA = sPts[0];
-          let bestB = sPts[1];
-          let bestLen = Math.hypot(bestB.x - bestA.x, bestB.y - bestA.y);
-          for (let i = 1; i + 1 < sPts.length; i++) {
-            const pA = sPts[i];
-            const pB = sPts[i + 1];
-            const len = Math.hypot(pB.x - pA.x, pB.y - pA.y);
-            if (len > bestLen) {
-              bestLen = len;
-              bestA = pA;
-              bestB = pB;
+        // Direction arrowhead placed on the longest actual sub-segment of travels, remnant cuts, and perimeter contours
+        if (layers.directionArrows && sPts.length >= 2) {
+          if (isTravel || seg.kind === 'remnant_cut') {
+            let bestA = sPts[0];
+            let bestB = sPts[1];
+            let bestLen = Math.hypot(bestB.x - bestA.x, bestB.y - bestA.y);
+            for (let i = 1; i + 1 < sPts.length; i++) {
+              const pA = sPts[i];
+              const pB = sPts[i + 1];
+              const len = Math.hypot(pB.x - pA.x, pB.y - pA.y);
+              if (len > bestLen) {
+                bestLen = len;
+                bestA = pA;
+                bestB = pB;
+              }
             }
-          }
-          if (bestLen > 24) {
-            const mid = { x: (bestA.x + bestB.x) * 0.5, y: (bestA.y + bestB.y) * 0.5 };
-            drawArrowHead(
-              ctx,
-              bestA,
-              mid,
-              7,
-              isCrossing
-                ? '#dc2626'
-                : seg.detoured
-                  ? seg.kind === 'return'
-                    ? '#64748b'
-                    : '#d97706'
-                  : seg.kind === 'return'
-                    ? '#64748b'
-                    : '#ea580c',
-            );
+            if (bestLen > 24) {
+              const mid = { x: (bestA.x + bestB.x) * 0.5, y: (bestA.y + bestB.y) * 0.5 };
+              drawArrowHead(
+                ctx,
+                bestA,
+                mid,
+                7,
+                isCrossing
+                  ? '#dc2626'
+                  : seg.kind === 'remnant_cut'
+                    ? '#059669'
+                    : seg.detoured
+                      ? seg.kind === 'return'
+                        ? '#64748b'
+                        : '#d97706'
+                      : seg.kind === 'return'
+                        ? '#64748b'
+                        : '#ea580c',
+              );
+            }
+          } else if (seg.kind === 'perimeter' && sPts.length >= 3) {
+            // Draw a subtle CW/CCW direction chevron along the closing approach edge
+            const endA = sPts[sPts.length - 2];
+            const endB = sPts[sPts.length - 1];
+            const segLen = Math.hypot(endB.x - endA.x, endB.y - endA.y);
+            if (segLen > 18) {
+              const tPos = { x: endA.x + (endB.x - endA.x) * 0.55, y: endA.y + (endB.y - endA.y) * 0.55 };
+              drawArrowHead(ctx, endA, tPos, 5.5, 'rgba(29, 78, 216, 0.78)');
+            }
           }
         }
       });
@@ -910,19 +930,6 @@ export function DraftingCanvas({
           }
           ctx.restore();
 
-          // Distinct exit corner for Split Pass mode
-          if (settings.cutStrategy === 'split_pass' && report.exitCornerIndex !== report.entryCornerIndex) {
-            const exitSp = mmToScreen(wPts[report.exitCornerIndex]);
-            ctx.save();
-            ctx.fillStyle = '#1d4ed8';
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1.4;
-            ctx.beginPath();
-            ctx.rect(exitSp.x - 3.5, exitSp.y - 3.5, 7, 7);
-            ctx.fill();
-            ctx.stroke();
-            ctx.restore();
-          }
         }
       }
     }
@@ -1442,7 +1449,7 @@ export function DraftingCanvas({
       const hit = findNearestCornerHit(sx, sy, isTouch ? 28 : 15);
       if (hit) {
         onSelectPart(hit.partId);
-        onPinCorner(hit.partId, hit.cornerIndex, e.shiftKey && settings.cutStrategy === 'split_pass');
+        onPinCorner(hit.partId, hit.cornerIndex, false);
       }
       return;
     }
@@ -1841,7 +1848,6 @@ export function DraftingCanvas({
           className={`absolute bottom-3 ${rotatePortraitView ? 'left-3 right-3' : 'left-8 right-8'} sm:left-9 md:right-auto px-3 py-1.5 bg-slate-900/90 text-white text-[11px] sm:text-xs rounded-md pointer-events-none select-none`}
         >
           Tap or click any outline vertex to pin entry point
-          {settings.cutStrategy === 'split_pass' ? ' · Shift-click to pin exit corner' : ''}
         </div>
       )}
       {activeTool === 'route' && (

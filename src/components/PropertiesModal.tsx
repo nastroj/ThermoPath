@@ -755,16 +755,48 @@ export function PropertiesModal({
                 </div>
 
                 {selectedPartCoG && (
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 pt-0.5 tabular-nums">
-                    <span className="text-slate-500">Center of gravity</span>
-                    <span className="font-mono text-slate-800">
-                      {selectedPartCoG.x.toFixed(1)}, {selectedPartCoG.y.toFixed(1)} mm
-                      {selectedPartReport && (
-                        <span className="text-violet-700 ml-1.5">
-                          · ΔX {Math.abs(selectedPartCoG.x - selectedPartReport.entryPoint.x).toFixed(1)}
-                        </span>
-                      )}
-                    </span>
+                  <div className="space-y-1 pt-0.5 text-[11px] text-slate-600 tabular-nums">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500">Center of gravity</span>
+                      <span className="font-mono text-slate-800">
+                        {selectedPartCoG.x.toFixed(1)}, {selectedPartCoG.y.toFixed(1)} mm
+                      </span>
+                    </div>
+                    {selectedPartReport && (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-500">Closing moment ΔX</span>
+                          <span className="font-mono text-slate-800">
+                            {selectedPartReport.momentArmXMm.toFixed(1)} mm
+                            <span
+                              className={`ml-1.5 font-sans ${
+                                selectedPartReport.upperHalfFinish
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              · {selectedPartReport.upperHalfFinish ? 'Upper half' : 'Lower half'}
+                            </span>
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-500">Cut direction</span>
+                          <span className="font-mono text-slate-800 uppercase">
+                            Outer: {selectedPartReport.cutDirection}
+                            {selectedPartReport.holeCutDirections &&
+                              selectedPartReport.holeCutDirections.length > 0 && (
+                                <span className="text-slate-500 ml-1.5 normal-case">
+                                  · {selectedPartReport.holeCutDirections.length}{' '}
+                                  {selectedPartReport.holeCutDirections.length === 1 ? 'hole' : 'holes'}:{' '}
+                                  <span className="uppercase">
+                                    {selectedPartReport.holeCutDirections.join(', ')}
+                                  </span>
+                                </span>
+                              )}
+                          </span>
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -892,44 +924,6 @@ export function PropertiesModal({
                     ))}
                   </select>
                 </div>
-
-                {settings.cutStrategy === 'split_pass' && (
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-[11px] text-slate-500">Exit corner</span>
-                      {selectedPart.pinnedExitCornerIndex !== null && (
-                        <button
-                          type="button"
-                          onClick={() => onSetPinnedExitCorner(selectedPart.id, null)}
-                          className="text-[11px] text-blue-700 hover:underline"
-                        >
-                          Auto pick
-                        </button>
-                      )}
-                    </div>
-                    <select
-                      value={
-                        selectedPart.pinnedExitCornerIndex === null
-                          ? 'auto'
-                          : String(selectedPart.pinnedExitCornerIndex)
-                      }
-                      onChange={(e) =>
-                        onSetPinnedExitCorner(
-                          selectedPart.id,
-                          e.target.value === 'auto' ? null : Number(e.target.value),
-                        )
-                      }
-                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-blue-600"
-                    >
-                      <option value="auto">Automatic best exit corner</option>
-                      {getCandidateCorners(selectedPart).map((c) => (
-                        <option key={c.index} value={String(c.index)}>
-                          Vertex #{c.index} · {c.isSharp ? `${c.turnAngleDeg.toFixed(0)}° sharp` : 'smooth'}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
               </div>
             </>
           )}

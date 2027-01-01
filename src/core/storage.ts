@@ -4,22 +4,41 @@ import {
   DEFAULT_MACHINE_SETTINGS,
   MAX_FEED_RATE_MM_PER_SEC,
   MIN_FEED_RATE_MM_PER_SEC,
+  getDefaultRemnantSideForStartEdge,
   type CanvasTool,
   type LayerVisibility,
   type MachineSettings,
   type PartContour,
 } from '../types/cad';
 
-const SETTINGS_KEY = 'thermopath_machine_settings_v3';
+const SETTINGS_KEY = 'thermopath_machine_settings_v4';
+const LEGACY_SETTINGS_KEY_V3 = 'thermopath_machine_settings_v3';
 const LEGACY_SETTINGS_KEY_V2 = 'thermopath_machine_settings_v2';
 
 export function loadMachineSettings(): MachineSettings {
   try {
-    const rawV3 = window.localStorage.getItem(SETTINGS_KEY);
-    const raw = rawV3 ?? window.localStorage.getItem(LEGACY_SETTINGS_KEY_V2);
+    const rawV4 = window.localStorage.getItem(SETTINGS_KEY);
+    const rawV3 = window.localStorage.getItem(LEGACY_SETTINGS_KEY_V3);
+    const raw = rawV4 ?? rawV3 ?? window.localStorage.getItem(LEGACY_SETTINGS_KEY_V2);
     if (!raw) return { ...DEFAULT_MACHINE_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<MachineSettings>;
-    const isMigratingFromV2 = !rawV3;
+    const isMigratingToV4 = !rawV4;
+    const isMigratingFromV2 = !rawV4 && !rawV3;
+    const resolvedStartEdge = isMigratingToV4
+      ? DEFAULT_MACHINE_SETTINGS.startEdge
+      : parsed.startEdge && [
+          'top-left',
+          'bottom-left',
+          'top-right',
+          'bottom-right',
+          'origin',
+          'left',
+          'right',
+          'top',
+          'bottom',
+        ].includes(parsed.startEdge)
+        ? parsed.startEdge
+        : DEFAULT_MACHINE_SETTINGS.startEdge;
     return {
       ...DEFAULT_MACHINE_SETTINGS,
       ...parsed,
@@ -31,8 +50,17 @@ export function loadMachineSettings(): MachineSettings {
         : Boolean(parsed.includeRefPartsInExport),
       bedWidth: Math.max(100, Math.min(5000, Number(parsed.bedWidth) || DEFAULT_MACHINE_SETTINGS.bedWidth)),
       bedHeight: Math.max(100, Math.min(3000, Number(parsed.bedHeight) || DEFAULT_MACHINE_SETTINGS.bedHeight)),
-      clearanceMm: Math.max(0, Math.min(200, Number.isFinite(parsed.clearanceMm) ? Number(parsed.clearanceMm) : DEFAULT_MACHINE_SETTINGS.clearanceMm)),
-      minCornerAngleDeg: Math.max(5, Math.min(140, Number(parsed.minCornerAngleDeg) || DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg)),
+      clearanceMm: isMigratingToV4
+        ? DEFAULT_MACHINE_SETTINGS.clearanceMm
+        : Math.max(0, Math.min(200, Number.isFinite(parsed.clearanceMm) ? Number(parsed.clearanceMm) : DEFAULT_MACHINE_SETTINGS.clearanceMm)),
+      minCornerAngleDeg: isMigratingToV4
+        ? DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg
+        : Math.max(5, Math.min(140, Number(parsed.minCornerAngleDeg) || DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg)),
+      rotationMode: isMigratingToV4
+        ? DEFAULT_MACHINE_SETTINGS.rotationMode
+        : parsed.rotationMode && ['free', 'step15', 'step90', 'locked'].includes(parsed.rotationMode)
+          ? parsed.rotationMode
+          : DEFAULT_MACHINE_SETTINGS.rotationMode,
       feedRateMmPerSec: Math.max(
         MIN_FEED_RATE_MM_PER_SEC,
         Math.min(MAX_FEED_RATE_MM_PER_SEC, Number(parsed.feedRateMmPerSec) || DEFAULT_MACHINE_SETTINGS.feedRateMmPerSec),
@@ -57,19 +85,7 @@ export function loadMachineSettings(): MachineSettings {
             : DEFAULT_MACHINE_SETTINGS.cornerLoopSizeMm,
         ),
       ),
-      startEdge: parsed.startEdge && [
-        'top-left',
-        'bottom-left',
-        'top-right',
-        'bottom-right',
-        'origin',
-        'left',
-        'right',
-        'top',
-        'bottom',
-      ].includes(parsed.startEdge)
-        ? parsed.startEdge
-        : DEFAULT_MACHINE_SETTINGS.startEdge,
+      startEdge: resolvedStartEdge,
       kerfWidthMm: Math.max(
         0,
         Math.min(
@@ -88,6 +104,21 @@ export function loadMachineSettings(): MachineSettings {
             : DEFAULT_MACHINE_SETTINGS.leadInRampMm,
         ),
       ),
+      remnantSide: isMigratingToV4
+        ? getDefaultRemnantSideForStartEdge(resolvedStartEdge)
+        : parsed.remnantSide === 'left' || parsed.remnantSide === 'right'
+          ? parsed.remnantSide
+          : getDefaultRemnantSideForStartEdge(resolvedStartEdge),
+      minRemnantWidthMm: Math.max(
+        0,
+        Math.min(
+          Math.max(100, Number(parsed.bedWidth) || DEFAULT_MACHINE_SETTINGS.bedWidth),
+          Number.isFinite(parsed.minRemnantWidthMm)
+            ? Number(parsed.minRemnantWidthMm)
+            : DEFAULT_MACHINE_SETTINGS.minRemnantWidthMm,
+        ),
+      ),
+      includeRemnantCut: Boolean(parsed.includeRemnantCut),
     };
   } catch {
     return { ...DEFAULT_MACHINE_SETTINGS };

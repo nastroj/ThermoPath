@@ -487,17 +487,27 @@ describe('App simulation reset on loading samples and files', () => {
     assert.equal(getZoomPercentText(), fittedZoom, 'Loading a sample should auto-fit the bed');
   });
 
-  it('removes import UI from Options sidebar and opens import modal with auto-detected units and proportional dimensions', async () => {
+  it('removes import UI from Options modal and opens import modal with auto-detected units and proportional dimensions', async () => {
     act(() => {
       root.render(<App />);
     });
 
-    // 1. Options sidebar should have no import dropzone, import units, or resize-imported-file section
-    const sidebar = container.querySelector('aside[aria-label="Inspector and settings"]') as HTMLElement | null;
-    assert.ok(sidebar, 'Expected Options sidebar');
-    assert.equal(sidebar.textContent?.includes('Drop or click SVG / DXF files here'), false);
-    assert.equal(sidebar.textContent?.includes('Import units'), false);
-    assert.equal(sidebar.textContent?.includes('Resize imported file'), false);
+    // 1. Docked Options sidebar is gone; Options modal should have no import dropzone, import units, or resize-imported-file section
+    assert.equal(container.querySelector('aside[aria-label="Inspector and settings"]'), null);
+    const optionsBtn = container.querySelector('button[aria-label="Open options"]') as HTMLButtonElement | null;
+    assert.ok(optionsBtn, 'Expected Open options button');
+    act(() => {
+      optionsBtn.click();
+    });
+    const optionsDialog = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
+    assert.ok(optionsDialog, 'Expected Options modal dialog');
+    assert.equal(optionsDialog.textContent?.includes('Drop or click SVG / DXF files here'), false);
+    assert.equal(optionsDialog.textContent?.includes('Import units'), false);
+    assert.equal(optionsDialog.textContent?.includes('Resize imported file'), false);
+    act(() => {
+      (optionsDialog.querySelector('button[aria-label="Close options"]') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
 
     // 2. Choose an SVG without unit metadata -> Units select defaults to "auto"
     const unitlessSvg =
@@ -588,8 +598,16 @@ describe('App simulation reset on loading samples and files', () => {
     assert.equal(container.querySelector('[role="dialog"]'), null);
     assert.equal((container.querySelector('button[aria-label="New file"]') as HTMLButtonElement).disabled, false);
 
-    // Options sidebar should NOT contain part-specific controls (e.g. Width/Height or Part size)
-    assert.equal(sidebar.textContent?.includes('Part size (mm)'), false);
+    // Options modal should NOT contain part-specific controls (e.g. Width/Height or Part size)
+    act(() => {
+      (container.querySelector('button[aria-label="Open options"]') as HTMLButtonElement).click();
+    });
+    const optionsAfterImport = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    assert.equal(optionsAfterImport.textContent?.includes('Part size (mm)'), false);
+    act(() => {
+      (optionsAfterImport.querySelector('button[aria-label="Close options"]') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
 
     // Open Properties modal from Cut Sequence list row button and verify resized 120 x 50 mm dimensions
     const seqBtnForImported = container.querySelector('button[aria-label^="Cut Sequence"]') as HTMLButtonElement;
@@ -730,10 +748,18 @@ describe('App simulation reset on loading samples and files', () => {
       multiBtn.click();
     });
 
-    // Options sidebar must NOT render multi-part / assembly controls anymore
-    const sidebar = container.querySelector('aside[aria-label="Inspector and settings"]') as HTMLElement;
-    assert.equal(sidebar.textContent?.includes('Multi-part selection'), false);
-    assert.equal(sidebar.textContent?.includes('Assembly size (mm)'), false);
+    // Docked Options sidebar is gone; Options modal must NOT render multi-part / assembly controls
+    assert.equal(container.querySelector('aside[aria-label="Inspector and settings"]'), null);
+    act(() => {
+      (container.querySelector('button[aria-label="Open options"]') as HTMLButtonElement).click();
+    });
+    const optionsModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    assert.equal(optionsModal.textContent?.includes('Multi-part selection'), false);
+    assert.equal(optionsModal.textContent?.includes('Assembly size (mm)'), false);
+    act(() => {
+      (optionsModal.querySelector('button[aria-label="Close options"]') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
 
     // Open Properties modal from main toolbar button
     const propsToolbarBtn = container.querySelector('button[aria-label="Part properties"]') as HTMLButtonElement;
@@ -827,5 +853,54 @@ describe('App simulation reset on loading samples and files', () => {
     });
     const reopenedModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
     assert.ok(reopenedModal.textContent?.includes('Group 1'), 'Expected Undo to restore Group 1');
+    act(() => {
+      (reopenedModal.querySelector('button[aria-label="Close properties"]') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+
+    // Floating Path Status chip on canvas must be gone, and footer Path Stats button opens combined modal
+    assert.equal(container.querySelector('button[aria-label="Expand path status"]'), null);
+    assert.equal(container.querySelector('button[aria-label="Collapse path status"]'), null);
+    const statsBtn = container.querySelector('button[aria-label^="Open path stats"]') as HTMLButtonElement;
+    assert.ok(statsBtn, 'Expected Path Stats button in footer');
+    act(() => {
+      statsBtn.click();
+    });
+    const statsModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    assert.ok(statsModal, 'Expected Path Stats & Status modal to open');
+    assert.ok(statsModal.textContent?.includes('Path Stats & Status'));
+    assert.ok(statsModal.textContent?.includes('Total length'));
+    assert.ok(statsModal.textContent?.includes('Remnant'));
+    act(() => {
+      (statsModal.querySelector('button[aria-label="Close path stats"]') as HTMLButtonElement).click();
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+
+    // 0° / 90° orientation toggle button must be in the footer directly in front of zoom controls
+    const rotateBtn = container.querySelector(
+      'button[aria-label*="Bed view is rotated 90°"], button[aria-label*="Bed view is upright (0°)"]',
+    ) as HTMLButtonElement;
+    assert.ok(rotateBtn, 'Expected 0° / 90° orientation toggle button in footer');
+    const zoomGroup = container.querySelector('[role="group"][aria-label="Canvas zoom controls"]');
+    assert.ok(zoomGroup, 'Expected canvas zoom controls');
+    assert.equal(
+      rotateBtn.nextElementSibling,
+      zoomGroup,
+      'Expected 0° / 90° button to be positioned directly in front of zoom controls',
+    );
+
+    const initialRotateText = rotateBtn.textContent?.trim();
+    assert.ok(initialRotateText === '0°' || initialRotateText === '90°');
+    act(() => {
+      rotateBtn.click();
+    });
+    const toggledRotateText = rotateBtn.textContent?.trim();
+    assert.notEqual(initialRotateText, toggledRotateText, 'Expected orientation button to toggle between 0° and 90°');
+
+    // Verify Properties and Options buttons in TopBar
+    const topBarPropsBtn = container.querySelector('button[aria-label="Part properties"]') as HTMLButtonElement;
+    assert.ok(topBarPropsBtn, 'Expected Properties button in TopBar');
+    const optionsBtn = container.querySelector('button[aria-label="Open options"]') as HTMLButtonElement;
+    assert.ok(optionsBtn, 'Expected Options button in TopBar');
   });
 });

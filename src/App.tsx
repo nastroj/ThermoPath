@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { AlertTriangle, X } from 'lucide-react';
 import {
   DEFAULT_CANVAS_TOOL,
+  getDefaultRemnantSideForStartEdge,
   type AppView,
   type CanvasTool,
   type CustomTravelRouteEdit,
@@ -53,7 +54,8 @@ import {
 import { TopBar } from './components/TopBar';
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { SimulationBar } from './components/SimulationBar';
-import { InspectorPanel } from './components/InspectorPanel';
+import { OptionsModal } from './components/OptionsModal';
+import { PathStatsModal } from './components/PathStatsModal';
 import { PropertiesModal } from './components/PropertiesModal';
 import { OptimizeProgressModal } from './components/OptimizeProgressModal';
 import {
@@ -110,10 +112,9 @@ export default function App() {
   const [lastSummary, setLastSummary] = useState<OptimizationSummary | null>(null);
   const [optimizingJob, setOptimizingJob] = useState<{ label: string; partCount: number } | null>(null);
   const isOptimizingRef = useRef(false);
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
-  );
+  const [optionsModalOpen, setOptionsModalOpen] = useState(false);
   const [propertiesModalOpen, setPropertiesModalOpen] = useState(false);
+  const [statsModalOpen, setStatsModalOpen] = useState(false);
   const [canvasZoomScale, setCanvasZoomScale] = useState(0.65);
   const [fitBedTrigger, setFitBedTrigger] = useState(0);
   const canvasZoomActionsRef = useRef<{
@@ -121,15 +122,13 @@ export default function App() {
     zoomOut: () => void;
     fitBed: () => void;
   } | null>(null);
-  const inspectorButtonRef = useRef<HTMLButtonElement>(null);
+  const optionsButtonRef = useRef<HTMLButtonElement>(null);
+  const statsButtonRef = useRef<HTMLButtonElement>(null);
   const [autoRotatePortrait, setAutoRotatePortrait] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 640 && window.innerHeight > window.innerWidth : false,
   );
   const [isPortraitCanvas, setIsPortraitCanvas] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 640 && window.innerHeight > window.innerWidth : false,
-  );
-  const [isMobileViewport, setIsMobileViewport] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 1024 || window.innerHeight < 600 : false,
   );
   const hasUserManuallyToggledOrientationRef = useRef(false);
 
@@ -147,8 +146,6 @@ export default function App() {
       if (isEditingInput) return;
 
       const isNarrowMobile = window.innerWidth < 640 && window.innerHeight > window.innerWidth;
-      const isMobile = window.innerWidth < 1024 || window.innerHeight < 600;
-      setIsMobileViewport(isMobile);
       if (!hasUserManuallyToggledOrientationRef.current) {
         setAutoRotatePortrait(isNarrowMobile);
       }
@@ -187,7 +184,9 @@ export default function App() {
     if (nextView !== 'workspace') {
       lastFrameRef.current = null;
       setIsPlaying(false);
+      setOptionsModalOpen(false);
       setPropertiesModalOpen(false);
+      setStatsModalOpen(false);
     }
     setActiveView(nextView);
   }, []);
@@ -319,7 +318,13 @@ export default function App() {
   }, [toolpath, progressDistMm]);
 
   const handleUpdateSettings = useCallback((patch: Partial<MachineSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
+    setSettings((prev) => {
+      const nextPatch =
+        patch.startEdge !== undefined && patch.remnantSide === undefined
+          ? { ...patch, remnantSide: getDefaultRemnantSideForStartEdge(patch.startEdge) }
+          : patch;
+      return { ...prev, ...nextPatch };
+    });
     if (patch.minCornerAngleDeg !== undefined) {
       const angle = patch.minCornerAngleDeg;
       setParts((currParts) =>
@@ -1294,7 +1299,9 @@ export default function App() {
     setActiveTool((prev) => (prev === 'route' ? lastNonRouteToolRef.current : prev));
     setSelectedPartIds([]);
     setMultiSelectMode(false);
+    setOptionsModalOpen(false);
     setPropertiesModalOpen(false);
+    setStatsModalOpen(false);
     setLastSummary(null);
     resetSimulation();
     setImportStatus({ kind: 'ok', message: 'Cleared bed for new file. Press Undo (Ctrl+Z) to restore.' });
@@ -1305,7 +1312,9 @@ export default function App() {
       if (isOptimizingRef.current) return;
       resetSimulation();
       setRouteEdit(null);
+      setOptionsModalOpen(false);
       setPropertiesModalOpen(false);
+      setStatsModalOpen(false);
       setActiveTool((prev) => (prev === 'route' ? lastNonRouteToolRef.current : prev));
       const prevParts = cloneParts(parts);
       const loaded = sample.buildParts(settings.minCornerAngleDeg);
@@ -1363,11 +1372,14 @@ export default function App() {
     resetSimulation();
   }, [resetSimulation]);
 
-  const handleCloseSidebar = useCallback(() => {
-    setSidebarOpen(false);
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-      requestAnimationFrame(() => inspectorButtonRef.current?.focus());
-    }
+  const handleCloseOptions = useCallback(() => {
+    setOptionsModalOpen(false);
+    requestAnimationFrame(() => optionsButtonRef.current?.focus());
+  }, []);
+
+  const handleCloseStats = useCallback(() => {
+    setStatsModalOpen(false);
+    requestAnimationFrame(() => statsButtonRef.current?.focus());
   }, []);
 
   return (
@@ -1411,25 +1423,15 @@ export default function App() {
         onToggleLock={handleToggleLock}
         onDeletePart={handleDeletePart}
         onQuickExport={() => handleChangeView('export')}
-        showPortraitRotate={isMobileViewport || isPortraitCanvas}
-        autoRotatePortrait={autoRotatePortrait}
-        onToggleRotatePortrait={handleToggleRotatePortrait}
-        isSidebarOpen={sidebarOpen}
-        onToggleSidebar={() => setSidebarOpen((open) => !open)}
+        optionsOpen={optionsModalOpen}
+        onToggleOptions={() => setOptionsModalOpen((open) => !open)}
         propertiesOpen={propertiesModalOpen}
         onOpenProperties={handleOpenProperties}
-        inspectorButtonRef={inspectorButtonRef}
+        optionsButtonRef={optionsButtonRef}
       />
 
       {activeView === 'workspace' && (
         <main className="relative flex-1 min-h-0 flex overflow-hidden">
-          {sidebarOpen && (
-            <div
-              onClick={() => setSidebarOpen(false)}
-              aria-hidden="true"
-              className="fixed inset-0 z-30 bg-slate-900/35 backdrop-blur-[1px] lg:hidden"
-            />
-          )}
 
           <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden">
             {importStatus?.kind === 'error' && (
@@ -1484,11 +1486,18 @@ export default function App() {
               isPlaying={isPlaying}
               progressDistMm={progressDistMm}
               speedMultiplier={speedMultiplier}
-              currentPoint={simSample.point}
-              currentKind={simSample.kind}
               canOptimize={parts.length > 0 && !routeEdit}
               isOptimizing={optimizingJob !== null}
               zoomScale={canvasZoomScale}
+              hasValidationIssues={parts.length > 0 && !validation.isValid}
+              hasRemnantWarning={
+                parts.length > 0 && settings.minRemnantWidthMm > 0 && !toolpath.remnantMeetsMinWidth
+              }
+              statsOpen={statsModalOpen}
+              statsButtonRef={statsButtonRef}
+              autoRotatePortrait={autoRotatePortrait}
+              onToggleRotatePortrait={handleToggleRotatePortrait}
+              onOpenStats={() => setStatsModalOpen(true)}
               onZoomIn={() => canvasZoomActionsRef.current?.zoomIn()}
               onZoomOut={() => canvasZoomActionsRef.current?.zoomOut()}
               onFitBed={() => canvasZoomActionsRef.current?.fitBed()}
@@ -1502,18 +1511,6 @@ export default function App() {
               onOptimize={handleOptimize}
             />
           </div>
-
-          {sidebarOpen && (
-            <InspectorPanel
-              parts={parts}
-              settings={settings}
-              toolpath={toolpath}
-              validation={validation}
-              lastSummary={lastSummary}
-              onUpdateSettings={handleUpdateSettings}
-              onClose={handleCloseSidebar}
-            />
-          )}
         </main>
       )}
 
@@ -1544,6 +1541,31 @@ export default function App() {
         label={optimizingJob?.label ?? ''}
         partCount={optimizingJob?.partCount ?? 0}
       />
+
+      {optionsModalOpen && (
+        <OptionsModal
+          parts={parts}
+          settings={settings}
+          toolpath={toolpath}
+          validation={validation}
+          onUpdateSettings={handleUpdateSettings}
+          onClose={handleCloseOptions}
+        />
+      )}
+
+      {statsModalOpen && (
+        <PathStatsModal
+          parts={parts}
+          settings={settings}
+          toolpath={toolpath}
+          validation={validation}
+          lastSummary={lastSummary}
+          progressDistMm={progressDistMm}
+          currentPoint={simSample.point}
+          currentKind={simSample.kind}
+          onClose={handleCloseStats}
+        />
+      )}
 
       {propertiesModalOpen && (
         <PropertiesModal

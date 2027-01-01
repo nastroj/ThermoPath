@@ -17,7 +17,7 @@ import {
   refinePartRotationsForBridges,
 } from './optimizerOrdering';
 import { packAsPairs } from './pairing';
-import { getBoundingBox, getWorldPoints, normalizeAngleDeg } from './geometry';
+import { computeRemnantMetrics, normalizeAngleDeg } from './geometry';
 import { computeToolpath, getStartAnchor } from './optimizerPath';
 import { validateLayoutAndToolpath } from './optimizerValidation';
 
@@ -55,6 +55,8 @@ export interface BeforeStatsResult {
   beforeSharpCount: number;
   beforeCrossings: number;
   beforeValidLayout: boolean;
+  beforeAvgMomentMm: number;
+  beforeMaxMomentMm: number;
 }
 
 export function extractLayoutPatches(parts: PartContour[]): PartLayoutPatch[] {
@@ -125,9 +127,13 @@ function buildRotationSignature(parts: PartContour[]): string {
 }
 
 /**
- * Combined objective prioritizing cut quality (valid top-down path, zero crossings,
- * sharp corners), then saving sheet material (minimal usedMaxX / biggest remnant),
- * then cutting speed (wire travel) and center-of-gravity balance.
+ * Combined objective aligned to the 6-tier ThermoPath priority order:
+ * 1) Geometric accuracy & hard feasibility
+ * 2) Placement & orientation
+ * 3) Gravitational moment minimization (|Cx - Px| across upper half)
+ * 4) Preserving the contiguous rectangular remnant on the configured side & min width
+ * 5) Safe cutting sequence
+ * 6) Total cutting & traverse path length
  */
 export function scoreOptimizedLayout(
   parts: PartContour[],
@@ -135,10 +141,7 @@ export function scoreOptimizedLayout(
   settings: MachineSettings,
   val = validateLayoutAndToolpath(parts, tp, settings),
 ): number {
-  const usedMaxX = parts.reduce(
-    (maxX, p) => Math.max(maxX, getBoundingBox(getWorldPoints(p)).maxX),
-    0,
-  );
+  const remnant = computeRemnantMetrics(parts, settings);
   const hardPenalty =
     val.outOfBoundsPartIds.length * 500_000 +
     val.overlappingPairs.length * 500_000 +
@@ -146,14 +149,28 @@ export function scoreOptimizedLayout(
     val.bridgeCrossings.length * 60_000 +
     val.cutPathClearanceIssues.length * 60_000 +
     val.upperPartFirstViolations.length * 100_000 +
-    val.uncompletedPartWirePassViolations.length * 100_000;
-  // Burn-mark prevention strictly beats material saving (usedMaxX), travel distance, and gravity balance.
-  const smoothPenalty = Math.max(0, parts.length - tp.sharpEntryCount) * 30_000;
-  const gravityWeight = parts.length === 1 ? 5.0 : 0.15;
+    val.uncompletedPartWirePassViolations.length * 100_000 +
+    val.topFinishViolations.length * 80_000;
+
+  const remnantShortfallPenalty =
+    settings.minRemnantWidthMm > 0 && remnant.remnantWidthMm < settings.minRemnantWidthMm
+      ? (settings.minRemnantWidthMm - remnant.remnantWidthMm) * 2_000
+      : 0;
+
+  const smoothPenalty = Math.max(0, parts.length - tp.sharpEntryCount) * 8_000;
+  const gravityWeight = parts.length === 1 ? 12.0 : 3.5;
   const gravityCost = settings.balanceGravityRotation
     ? computeGravityBalancePenalty(tp) * gravityWeight
     : 0;
-  return hardPenalty + smoothPenalty + usedMaxX * 18.0 + tp.totalLengthMm + gravityCost;
+
+  return (
+    hardPenalty +
+    remnantShortfallPenalty +
+    gravityCost +
+    smoothPenalty +
+    remnant.usedStripWidthMm * 18.0 +
+    tp.totalLengthMm
+  );
 }
 
 export function evaluateBeforeStats(
@@ -169,6 +186,8 @@ export function evaluateBeforeStats(
     beforeCrossings: beforeVal.bridgeCrossings.length,
     beforeValidLayout:
       beforeVal.outOfBoundsPartIds.length === 0 && beforeVal.overlappingPairs.length === 0,
+    beforeAvgMomentMm: beforeTp.avgMomentArmXMm,
+    beforeMaxMomentMm: beforeTp.maxMomentArmXMm,
   };
 }
 
@@ -372,6 +391,10 @@ export function finalizeOptimizationResult(
       afterCrossings: afterVal.bridgeCrossings.length,
       totalParts: finalParts.length,
       elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
+      beforeAvgMomentMm: beforeStats.beforeAvgMomentMm,
+      afterAvgMomentMm: afterTp.avgMomentArmXMm,
+      beforeMaxMomentMm: beforeStats.beforeMaxMomentMm,
+      afterMaxMomentMm: afterTp.maxMomentArmXMm,
     },
   };
 }

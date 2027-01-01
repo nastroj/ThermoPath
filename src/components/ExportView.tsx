@@ -308,11 +308,11 @@ export function ExportView({
                 : validation.upperPartFirstViolations.length > 0
                 ? `${validation.upperPartFirstViolations.length} upper-part-first violation(s)`
                 : validation.topFinishViolations.length > 0
-                ? `${validation.topFinishViolations.length} part(s) finish >1.5 mm below top`
+                ? `${validation.topFinishViolations.length} part(s) finish in lower half`
                 : validation.verticalSlitViolations.length > 0
                 ? `${validation.verticalSlitViolations.length} non-vertical hole slit(s)`
                 : validation.uncompletedPartWirePassViolations.length > 0
-                ? `${validation.uncompletedPartWirePassViolations.length} wire pass(es) under unfinished part(s)`
+                ? `${validation.uncompletedPartWirePassViolations.length} wire path(s) cross unfinished part interior`
                 : toolpath.detourCount > 0
                 ? `Valid top-down path (${toolpath.detourCount} safe ${toolpath.detourCount === 1 ? 'detour' : 'detours'})`
                 : 'Valid top-down path, zero crossings'}
@@ -479,21 +479,25 @@ export function ExportView({
                 const color =
                   segment.kind === 'return'
                     ? '#64748b'
-                    : isTravel
-                      ? '#ea580c'
-                      : segment.kind === 'slit'
-                        ? '#b45309'
-                        : segment.kind === 'loop'
-                          ? '#0d9488'
-                          : '#1d4ed8';
+                    : segment.kind === 'remnant_cut'
+                      ? '#059669'
+                      : isTravel
+                        ? '#ea580c'
+                        : segment.kind === 'slit'
+                          ? '#b45309'
+                          : segment.kind === 'loop'
+                            ? '#0d9488'
+                            : '#1d4ed8';
                 const dash =
                   segment.kind === 'lead_in' || segment.kind === 'return'
                     ? '5 4'
-                    : segment.kind === 'slit'
-                      ? '3 3'
-                      : segment.detoured
-                        ? '5 3'
-                        : undefined;
+                    : segment.kind === 'remnant_cut'
+                      ? '7 4'
+                      : segment.kind === 'slit'
+                        ? '3 3'
+                        : segment.detoured
+                          ? '5 3'
+                          : undefined;
                 return (
                   <polyline
                     key={`${segment.kind}-${index}`}
@@ -573,6 +577,12 @@ export function ExportView({
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-3 h-0.5 bg-teal-600 inline-block" aria-hidden="true" />
                   Corner loop
+                </span>
+              )}
+              {toolpath.remnantCutLengthMm > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-emerald-800">
+                  <span className="w-3 h-0.5 border-t-2 border-dashed border-emerald-600 inline-block" aria-hidden="true" />
+                  Remnant cut (last)
                 </span>
               )}
               {settings.includeBedBoundsInExport && (

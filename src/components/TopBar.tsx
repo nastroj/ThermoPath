@@ -19,11 +19,9 @@ import {
   Lock,
   Magnet,
   MousePointer2,
-  PanelRightClose,
-  PanelRightOpen,
   Redo2,
-  RotateCw,
   Route,
+  Settings2,
   SlidersHorizontal,
   Trash2,
   Undo2,
@@ -78,14 +76,11 @@ interface TopBarProps {
   onToggleLock: (partId: string) => void;
   onDeletePart: (partId: string) => void;
   onQuickExport: () => void;
-  showPortraitRotate?: boolean;
-  autoRotatePortrait?: boolean;
-  onToggleRotatePortrait?: () => void;
-  isSidebarOpen: boolean;
-  onToggleSidebar: () => void;
+  optionsOpen: boolean;
+  onToggleOptions: () => void;
   propertiesOpen?: boolean;
   onOpenProperties: (partId?: string) => void;
-  inspectorButtonRef?: RefObject<HTMLButtonElement | null>;
+  optionsButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 const LAYER_ITEMS: { key: keyof LayerVisibility; label: string }[] = [
@@ -157,14 +152,11 @@ export function TopBar({
   onToggleLock,
   onDeletePart,
   onQuickExport,
-  showPortraitRotate = false,
-  autoRotatePortrait = true,
-  onToggleRotatePortrait,
-  isSidebarOpen,
-  onToggleSidebar,
+  optionsOpen,
+  onToggleOptions,
   propertiesOpen = false,
   onOpenProperties,
-  inspectorButtonRef,
+  optionsButtonRef,
 }: TopBarProps) {
   const [sequenceOpen, setSequenceOpen] = useState(false);
   const [selectionOpen, setSelectionOpen] = useState(false);
@@ -323,7 +315,7 @@ export function TopBar({
 
         {/* Scrollable middle action strip on narrow phones; full inline row on sm+ */}
         <div className="relative flex-1 min-w-0">
-          <div className="flex flex-nowrap overflow-x-auto sm:overflow-visible items-center gap-1 sm:gap-1.5 pr-3 sm:pr-0">
+          <div className="flex flex-nowrap overflow-x-auto scrollbar-none items-center gap-1 sm:gap-1.5 py-0.5">
             {/* New file */}
             <button
               type="button"
@@ -350,7 +342,7 @@ export function TopBar({
               className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${BTN_IDLE}`}
             >
               <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Add file</span>
+              <span className="hidden sm:inline">Add file</span>
             </button>
             <input
               ref={fileInputRef}
@@ -382,7 +374,7 @@ export function TopBar({
               }`}
             >
               <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Samples</span>
+              <span className="hidden md:inline">Samples</span>
             </button>
 
             <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -397,7 +389,7 @@ export function TopBar({
               className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${BTN_IDLE}`}
             >
               <Undo2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Undo</span>
+              <span className="hidden xl:inline">Undo</span>
             </button>
 
             <button
@@ -409,7 +401,7 @@ export function TopBar({
               className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${BTN_IDLE}`}
             >
               <Redo2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Redo</span>
+              <span className="hidden xl:inline">Redo</span>
             </button>
 
             <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -434,17 +426,17 @@ export function TopBar({
               }`}
             >
               <Download className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Export</span>
+              <span className="hidden sm:inline">Export</span>
             </button>
           </div>
           <div
             aria-hidden="true"
-            className="sm:hidden pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-slate-50 to-transparent"
+            className="pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-slate-50 to-transparent"
           />
         </div>
 
         {/* Right-aligned Help ? button in Row 1 */}
-        <div ref={shortcutsPopoverRef} className="relative shrink-0 ml-auto">
+        <div ref={shortcutsPopoverRef} className="relative shrink-0 ml-auto z-10 pl-1.5 bg-slate-50/90">
           <button
             type="button"
             onClick={() => {
@@ -494,7 +486,7 @@ export function TopBar({
       {activeView === 'workspace' && (
         <div className="relative flex items-center gap-1.5 sm:gap-2 px-2 sm:px-4 py-1.5 border-t border-slate-200/80 bg-white">
           <div className="relative flex-1 min-w-0">
-            <div className="flex flex-nowrap overflow-x-auto sm:overflow-visible items-center gap-1 sm:gap-1.5 pr-3 sm:pr-0">
+            <div className="flex flex-nowrap overflow-x-auto scrollbar-none items-center gap-1 sm:gap-1.5 py-0.5">
               {/* Cut Sequence */}
               <div ref={popoverRef} className="relative shrink-0">
                 <button
@@ -949,7 +941,7 @@ export function TopBar({
                 }`}
               >
                 <Hand className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden lg:inline">Pan</span>
+                <span className="hidden xl:inline">Pan</span>
               </button>
 
               <button
@@ -985,7 +977,7 @@ export function TopBar({
                 }`}
               >
                 <Route className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden lg:inline">Route</span>
+                <span className="hidden xl:inline">Route</span>
               </button>
 
               <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
@@ -1004,7 +996,7 @@ export function TopBar({
                 }`}
               >
                 <Magnet className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden lg:inline">Snap</span>
+                <span className="hidden xl:inline">Snap</span>
               </button>
 
               <div ref={layersPopoverRef} className="relative shrink-0">
@@ -1054,36 +1046,12 @@ export function TopBar({
             </div>
             <div
               aria-hidden="true"
-              className="sm:hidden pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-white to-transparent"
+              className="pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-white to-transparent"
             />
           </div>
 
-          {/* Right-aligned orientation toggle (mobile portrait) & Options toggle */}
-          <div className="flex items-center gap-1.5 ml-auto shrink-0">
-            {showPortraitRotate && onToggleRotatePortrait && (
-              <button
-                type="button"
-                onClick={onToggleRotatePortrait}
-                aria-pressed={autoRotatePortrait}
-                aria-label={
-                  autoRotatePortrait
-                    ? 'Show bed upright (disable 90° portrait rotation)'
-                    : 'Rotate bed 90° to fit portrait screen'
-                }
-                title={
-                  autoRotatePortrait
-                    ? 'View rotated 90° for portrait — tap for upright (0°)'
-                    : 'Tap to rotate bed 90° for portrait'
-                }
-                className={`${ROW_BTN_BASE} px-2 ${
-                  autoRotatePortrait ? BTN_ACTIVE : BTN_IDLE
-                }`}
-              >
-                <RotateCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>{autoRotatePortrait ? '90°' : '0°'}</span>
-              </button>
-            )}
-
+          {/* Right-aligned Properties & Options actions */}
+          <div className="flex items-center gap-1 sm:gap-1.5 ml-auto shrink-0 z-10 pl-2 bg-white">
             <button
               type="button"
               onClick={() => {
@@ -1098,40 +1066,37 @@ export function TopBar({
                   ? `Properties (${selectedParts.length} selected)`
                   : 'Open part & group properties'
               }
-              className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+              className={`${ROW_BTN_BASE} px-2 sm:px-2.5 ${
                 propertiesOpen ? BTN_ACTIVE : BTN_IDLE
               }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden lg:inline">Properties</span>
+              <span className="hidden sm:inline">Properties</span>
               {selectedParts.length > 0 && (
-                <span className="hidden lg:inline font-mono tabular-nums text-[11px] opacity-80">
+                <span className="font-mono tabular-nums text-[11px] opacity-80">
                   ({selectedParts.length})
                 </span>
               )}
             </button>
 
             <button
-              ref={inspectorButtonRef}
+              ref={optionsButtonRef}
               type="button"
               onClick={() => {
                 closeMenus();
-                onToggleSidebar();
+                onToggleOptions();
               }}
-              aria-label={isSidebarOpen ? 'Hide options panel' : 'Show options panel'}
-              aria-expanded={isSidebarOpen}
-              title={isSidebarOpen ? 'Hide options' : 'Show options'}
+              disabled={isOptimizing}
+              aria-label="Open options"
+              aria-pressed={optionsOpen}
+              title="Sheet, nesting, cutting, and preset options"
               className={`${ROW_BTN_BASE} px-2 sm:px-2.5 ${
-                isSidebarOpen
+                optionsOpen
                   ? BTN_ACTIVE
-                  : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800'
+                  : 'border-blue-700 bg-blue-700 text-white hover:bg-blue-800 disabled:bg-slate-200 disabled:text-slate-400 disabled:border-slate-200'
               }`}
             >
-              {isSidebarOpen ? (
-                <PanelRightClose className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <PanelRightOpen className="w-3.5 h-3.5 shrink-0" />
-              )}
+              <Settings2 className="w-3.5 h-3.5 shrink-0" />
               <span>Options</span>
             </button>
           </div>

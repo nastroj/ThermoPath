@@ -1,4 +1,4 @@
-import type { MachineSettings, OptimizationSummary, PartContour } from '../types/cad';
+import { isTopStartEdge, type MachineSettings, type OptimizationSummary, type PartContour } from '../types/cad';
 import type { CompactPackingPassResult, PartLayoutPatch } from './optimizer';
 import type { PackingScore } from './optimizerNesting';
 import type {
@@ -67,12 +67,25 @@ export function cancelOptimize() {
   pendingFallbackCancels.clear();
 }
 
-function isBetterPackingScore(candidate: PackingScore, best: PackingScore): boolean {
+function isBetterPackingScore(
+  candidate: PackingScore,
+  best: PackingScore,
+  preferTopStart = false,
+): boolean {
   if (candidate.unplacedCount !== best.unplacedCount) {
     return candidate.unplacedCount < best.unplacedCount;
   }
   if (candidate.smoothTopCount !== best.smoothTopCount) {
     return candidate.smoothTopCount < best.smoothTopCount;
+  }
+  if (Math.abs(candidate.usedMaxX - best.usedMaxX) <= 16.0) {
+    if (preferTopStart) {
+      if (candidate.usedMaxY > best.usedMaxY + 2.0) return true;
+      if (candidate.usedMaxY < best.usedMaxY - 2.0) return false;
+    } else {
+      if (candidate.usedMaxY < best.usedMaxY - 2.0) return true;
+      if (candidate.usedMaxY > best.usedMaxY + 2.0) return false;
+    }
   }
   if (candidate.usedMaxX < best.usedMaxX - 1.0) return true;
   if (candidate.usedMaxX > best.usedMaxX + 1.0) return false;
@@ -87,6 +100,7 @@ function isBetterPackingScore(candidate: PackingScore, best: PackingScore): bool
 export function selectCandidatePatchLayouts(
   passResults: CompactPackingPassResult[],
   maxCandidates: number,
+  preferTopStart = false,
 ): PartLayoutPatch[][] {
   const ordered = [...passResults].sort((a, b) => a.strategyIndex - b.strategyIndex);
   const deduped: CompactPackingPassResult[] = [];
@@ -98,9 +112,9 @@ export function selectCandidatePatchLayouts(
   }
 
   deduped.sort((a, b) =>
-    isBetterPackingScore(a.score, b.score)
+    isBetterPackingScore(a.score, b.score, preferTopStart)
       ? -1
-      : isBetterPackingScore(b.score, a.score)
+      : isBetterPackingScore(b.score, a.score, preferTopStart)
         ? 1
         : 0,
   );
@@ -392,7 +406,11 @@ export async function runOptimizeAsync(
       if (pr) allPasses.push(...pr);
     }
 
-    const candidatePatchSets = selectCandidatePatchLayouts(allPasses, maxPackedCandidates);
+    const candidatePatchSets = selectCandidatePatchLayouts(
+      allPasses,
+      maxPackedCandidates,
+      isTopStartEdge(settings.startEdge),
+    );
     progressListener?.(0.3);
 
     // Wave 2: Refine up to 3 candidate layouts in parallel across workers

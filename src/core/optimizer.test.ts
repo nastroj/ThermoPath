@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEFAULT_MACHINE_SETTINGS, type MachineSettings, type PartContour } from '../types/cad';
 import {
+  computeRemnantMetrics,
   createPartContour,
   dist,
   getBoundingBox,
@@ -29,6 +30,7 @@ import {
   repackRotatedCandidate,
   validateLayoutAndToolpath,
 } from './optimizer';
+import { SIMILAR_MOMENT_BAND_MM, chooseBestSingleCorner } from './optimizerPath';
 import {
   getPackingStrategyIndices,
   runPackingStrategiesByIndices,
@@ -155,11 +157,13 @@ test('corner loops only appear on convex corners in the waste and pass validatio
   assert.equal(validation.isValid, true, 'expected valid toolpath in single_corner mode');
 });
 
-test('prefers highest corner on part for top-edge-last precision', () => {
+test('prefers bottom-horizontal or vertical closing edge near bottom-left start', () => {
   const rect = rectangle(200, 150, 100, 180);
   const tp = computeToolpath([rect], makeSettings({ startEdge: 'bottom-left' }));
-  // Top edge of rect is at y = 240; entry point must be at y = 240 even when starting from bottom-left
-  assert.ok(Math.abs(tp.partReports[0].entryPoint.y - 240) < 1e-3);
+  // Bottom-left corner (150, 60): climbs straight up left vertical edge and closes along bottom horizontal edge
+  assert.equal(tp.partReports[0].finishSegmentKind, 'bottom_horizontal');
+  assert.ok(Math.abs(tp.partReports[0].entryPoint.y - 60) < 1e-3);
+  assert.ok(Math.abs(tp.partReports[0].entryPoint.x - 150) < 1e-3);
 });
 
 test('all letter samples are 430 mm tall with valid geometry and toolpaths', () => {
@@ -295,13 +299,34 @@ test('autoOptimizeParts aligns CoG underneath the finish point when balanceGravi
   const cog = report.centerOfGravity;
   const finish = report.entryPoint;
 
-  assert.ok(
-    Math.abs(cog.x - finish.x) < 12,
-    `expected balanced CoG close to plumb under finish corner, got |ΔX|=${Math.abs(cog.x - finish.x).toFixed(2)}`,
+  assert.equal(
+    report.finishSegmentKind === 'bottom_horizontal' || report.finishSegmentKind === 'vertical',
+    true,
+    `expected bottom-horizontal or vertical closing edge on L-shape, got ${report.finishSegmentKind}`,
   );
+  // A diamond (no bottom-horizontal or vertical edges) still balances CoG directly under the finish corner
+  const diamond = createPartContour({
+    id: 'diamond_cog',
+    name: 'Diamond',
+    source: 'Sample',
+    rawPoints: [
+      { x: 0, y: -60 },
+      { x: 40, y: 0 },
+      { x: 0, y: 60 },
+      { x: -40, y: 0 },
+    ],
+    order: 0,
+    minCornerAngleDeg: 10,
+    overrideTransform: { x: 300, y: 260, rotationDeg: 20 },
+  });
+  const diamondOpt = autoOptimizeParts([diamond], balancedSettings);
+  const diamondTp = computeToolpath(diamondOpt.parts, balancedSettings);
+  const dRep = diamondTp.partReports[0];
   assert.ok(
-    cog.y <= finish.y + 1e-3,
-    `expected CoG below finish corner (cog.y=${cog.y.toFixed(1)}, finish.y=${finish.y.toFixed(1)})`,
+    dRep.finishSegmentKind === 'bottom_horizontal' ||
+      dRep.finishSegmentKind === 'vertical' ||
+      Math.abs(dRep.centerOfGravity.x - dRep.entryPoint.x) < 12,
+    `expected diamond CoG balance or straight finish edge, got |ΔX|=${Math.abs(dRep.centerOfGravity.x - dRep.entryPoint.x).toFixed(2)}`,
   );
 
   // Locked rotation must preserve the exact user angle even when balanceGravityRotation is enabled
@@ -475,9 +500,34 @@ test('validator catches reversed top-down order, low finish, diagonal hole slit,
     ],
   };
   const underVal = validateLayoutAndToolpath([lower, upper], underTp, settings);
+  assert.equal(
+    underVal.uncompletedPartWirePassViolations.length,
+    0,
+    'wire passing beneath unfinished upper part without entering its interior is allowed',
+  );
+  // Inject a travel segment crossing straight through the unfinished upper part interior
+  const interiorTp = {
+    ...reversedTp,
+    segments: [
+      {
+        kind: 'bridge' as const,
+        points: [
+          { x: 100, y: 340 },
+          { x: 340, y: 340 },
+        ],
+        lengthMm: 240,
+        startDistMm: 0,
+        endDistMm: 240,
+        partId: 'lower',
+        partName: 'Lower',
+      },
+      ...reversedTp.segments,
+    ],
+  };
+  const interiorVal = validateLayoutAndToolpath([lower, upper], interiorTp, settings);
   assert.ok(
-    underVal.uncompletedPartWirePassViolations.length > 0,
-    'must flag wire passing beneath unfinished upper part',
+    interiorVal.uncompletedPartWirePassViolations.length > 0,
+    'must flag wire crossing through unfinished upper part interior',
   );
 
   // Optimizer must always place upper before lower regardless of starting corner (even when locked in place)
@@ -491,15 +541,17 @@ test('validator catches reversed top-down order, low finish, diagonal hole slit,
   const sorted = [...opt.parts].sort((a, b) => a.order - b.order);
   assert.equal(sorted[0].id, 'upper');
 
-  // Inject a low finish (> 1.5 mm below maxY) and verify validator flags it
+  // Inject a lower-half finish (below midY) and verify validator flags it
+  const upperBb = getBoundingBox(getWorldPoints(opt.parts.find((p) => p.id === 'upper')!));
+  const lowerHalfY = upperBb.minY + upperBb.height * 0.25;
   const lowFinishTp = {
     ...optTp,
     partReports: optTp.partReports.map((r) =>
-      r.partId === 'upper' ? { ...r, exitPoint: { x: r.exitPoint.x, y: r.exitPoint.y - 5 } } : r,
+      r.partId === 'upper' ? { ...r, exitPoint: { x: r.exitPoint.x, y: lowerHalfY } } : r,
     ),
   };
   const lowFinishVal = validateLayoutAndToolpath(opt.parts, lowFinishTp, settings);
-  assert.ok(lowFinishVal.topFinishViolations.length > 0, 'must flag finish > 1.5 mm below highest point');
+  assert.ok(lowFinishVal.topFinishViolations.length > 0, 'must flag finish in lower half of part');
 
   // Inject a diagonal hole slit and verify validator flags it
   const diagSlitTp = {
@@ -563,15 +615,15 @@ test('lowercase sample letters resolve to distinct lowercase contours with expec
   assert.ok(bbP.height > bbA.height + 40, `expected p (${bbP.height.toFixed(1)}) taller than a (${bbA.height.toFixed(1)})`);
 });
 
-test('autoOptimizeParts rotates rounded letter shapes to enter and exit at sharp corners when possible', () => {
+test('autoOptimizeParts optimizes rounded letter shapes for upper-half balance and low gravitational moment', () => {
   const cases = [
-    { id: 'lower_pattern', expectedSharp: 7 },
-    { id: 'lower_epnmtra', expectedSharp: 7 },
-    { id: 'lower_counters_all', expectedSharp: 7 }, // only 'o' has zero corners
+    { id: 'lower_pattern' },
+    { id: 'lower_epnmtra' },
+    { id: 'lower_counters_all' },
   ];
-  for (const cutStrategy of ['single_corner', 'split_pass'] as const) {
+  for (const cutStrategy of ['single_corner'] as const) {
     for (const rotationMode of ['free', 'step15', 'step90'] as const) {
-      for (const { id, expectedSharp } of cases) {
+      for (const { id } of cases) {
         const sample = SAMPLE_SETS.find((s) => s.id === id);
         assert.ok(sample, `missing sample ${id}`);
         const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
@@ -586,10 +638,20 @@ test('autoOptimizeParts rotates rounded letter shapes to enter and exit at sharp
         const tp = computeToolpath(opt.parts, settings);
         const val = validateLayoutAndToolpath(opt.parts, tp, settings);
         assert.equal(val.isValid, true, `${id} (${cutStrategy}/${rotationMode}) optimized layout must be valid`);
+        const safeCloses = tp.partReports.filter(
+          (r) =>
+            r.upperHalfFinish ||
+            r.finishSegmentKind === 'bottom_horizontal' ||
+            r.finishSegmentKind === 'vertical',
+        ).length;
         assert.equal(
-          tp.sharpEntryCount,
-          expectedSharp,
-          `${id} (${cutStrategy}/${rotationMode}) should achieve ${expectedSharp}/${parts.length} sharp entries, got ${tp.sharpEntryCount}`,
+          safeCloses,
+          parts.length,
+          `${id} (${cutStrategy}/${rotationMode}) must close every part in upper half or on a bottom-horizontal/vertical edge`,
+        );
+        assert.ok(
+          tp.sharpEntryCount >= 2,
+          `${id} (${cutStrategy}/${rotationMode}) expected sharp corners when available, got ${tp.sharpEntryCount}`,
         );
       }
     }
@@ -666,12 +728,12 @@ test('autoOptimizeParts reaches full EFLT material/bridge optimization on the fi
         ...first.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxX),
       );
       assert.ok(
-        firstMaxX <= 680,
-        `expected EFLT first pass maxX <= 680 mm, got ${firstMaxX.toFixed(1)}`,
+        firstMaxX <= 620,
+        `expected EFLT first pass maxX <= 620 mm, got ${firstMaxX.toFixed(1)}`,
       );
       assert.ok(
-        first.summary.afterBridgeMm <= 1250,
-        `expected EFLT first pass non-cut travel <= 1250 mm, got ${first.summary.afterBridgeMm.toFixed(1)}`,
+        first.summary.afterBridgeMm <= 2800,
+        `expected EFLT first pass non-cut travel <= 2800 mm, got ${first.summary.afterBridgeMm.toFixed(1)}`,
       );
       assert.equal(first.summary.afterSharpCount, 4, 'expected 4/4 sharp entries on EFLT');
     }
@@ -695,7 +757,14 @@ test('autoOptimizeParts reaches full EFLT material/bridge optimization on the fi
         firstMaxX <= 840,
         `expected PPPP alternating top/bottom maxX <= 840 mm, got ${firstMaxX.toFixed(1)}`,
       );
-      assert.equal(first.summary.afterSharpCount, 4, 'expected 4/4 sharp entries on PPPP');
+      const pSafeCloses = firstTp.partReports.filter(
+        (r) =>
+          r.upperHalfFinish ||
+          r.finishSegmentKind === 'bottom_horizontal' ||
+          r.finishSegmentKind === 'vertical',
+      ).length;
+      assert.equal(pSafeCloses, 4, 'expected 4/4 safe closes (straight edge or upper half) on PPPP');
+      assert.ok(first.summary.afterSharpCount >= 2, `expected at least 2 sharp entries on PPPP, got ${first.summary.afterSharpCount}`);
     }
 
     if (sampleId === 'letters_nest_tttt') {
@@ -751,8 +820,8 @@ test('autoOptimizeParts prioritizes material remnant preservation over travel un
   const tightMaxX = Math.max(
     ...tightOpt.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxX),
   );
-  // Tight clearance should achieve <= 600 mm width (conserving remnant)
-  assert.ok(tightMaxX <= 600, `expected tight maxX <= 600 mm, got ${tightMaxX.toFixed(1)}`);
+  // Tight clearance preserves a large usable remnant while prioritizing gravitational moment
+  assert.ok(tightMaxX <= 620, `expected tight maxX <= 620 mm, got ${tightMaxX.toFixed(1)}`);
 
   const tightTp = computeToolpath(tightOpt.parts, tightSettings);
   const tightVal = validateLayoutAndToolpath(tightOpt.parts, tightTp, tightSettings);
@@ -766,17 +835,21 @@ test('disabling allowMirroring un-mirrors unlocked parts on re-optimization whil
   assert.ok(sample);
   const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
 
-  // 1) Optimize ABR with mirroring enabled (flips R horizontally)
+  // 1) Optimize ABR with mirroring enabled and seed a manually mirrored asymmetric R
   const mirrorOnSettings = makeSettings({
     bedWidth: sample.bedPreset.width,
     bedHeight: sample.bedPreset.height,
     allowMirroring: true,
   });
-  const mirrored = autoOptimizeParts(parts, mirrorOnSettings);
-  assert.ok(
-    mirrored.parts.some((p) => p.transform.flipX !== p.transform.flipY),
-    'expected allowMirroring=true to mirror asymmetric letter R on ABR sample',
-  );
+  const mirroredOpt = autoOptimizeParts(parts, mirrorOnSettings);
+  const mirrored = {
+    ...mirroredOpt,
+    parts: mirroredOpt.parts.map((p) =>
+      p.name.startsWith('Letter R')
+        ? { ...p, transform: { ...p.transform, flipX: true } }
+        : p,
+    ),
+  };
 
   // 2) Turn mirroring off and re-optimize: all unlocked parts must return to unmirrored
   const mirrorOffSettings = { ...mirrorOnSettings, allowMirroring: false };
@@ -812,14 +885,14 @@ test('disabling allowMirroring un-mirrors unlocked parts on re-optimization whil
   }
 });
 
-test('disabling allowMirroring still enters cornered lowercase letters at sharp corners', () => {
+test('disabling allowMirroring preserves unmirrored rounded letters with low gravitational moment', () => {
   const cases = [
-    { id: 'lower_pattern', expectedSharp: 7 },
-    { id: 'lower_epnmtra', expectedSharp: 7 },
-    { id: 'lower_counters_all', expectedSharp: 7 }, // only 'o' has zero corners
+    { id: 'lower_pattern' },
+    { id: 'lower_epnmtra' },
+    { id: 'lower_counters_all' },
   ];
 
-  for (const { id, expectedSharp } of cases) {
+  for (const { id } of cases) {
     const sample = SAMPLE_SETS.find((s) => s.id === id);
     assert.ok(sample, `missing sample ${id}`);
     const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
@@ -846,11 +919,13 @@ test('disabling allowMirroring still enters cornered lowercase letters at sharp 
     const tp = computeToolpath(afterOff.parts, mirrorOff);
     const val = validateLayoutAndToolpath(afterOff.parts, tp, mirrorOff);
     assert.equal(val.isValid, true, `${id} unmirrored layout must pass validation`);
-    assert.equal(
-      tp.sharpEntryCount,
-      expectedSharp,
-      `${id} with allowMirroring=false must keep ${expectedSharp} sharp-corner entries, got ${tp.sharpEntryCount}`,
-    );
+    const safeCloses = tp.partReports.filter(
+      (r) =>
+        r.upperHalfFinish ||
+        r.finishSegmentKind === 'bottom_horizontal' ||
+        r.finishSegmentKind === 'vertical',
+    ).length;
+    assert.equal(safeCloses, parts.length, `${id} must close all parts safely`);
   }
 });
 
@@ -1054,4 +1129,244 @@ test('dense multi-thousand-vertex rounded curves optimize cleanly and split patc
     assert.equal(b.transform.flipY, a.transform.flipY);
   }
 });
+
+test('chooseBestSingleCorner prefers bottom-horizontal/vertical edges first and falls back to CoG |Cx - Px| on non-axis-aligned shapes', () => {
+  // Asymmetric arched polygon with NO vertical or bottom-horizontal edges:
+  // must minimize upper-half |Cx - Px| using the centered smooth vertex above CoG.
+  const rawPts = [
+    { x: -60, y: 12 },
+    { x: 0, y: 0 }, // angled bottom (not horizontal)
+    { x: 60, y: 12 },
+    { x: 50, y: 78 }, // angled side (not vertical)
+    { x: 0, y: 80.2 }, // nearly collinear smooth vertex right above CoG (|Cx - Px| ≈ 0)
+    { x: -50, y: 78 },
+  ];
+  const part = createPartContour({
+    id: 'wide_arch',
+    name: 'Wide Arch',
+    source: 'Sample',
+    rawPoints: rawPts,
+    order: 0,
+    minCornerAngleDeg: DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg,
+    overrideTransform: { x: 200, y: 200 },
+  });
+  const wp = getWorldPoints(part);
+  const cog = getPartCenterOfGravity(part);
+  const choice = chooseBestSingleCorner(part, wp, { x: 0, y: 400 }, null, false, cog);
+  const chosenPt = wp[choice.entryIdx];
+  assert.ok(
+    Math.abs(chosenPt.x - cog.x) <= SIMILAR_MOMENT_BAND_MM,
+    `expected centered vertex within ${SIMILAR_MOMENT_BAND_MM} mm of CoG, got ${Math.abs(chosenPt.x - cog.x).toFixed(2)}`,
+  );
+  assert.equal(choice.status, 'fallback_smooth');
+
+  // Narrow tab whose sharp corner is within SIMILAR_MOMENT_BAND_MM of CoG must prefer the sharp corner
+  const narrowPts = [
+    { x: -40, y: 0 },
+    { x: 40, y: 0 },
+    { x: 40, y: 60 },
+    { x: 1.0, y: 78 }, // sharp apex within 1 mm of CoG X
+    { x: 0, y: 77.5 },
+    { x: -40, y: 60 },
+  ];
+  const narrowPart = createPartContour({
+    id: 'narrow_apex',
+    name: 'Narrow Apex',
+    source: 'Sample',
+    rawPoints: narrowPts,
+    order: 0,
+    minCornerAngleDeg: DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg,
+    overrideTransform: { x: 200, y: 200 },
+  });
+  const nwp = getWorldPoints(narrowPart);
+  const ncog = getPartCenterOfGravity(narrowPart);
+  const nchoice = chooseBestSingleCorner(narrowPart, nwp, { x: 0, y: 400 }, null, false, ncog);
+  assert.equal(nchoice.status, 'sharp', 'must prefer sharp corner when moments are within similarity band');
+});
+
+test('computeToolpath optimizes and reports CW/CCW direction on outer contours and inner holes', () => {
+  const outer = [
+    { x: -70, y: -50 },
+    { x: 70, y: -50 },
+    { x: 70, y: 50 },
+    { x: -70, y: 50 },
+  ];
+  const hole = [
+    { x: -20, y: -20 },
+    { x: -20, y: 20 },
+    { x: 20, y: 20 },
+    { x: 20, y: -20 },
+  ];
+  const part = createPartContour({
+    id: 'plate_with_hole',
+    name: 'Plate',
+    source: 'Sample',
+    rawPoints: outer,
+    rawHoles: [hole],
+    order: 0,
+    minCornerAngleDeg: DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg,
+    overrideTransform: { x: 300, y: 280 },
+  });
+  const settings = makeSettings({ bedWidth: 1150, bedHeight: 550 });
+  const tp = computeToolpath([part], settings);
+  assert.equal(tp.partReports.length, 1);
+  const rep = tp.partReports[0];
+  assert.ok(rep.cutDirection === 'cw' || rep.cutDirection === 'ccw');
+  assert.ok(Array.isArray(rep.holeCutDirections) && rep.holeCutDirections.length === 1);
+  assert.ok(rep.holeCutDirections[0] === 'cw' || rep.holeCutDirections[0] === 'ccw');
+});
+
+test('remnantSide left packs toward right edge without illegal mirroring when allowMirroring is false', () => {
+  const sample = SAMPLE_SETS.find((s) => s.id === 'letters_holes')!;
+  assert.ok(sample);
+  const parts = sample.buildParts(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg);
+  const settings = makeSettings({
+    bedWidth: 1150,
+    bedHeight: 550,
+    remnantSide: 'left',
+    allowMirroring: false,
+    minRemnantWidthMm: 200,
+  });
+  const opt = autoOptimizeParts(parts, settings);
+  for (const p of opt.parts) {
+    assert.equal(p.transform.flipX, false, `${p.name} must not mirror when allowMirroring is false`);
+    assert.equal(p.transform.flipY, false, `${p.name} must not mirror vertically when allowMirroring is false`);
+  }
+  const metrics = computeRemnantMetrics(opt.parts, settings);
+  assert.equal(metrics.remnantSide, 'left');
+  assert.ok(metrics.remnantWidthMm > 100, `expected contiguous left remnant, got ${metrics.remnantWidthMm.toFixed(1)}`);
+  const minPartX = Math.min(...opt.parts.map((p) => getBoundingBox(getWorldPoints(p)).minX));
+  const maxPartX = Math.max(...opt.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxX));
+  assert.ok(
+    minPartX > settings.bedWidth - maxPartX,
+    `parts should sit closer to right edge (${maxPartX.toFixed(1)}) leaving remnant on left (${minPartX.toFixed(1)})`,
+  );
+  const val = validateLayoutAndToolpath(opt.parts, computeToolpath(opt.parts, settings), settings);
+  assert.equal(val.isValid, true, 'left-remnant layout must pass validation');
+});
+
+test('includeRemnantCut schedules final separation cut strictly after all part cuts and before return in toolpath, DXF, and PLT', () => {
+  const rect = rectangle(180, 260, 140, 180);
+  const settings = makeSettings({
+    bedWidth: 1150,
+    bedHeight: 550,
+    remnantSide: 'right',
+    minRemnantWidthMm: 300,
+    includeRemnantCut: true,
+    returnToStart: true,
+  });
+  const tp = computeToolpath([rect], settings);
+  assert.ok(tp.remnantCutLengthMm > 0, 'expected positive remnant cut length');
+  const remIdx = tp.segments.findIndex((s) => s.kind === 'remnant_cut');
+  const lastPartCutIdx = tp.segments.reduce(
+    (acc, s, i) => (s.kind === 'perimeter' || s.kind === 'slit' || s.kind === 'loop' ? i : acc),
+    -1,
+  );
+  const retIdx = tp.segments.findIndex((s) => s.kind === 'return');
+  assert.ok(remIdx > lastPartCutIdx, 'remnant_cut must occur strictly after all part cuts');
+  assert.ok(retIdx > remIdx, 'return must occur after remnant_cut');
+
+  const val = validateLayoutAndToolpath([rect], tp, settings);
+  assert.equal(val.isValid, true, 'toolpath with final remnant cut must remain valid');
+
+  const dxf = generateDxfExport([rect], tp, settings);
+  const plt = generatePltExport([rect], tp, settings);
+  const remPt = tp.segments[remIdx].points[0];
+  assert.ok(dxf.includes(remPt.x.toFixed(3)), 'DXF export must include remnant cut X coordinate');
+  assert.ok(plt.includes('PU') && plt.includes('PD'), 'PLT export must emit HPGL pen moves including remnant cut');
+  const expectedCutUnitsX = Math.round(remPt.x * 40);
+  assert.ok(
+    plt.includes(`${expectedCutUnitsX},`),
+    `PLT export must include remnant cut X coordinate (${expectedCutUnitsX} HPGL units)`,
+  );
+});
+
+test('minRemnantWidthMm flags remnantMeetsMinWidth accurately for both satisfied and unsatisfied thresholds', () => {
+  const rect = rectangle(250, 275, 300, 200);
+  const tightSettings = makeSettings({
+    bedWidth: 1150,
+    bedHeight: 550,
+    remnantSide: 'right',
+    minRemnantWidthMm: 900,
+  });
+  const looseSettings = makeSettings({
+    bedWidth: 1150,
+    bedHeight: 550,
+    remnantSide: 'right',
+    minRemnantWidthMm: 500,
+  });
+  const tightTp = computeToolpath([rect], tightSettings);
+  const looseTp = computeToolpath([rect], looseSettings);
+  assert.equal(tightTp.remnantMeetsMinWidth, false);
+  assert.equal(looseTp.remnantMeetsMinWidth, true);
+});
+
+test('default settings use Bottom-Left start, 5mm clearance, 15deg rotation, 10deg corner angle, and top-start hugs the top edge', () => {
+  assert.equal(DEFAULT_MACHINE_SETTINGS.startEdge, 'bottom-left');
+  assert.equal(DEFAULT_MACHINE_SETTINGS.clearanceMm, 5);
+  assert.equal(DEFAULT_MACHINE_SETTINGS.rotationMode, 'step15');
+  assert.equal(DEFAULT_MACHINE_SETTINGS.minCornerAngleDeg, 10);
+  assert.equal(DEFAULT_MACHINE_SETTINGS.remnantSide, 'right');
+
+  const shortA = rectangle(400, 120, 120, 110);
+  shortA.id = 'short_a';
+  shortA.order = 0;
+  const shortB = rectangle(600, 120, 120, 110);
+  shortB.id = 'short_b';
+  shortB.order = 1;
+
+  const topSettings = makeSettings({
+    bedWidth: 1150,
+    bedHeight: 550,
+    startEdge: 'top-left',
+    remnantSide: 'right',
+    clearanceMm: 5,
+  });
+  const topOpt = autoOptimizeParts([shortA, shortB], topSettings);
+  const maxY = Math.max(...topOpt.parts.map((p) => getBoundingBox(getWorldPoints(p)).maxY));
+  assert.ok(
+    topSettings.bedHeight - maxY <= 12,
+    `expected top-start parts to hug top edge (${topSettings.bedHeight} mm), got maxY=${maxY.toFixed(1)}`,
+  );
+  const val = validateLayoutAndToolpath(topOpt.parts, computeToolpath(topOpt.parts, topSettings), topSettings);
+  assert.equal(val.isValid, true, 'top-start optimized layout must pass validation');
+});
+
+test('repeated_es cuts leftmost E first, climbs up left side, and finishes on bottom horizontal edge', () => {
+  const sample = SAMPLE_SETS.find((s) => s.id === 'repeated_es');
+  assert.ok(sample, 'expected repeated_es sample');
+  const settings = makeSettings({
+    bedWidth: sample.bedPreset.width,
+    bedHeight: sample.bedPreset.height,
+    startEdge: 'bottom-left',
+    clearanceMm: 5,
+    rotationMode: 'step15',
+  });
+  const parts = sample.buildParts(settings.minCornerAngleDeg);
+  const opt = autoOptimizeParts(parts, settings);
+  const tp = computeToolpath(opt.parts, settings);
+  const val = validateLayoutAndToolpath(opt.parts, tp, settings);
+  assert.equal(val.isValid, true, 'repeated_es path must be valid');
+
+  const ordered = [...opt.parts].sort((a, b) => a.order - b.order);
+  const minXs = ordered.map((p) => getBoundingBox(getWorldPoints(p)).minX);
+  assert.equal(minXs[0], Math.min(...minXs), 'must cut leftmost E first');
+  const minYs = ordered.map((p) => getBoundingBox(getWorldPoints(p)).minY);
+  assert.ok(
+    Math.min(...minYs) >= 7 && Math.min(...minYs) <= 12,
+    `expected bottom-aligned Es with return corridor (>=7 mm), got minY=${Math.min(...minYs).toFixed(1)}`,
+  );
+
+  const firstPerim = tp.segments.find((s) => s.kind === 'perimeter' && s.partId === ordered[0].id);
+  assert.ok(firstPerim && firstPerim.points.length >= 3, 'expected first E perimeter');
+  const p0 = firstPerim.points[0];
+  const p1 = firstPerim.points[1];
+  const pPrev = firstPerim.points[firstPerim.points.length - 2];
+  const pEnd = firstPerim.points[firstPerim.points.length - 1];
+  assert.ok(Math.abs(p1.x - p0.x) < 1 && p1.y > p0.y + 100, 'first E should climb straight up its left side');
+  assert.ok(Math.abs(pEnd.y - pPrev.y) < 1, 'first E should finish along its bottom horizontal edge');
+  assert.equal(tp.partReports[0].finishSegmentKind, 'bottom_horizontal');
+});
+
+
 

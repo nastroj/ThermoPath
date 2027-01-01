@@ -81,6 +81,9 @@ export interface CustomTravelRouteEdit {
   waypoints: Point2D[];
 }
 
+export type RemnantSide = 'left' | 'right';
+export type CutDirection = 'cw' | 'ccw';
+
 export interface MachineSettings {
   bedWidth: number;
   bedHeight: number;
@@ -102,9 +105,12 @@ export interface MachineSettings {
   includeRefPartsInExport: boolean;
   kerfWidthMm: number;
   leadInRampMm: number;
+  remnantSide: RemnantSide;
+  minRemnantWidthMm: number;
+  includeRemnantCut: boolean;
 }
 
-export type SegmentKind = 'lead_in' | 'perimeter' | 'bridge' | 'slit' | 'loop' | 'return';
+export type SegmentKind = 'lead_in' | 'perimeter' | 'bridge' | 'slit' | 'loop' | 'return' | 'remnant_cut';
 
 export interface ToolpathSegment {
   kind: SegmentKind;
@@ -134,6 +140,11 @@ export interface PartPathReport {
   centerOfGravity: Point2D;
   turnAngleDeg: number;
   perimeterMm: number;
+  cutDirection: CutDirection;
+  finishSegmentKind?: 'bottom_horizontal' | 'vertical' | 'none';
+  holeCutDirections?: CutDirection[];
+  momentArmXMm: number;
+  upperHalfFinish: boolean;
 }
 
 export interface ComputedToolpath {
@@ -149,6 +160,7 @@ export interface ComputedToolpath {
   bridgeLengthMm: number;
   leadInLengthMm: number;
   returnLengthMm: number;
+  remnantCutLengthMm: number;
   partReports: PartPathReport[];
   sharpEntryCount: number;
   detourCount: number;
@@ -156,6 +168,14 @@ export interface ComputedToolpath {
   holeCount: number;
   totalParts: number;
   estimatedTimeSec: number;
+  avgMomentArmXMm: number;
+  maxMomentArmXMm: number;
+  upperHalfFinishCount: number;
+  remnantSide: RemnantSide;
+  remnantWidthMm: number;
+  remnantHeightMm: number;
+  usedStripWidthMm: number;
+  remnantMeetsMinWidth: boolean;
 }
 
 export interface BridgeCrossingIssue {
@@ -219,6 +239,8 @@ export interface ValidationResult {
   uncompletedPartWirePassViolations: UncompletedPartWirePassViolation[];
   unroutedTravelCount: number;
   smoothFallbackPartIds: string[];
+  avgMomentArmXMm: number;
+  maxMomentArmXMm: number;
   isValid: boolean;
 }
 
@@ -243,6 +265,10 @@ export interface OptimizationSummary {
   afterCrossings: number;
   totalParts: number;
   elapsedMs: number;
+  beforeAvgMomentMm?: number;
+  afterAvgMomentMm?: number;
+  beforeMaxMomentMm?: number;
+  afterMaxMomentMm?: number;
 }
 
 export interface SampleSet {
@@ -262,18 +288,30 @@ export const MAX_FEED_RATE_CM_PER_MIN = 200; // 200 cm/min machine limit
 export const MIN_FEED_RATE_MM_PER_SEC = MIN_FEED_RATE_CM_PER_MIN / 6;
 export const MAX_FEED_RATE_MM_PER_SEC = MAX_FEED_RATE_CM_PER_MIN / 6; // 33.33 mm/s
 
+export function isTopStartEdge(startEdge: StartEdge): boolean {
+  return startEdge === 'top-left' || startEdge === 'top-right' || startEdge === 'top';
+}
+
+export function isRightStartEdge(startEdge: StartEdge): boolean {
+  return startEdge === 'top-right' || startEdge === 'bottom-right' || startEdge === 'right';
+}
+
+export function getDefaultRemnantSideForStartEdge(startEdge: StartEdge): RemnantSide {
+  return isRightStartEdge(startEdge) ? 'left' : 'right';
+}
+
 export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   bedWidth: 1150,
   bedHeight: 550,
-  clearanceMm: 6,
-  minCornerAngleDeg: 28,
+  clearanceMm: 5,
+  minCornerAngleDeg: 10,
   rotationMode: 'step15',
   allowMirroring: false,
   balanceGravityRotation: true,
   cutStrategy: 'single_corner',
   cornerLoopMode: 'none',
   cornerLoopSizeMm: 2.5,
-  startEdge: 'top-left',
+  startEdge: 'bottom-left',
   returnToStart: true,
   respectPinnedCorners: true,
   feedRateMmPerSec: DEFAULT_FEED_RATE_CM_PER_MIN / 6,
@@ -283,6 +321,9 @@ export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   includeRefPartsInExport: false,
   kerfWidthMm: 0,
   leadInRampMm: 0,
+  remnantSide: 'right',
+  minRemnantWidthMm: 0,
+  includeRemnantCut: false,
 };
 
 export const DEFAULT_CANVAS_TOOL: CanvasTool = 'pan';

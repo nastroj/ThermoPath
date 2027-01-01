@@ -32,6 +32,7 @@ import {
 import {
   MIN_CUT_PATH_CLEARANCE_MM,
   TOP_FINISH_TOLERANCE_MM,
+  classifyFinishSegment,
 } from './optimizerPath';
 import { FlatBoxRTree } from './spatialIndex';
 
@@ -575,7 +576,7 @@ export function validateLayoutAndToolpath(
     }
   });
 
-  // 1. Hard upper-part-first precedence rule (O(N) suffixMaxY filter skips valid prefixes immediately)
+  // 1. Upper-part-first precedence rule for stacked rows (same-row interlocked parts may sweep left-to-right)
   const upperPartFirstViolations: UpperPartFirstViolation[] = [];
   if (polys.length > 1) {
     const suffixMaxY = new Float64Array(polys.length);
@@ -586,9 +587,15 @@ export function validateLayoutAndToolpath(
       suffixMaxY[i] = currMax > prevMax ? currMax : prevMax;
     }
     for (let i = 0; i < polys.length - 1; i++) {
-      if (suffixMaxY[i + 1] <= polys[i].bb.maxY + TOP_FINISH_TOLERANCE_MM) continue;
+      const earlierBb = polys[i].bb;
+      if (suffixMaxY[i + 1] <= earlierBb.maxY + TOP_FINISH_TOLERANCE_MM) continue;
       for (let j = i + 1; j < polys.length; j++) {
-        if (polys[j].bb.maxY > polys[i].bb.maxY + TOP_FINISH_TOLERANCE_MM) {
+        const laterBb = polys[j].bb;
+        if (laterBb.maxY <= earlierBb.maxY + TOP_FINISH_TOLERANCE_MM) continue;
+        // Vertically overlapping parts belong to the same row (e.g., interlocked E/T/A letters)
+        // and may be cut in a natural left-to-right sweep.
+        const overlapY = Math.min(earlierBb.maxY, laterBb.maxY) - Math.max(earlierBb.minY, laterBb.minY);
+        if (overlapY <= 5) {
           upperPartFirstViolations.push({
             partId: polys[j].part.id,
             partName: polys[j].part.name,
@@ -600,20 +607,40 @@ export function validateLayoutAndToolpath(
     }
   }
 
-  // 2. Finish at highest point rule (within 1.5 mm of part maxY)
+  // 2. Closing point rule: bottom-horizontal or vertical closing segments are always valid;
+  //    otherwise keep the finish in the upper half near the center of gravity.
+  const lastPerimeterSegByPart = new Map<string, ToolpathSegment>();
+  for (const seg of toolpath.segments) {
+    if (seg.partId && seg.kind === 'perimeter' && seg.points.length >= 2) {
+      lastPerimeterSegByPart.set(seg.partId, seg);
+    }
+  }
   const topFinishViolations: TopFinishViolation[] = [];
   for (const report of toolpath.partReports) {
     const item = polyById.get(report.partId);
     if (!item) continue;
-    const dropMm = item.bb.maxY - report.exitPoint.y;
-    if (dropMm > TOP_FINISH_TOLERANCE_MM + 1e-3) {
-      topFinishViolations.push({
-        partId: report.partId,
-        partName: report.partName,
-        maxY: item.bb.maxY,
-        finishY: report.exitPoint.y,
-        dropMm,
-      });
+    const midY = (item.bb.minY + item.bb.maxY) * 0.5;
+    const dropMm = Math.max(0, item.bb.maxY - report.exitPoint.y);
+    if (report.exitPoint.y < midY - 0.5) {
+      const lastSeg = lastPerimeterSegByPart.get(report.partId);
+      let isPreferredFinish = false;
+      if (lastSeg && lastSeg.points.length >= 2) {
+        const segPrev = lastSeg.points[lastSeg.points.length - 2];
+        const segEnd = lastSeg.points[lastSeg.points.length - 1];
+        if (dist(segEnd, report.exitPoint) <= 1.0) {
+          isPreferredFinish =
+            classifyFinishSegment(segPrev, segEnd, item.bb.minY, item.bb.height) !== 'none';
+        }
+      }
+      if (!isPreferredFinish) {
+        topFinishViolations.push({
+          partId: report.partId,
+          partName: report.partName,
+          maxY: item.bb.maxY,
+          finishY: report.exitPoint.y,
+          dropMm,
+        });
+      }
     }
   }
 
@@ -655,7 +682,8 @@ export function validateLayoutAndToolpath(
     }
   });
 
-  // 4. Never pass wire underneath a part that isn't finished yet (bounding-box check)
+  // 4. Never cut through the interior of a part that isn't finished yet.
+  //    Passing underneath an uncut part's bounding box is allowed.
   const uncompletedPartWirePassViolations: UncompletedPartWirePassViolation[] = [];
   const lastSegIdxByPart = new Map<string, number>();
   toolpath.segments.forEach((seg, segIdx) => {
@@ -665,12 +693,7 @@ export function validateLayoutAndToolpath(
   });
   const seenUnderKeys = new Set<string>();
   toolpath.segments.forEach((seg, segIdx) => {
-    if (seg.points.length < 2) return;
-    const isTravelOrSlit =
-      seg.kind === 'lead_in' ||
-      seg.kind === 'bridge' ||
-      seg.kind === 'return' ||
-      seg.kind === 'slit';
+    if (seg.points.length < 2 || seg.kind === 'remnant_cut') return;
     for (let k = 0; k + 1 < seg.points.length; k++) {
       const a = seg.points[k];
       const b = seg.points[k + 1];
@@ -682,7 +705,7 @@ export function validateLayoutAndToolpath(
         segMinX - 0.01,
         segMinY - 0.01,
         segMaxX + 0.01,
-        isTravelOrSlit ? Infinity : segMaxY + 0.01,
+        segMaxY + 0.01,
         (item) => {
           if (seg.partId === item.part.id) return;
           const finishIdx = lastSegIdxByPart.get(item.part.id) ?? -1;
@@ -690,8 +713,6 @@ export function validateLayoutAndToolpath(
           const underKey = `${item.part.id}:${segIdx}`;
           if (seenUnderKeys.has(underKey)) return;
 
-          const overlapsX = segMaxX > item.bb.minX + 0.5 && segMinX < item.bb.maxX - 0.5;
-          const passesUnder = isTravelOrSlit && overlapsX && segMinY < item.bb.minY - 0.5;
           const entersInterior = segmentCrossesPolygonInteriorFlat(
             a.x,
             a.y,
@@ -701,7 +722,7 @@ export function validateLayoutAndToolpath(
             item.ptsFlat.length,
             item.bb,
           );
-          if (passesUnder || entersInterior) {
+          if (entersInterior) {
             seenUnderKeys.add(underKey);
             uncompletedPartWirePassViolations.push({
               partId: item.part.id,
@@ -730,6 +751,8 @@ export function validateLayoutAndToolpath(
     uncompletedPartWirePassViolations,
     unroutedTravelCount: toolpath.unroutedTravelCount,
     smoothFallbackPartIds,
+    avgMomentArmXMm: toolpath.avgMomentArmXMm,
+    maxMomentArmXMm: toolpath.maxMomentArmXMm,
     isValid:
       outOfBoundsPartIds.length === 0 &&
       overlappingPairs.length === 0 &&

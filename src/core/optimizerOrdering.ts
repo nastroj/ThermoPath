@@ -1,10 +1,12 @@
-import type {
-  BoundingBox,
-  ComputedToolpath,
-  MachineSettings,
-  PartContour,
-  PartTransform,
-  Point2D,
+import {
+  isRightStartEdge,
+  isTopStartEdge,
+  type BoundingBox,
+  type ComputedToolpath,
+  type MachineSettings,
+  type PartContour,
+  type PartTransform,
+  type Point2D,
 } from '../types/cad';
 import {
   DEG_TO_RAD,
@@ -16,7 +18,6 @@ import {
   getSharpCornerTopAngles,
   getWorldHoles,
   getWorldPoints,
-  hasTopSharpCornerAtAngle,
   isPolygonInBedFlat,
   normalizeAngleDeg,
   normalizeVec,
@@ -69,11 +70,18 @@ function countBridgeCrossingsFast(
 export function computeGravityBalancePenalty(toolpath: ComputedToolpath): number {
   let penalty = 0;
   for (const report of toolpath.partReports) {
-    const finishPt = report.entryPoint;
+    if (
+      report.finishSegmentKind === 'bottom_horizontal' ||
+      report.finishSegmentKind === 'vertical'
+    ) {
+      continue;
+    }
+    const finishPt = report.exitPoint;
     const cog = report.centerOfGravity;
     const dx = Math.abs(cog.x - finishPt.x);
     const overhangY = Math.max(0, cog.y - finishPt.y);
-    penalty += dx * 3.2 + overhangY * 5.0;
+    const lowerHalfPenalty = report.upperHalfFinish ? 0 : 1000;
+    penalty += dx * 6.0 + overhangY * 12.0 + lowerHalfPenalty;
   }
   return penalty;
 }
@@ -81,6 +89,7 @@ export function computeGravityBalancePenalty(toolpath: ComputedToolpath): number
 export function toolpathRoutingCost(toolpath: ComputedToolpath, settings?: MachineSettings): number {
   return (
     toolpath.totalLengthMm +
+    toolpath.leadInLengthMm * 0.15 +
     (settings?.balanceGravityRotation ? computeGravityBalancePenalty(toolpath) : 0) +
     toolpath.unroutedTravelCount * 1_000_000_000
   );
@@ -123,21 +132,28 @@ export function optimizeSequenceOrderWithToolpath(
 
   const maxYById = new Map<string, number>();
   const minXById = new Map<string, number>();
+  const maxXById = new Map<string, number>();
+  const bbById = new Map<string, BoundingBox>();
   const geometryById = new Map<string, { points: Point2D[]; holes: Point2D[][] }>();
   for (const p of parts) {
     const points = getWorldPoints(p);
     geometryById.set(p.id, { points, holes: getWorldHoles(p) });
     const bb = getBoundingBox(points);
+    bbById.set(p.id, bb);
     maxYById.set(p.id, bb.maxY);
     minXById.set(p.id, bb.minX);
+    maxXById.set(p.id, bb.maxX);
   }
 
   const hasUpperPartViolation = (seq: PartContour[]) => {
-    let minEarlierMaxY = Infinity;
-    for (let i = 0; i < seq.length; i++) {
-      const my = maxYById.get(seq[i].id) ?? -Infinity;
-      if (my > minEarlierMaxY + TOP_FINISH_TOLERANCE_MM) return true;
-      if (my < minEarlierMaxY) minEarlierMaxY = my;
+    for (let i = 0; i < seq.length - 1; i++) {
+      const a = bbById.get(seq[i].id)!;
+      for (let j = i + 1; j < seq.length; j++) {
+        const b = bbById.get(seq[j].id)!;
+        if (b.maxY <= a.maxY + TOP_FINISH_TOLERANCE_MM) continue;
+        const overlapY = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+        if (overlapY <= 5) return true;
+      }
     }
     return false;
   };
@@ -146,6 +162,58 @@ export function optimizeSequenceOrderWithToolpath(
   const remaining = [...parts].sort(
     (a, b) => (maxYById.get(b.id) ?? 0) - (maxYById.get(a.id) ?? 0),
   );
+  const startFromRight = isRightStartEdge(settings.startEdge);
+
+  // Build clean row-by-row sweep orders (group vertically overlapping parts into the same row)
+  const bands: PartContour[][] = [];
+  for (const p of remaining) {
+    const bb = bbById.get(p.id)!;
+    const currentBand = bands[bands.length - 1];
+    const overlapsBand =
+      currentBand &&
+      currentBand.some((other) => {
+        const obb = bbById.get(other.id)!;
+        return Math.min(bb.maxY, obb.maxY) - Math.max(bb.minY, obb.minY) > 5;
+      });
+    if (overlapsBand) {
+      currentBand.push(p);
+    } else {
+      bands.push([p]);
+    }
+  }
+  const sortBand = (band: PartContour[], rightToLeft: boolean) =>
+    [...band].sort((a, b) =>
+      rightToLeft
+        ? (maxXById.get(b.id) ?? 0) - (maxXById.get(a.id) ?? 0)
+        : (minXById.get(a.id) ?? 0) - (minXById.get(b.id) ?? 0),
+    );
+  const rowSweepSeq = bands.flatMap((band) => sortBand(band, startFromRight));
+  const serpentineSweepSeq = bands.flatMap((band, bandIdx) =>
+    sortBand(band, bandIdx % 2 === 0 ? startFromRight : !startFromRight),
+  );
+  // For bottom-start layouts, also seed a bottom-base serpentine sweep (e.g. E1 -> E3 -> E4 -> E2)
+  // when lower-tier and upper-tier parts overlap vertically so exact routing can start closest to home.
+  const bottomBaselineSeqs: PartContour[][] = [];
+  if (!isTopStartEdge(settings.startEdge) && parts.length >= 2) {
+    const minYOverall = Math.min(...parts.map((p) => bbById.get(p.id)!.minY));
+    const lowerTier: PartContour[] = [];
+    const upperTier: PartContour[] = [];
+    for (const p of parts) {
+      if (bbById.get(p.id)!.minY <= minYOverall + 25) lowerTier.push(p);
+      else upperTier.push(p);
+    }
+    if (lowerTier.length > 0 && upperTier.length > 0) {
+      bottomBaselineSeqs.push([
+        ...sortBand(lowerTier, startFromRight),
+        ...sortBand(upperTier, !startFromRight),
+      ]);
+      bottomBaselineSeqs.push([
+        ...sortBand(lowerTier, startFromRight),
+        ...sortBand(upperTier, startFromRight),
+      ]);
+    }
+  }
+
   const anchor = getStartAnchor(settings.startEdge, settings.bedWidth, settings.bedHeight);
   const ordered: PartContour[] = [];
   const getEntryPoint = (part: PartContour, from: Point2D) => {
@@ -199,20 +267,31 @@ export function optimizeSequenceOrderWithToolpath(
     const withOrd = seq.map((p, idx) => ({ ...p, order: idx }));
     const tp = computeToolpath(withOrd, settings, false);
     const crossCount = countBridgeCrossingsFast(withOrd, tp);
-    return tp.bridgeLengthMm + tp.leadInLengthMm + tp.returnLengthMm + crossCount * 140;
+    return tp.bridgeLengthMm + tp.leadInLengthMm * 1.15 + tp.returnLengthMm + crossCount * 140;
   };
 
-  let bestSeq = ordered;
-  if (hasUpperPartViolation(bestSeq)) {
-    bestSeq = [...parts].sort((a, b) => {
-      return (
-        (maxYById.get(b.id) ?? 0) - (maxYById.get(a.id) ?? 0) ||
-        (minXById.get(a.id) ?? 0) - (minXById.get(b.id) ?? 0)
-      );
-    });
+  const seedSig = (seq: PartContour[]) => seq.map((p) => p.id).join('|');
+  const seenSeeds = new Set<string>();
+  const seedCandidates: PartContour[][] = [];
+  for (const seed of [ordered, rowSweepSeq, serpentineSweepSeq, ...bottomBaselineSeqs]) {
+    if (hasUpperPartViolation(seed)) continue;
+    const sig = seedSig(seed);
+    if (!seenSeeds.has(sig)) {
+      seenSeeds.add(sig);
+      seedCandidates.push(seed);
+    }
   }
 
+  let bestSeq = seedCandidates[0] ?? rowSweepSeq;
   let bestCost = scoreOrderFast(bestSeq);
+  for (let i = 1; i < seedCandidates.length; i++) {
+    const cost = scoreOrderFast(seedCandidates[i]);
+    if (cost + 0.5 < bestCost) {
+      bestCost = cost;
+      bestSeq = seedCandidates[i];
+    }
+  }
+
   let improved = true;
   let passes = 0;
   const maxOrderPasses = parts.length <= 8 ? 3 : 2;
@@ -239,7 +318,7 @@ export function optimizeSequenceOrderWithToolpath(
 
   const withOrder = (seq: PartContour[]) => seq.map((part, index) => ({ ...part, order: index }));
 
-  if (!refineWithExact || bestSeq.every((part, idx) => part.id === ordered[idx].id)) {
+  if (!refineWithExact || (seedCandidates.length <= 1 && seedSig(bestSeq) === seedSig(ordered))) {
     return { parts: withOrder(bestSeq), toolpath: null };
   }
 
@@ -247,7 +326,7 @@ export function optimizeSequenceOrderWithToolpath(
   const scoreOrderExact = (seq: PartContour[]) => {
     const orderedSeq = withOrder(seq);
     if (hasUpperPartViolation(seq)) return { cost: Infinity, tp: null as ComputedToolpath | null, seq: orderedSeq };
-    const key = seq.map((part) => part.id).join('|');
+    const key = seedSig(seq);
     const cached = exactCache.get(key);
     if (cached !== undefined) return cached;
     const tp = computeToolpath(orderedSeq, settings, true);
@@ -256,9 +335,13 @@ export function optimizeSequenceOrderWithToolpath(
     return entry;
   };
 
-  const nnRes = scoreOrderExact(ordered);
-  const optRes = scoreOrderExact(bestSeq);
-  const chosen = optRes.cost < nnRes.cost ? optRes : nnRes;
+  let chosen = scoreOrderExact(bestSeq);
+  for (const seed of seedCandidates) {
+    const res = scoreOrderExact(seed);
+    if (res.cost + 1e-6 < chosen.cost) {
+      chosen = res;
+    }
+  }
   return { parts: chosen.seq, toolpath: chosen.tp };
 }
 
@@ -308,8 +391,8 @@ export function refinePartRotationsForBridges(
   const evalGlobalCost = (list: PartContour[], useDetours: boolean) => {
     const tp = computeToolpath(list, settings, useDetours);
     const crossCount = useDetours ? 0 : countBridgeCrossingsFast(list, tp);
-    // Avoiding burn marks on smooth curves always outweighs travel distance and gravity torque.
-    const smoothPenalty = (list.length - tp.sharpEntryCount) * 30_000;
+    // Prefer sharp corners when gravitational moments are comparable.
+    const smoothPenalty = (list.length - tp.sharpEntryCount) * 8_000;
     // Account for single-hole slit cutting length (in + out) so asymmetric parts like Letter A
     // rotate their shorter-slit corner toward the incoming bridge instead of cutting long diagonal slits!
     let slitCost = 0;
@@ -337,12 +420,17 @@ export function refinePartRotationsForBridges(
       slitCost += Math.sqrt(minDSq) * 2.0;
     }
     const gravityCost = settings.balanceGravityRotation ? computeGravityBalancePenalty(tp) : 0;
+    const remnantShortfall =
+      settings.minRemnantWidthMm > 0 && tp.remnantWidthMm < settings.minRemnantWidthMm
+        ? (settings.minRemnantWidthMm - tp.remnantWidthMm) * 2000
+        : 0;
     return (
       tp.bridgeLengthMm +
       tp.leadInLengthMm +
       tp.returnLengthMm +
       slitCost +
       gravityCost +
+      remnantShortfall +
       crossCount * 140 +
       smoothPenalty +
       tp.unroutedTravelCount * 1_000_000_000
@@ -395,7 +483,6 @@ export function refinePartRotationsForBridges(
       const originalFlipX = part.transform.flipX;
       const baseAngles = getCandidateAngles(settings, originalAngle);
       const flipOptions = settings.allowMirroring ? [false, true] : [originalFlipX];
-      const hasAnySharpCorner = part.corners.some((c) => c.isSharp);
 
       let bestX = originalX;
       let bestY = originalY;
@@ -470,13 +557,11 @@ export function refinePartRotationsForBridges(
             uniqueAngles.push(a);
           }
         }
-        // Smooth-top angles incur a +30,000 burn-mark penalty, so skip them whenever sharp-top angles exist
-        const sharpTopAngles = hasAnySharpCorner
-          ? uniqueAngles.filter((a) => hasTopSharpCornerAtAngle(part, a, flipX))
-          : [];
-        const anglesToTest = sharpTopAngles.length > 0 ? sharpTopAngles : uniqueAngles;
+        // Evaluate all deduplicated candidate orientations so 15° sweep balances moment |Cx - Px|, sharp corners, and travel
+        const anglesToTest = uniqueAngles;
 
-        for (const ang of anglesToTest) {
+        // Try exact candidate orientation; shared by the 15° sweep and the local ±5° fine-tuning pass
+        const tryAngle = (ang: number) => {
           const normAng = normalizeAngleDeg(ang);
           const testT: PartTransform = {
             ...part.transform,
@@ -510,7 +595,7 @@ export function refinePartRotationsForBridges(
           }
 
           if (!isPolygonInBedFlat(workTestFlat, flatLen, settings.bedWidth, settings.bedHeight, bedMargin, shiftX, shiftY)) {
-            continue;
+            return;
           }
           const collides = geomIndex.some(
             testBb,
@@ -531,7 +616,7 @@ export function refinePartRotationsForBridges(
                 gap,
               ),
           );
-          if (collides) continue;
+          if (collides) return;
 
           part.transform.x = testT.x;
           part.transform.y = testT.y;
@@ -546,6 +631,22 @@ export function refinePartRotationsForBridges(
             bestFlipX = flipX;
             bestFlatPts = transformPointsFlat(localFlat, part.transform);
             bestBb = testBb;
+          }
+        };
+
+        for (const ang of anglesToTest) {
+          tryAngle(ang);
+        }
+
+        // Local ±5° fine-tuning around the best angle in 1° steps to jointly optimize moment |Cx - Px| and packing
+        if (
+          (settings.rotationMode === 'step15' || settings.rotationMode === 'free') &&
+          bestFlipX === flipX
+        ) {
+          const anchorAngle = bestAngle;
+          const fineOffsets = [-5, -4, -3, -2, -1, 1, 2, 3, 4, 5];
+          for (const offset of fineOffsets) {
+            tryAngle(anchorAngle + offset);
           }
         }
       }

@@ -1,6 +1,7 @@
 import type {
   BoundingBox,
   ComputedToolpath,
+  CutDirection,
   EntryCornerStatus,
   MachineSettings,
   PartContour,
@@ -10,6 +11,7 @@ import type {
   ToolpathSegment,
 } from '../types/cad';
 import {
+  computeRemnantMetrics,
   dist,
   getBoundingBox,
   getBoundingBoxFlat,
@@ -91,19 +93,80 @@ interface CornerChoice {
 }
 
 export const TOP_FINISH_TOLERANCE_MM = 1.5;
+export const SIMILAR_MOMENT_BAND_MM = 2.0;
 
-/** Pick the best corner near the highest point (within 1.5 mm of maxY) for gravity-safe top-edge-last breakout */
+export type PreferredFinishSegmentKind = 'bottom_horizontal' | 'vertical' | 'none';
+
+/**
+ * Classifies whether a closing cut segment lies along the part's bottom horizontal edge
+ * or along any vertical edge (within ~4.5 degrees).
+ */
+export function classifyFinishSegment(
+  from: Point2D,
+  to: Point2D,
+  worldMinY: number,
+  worldHeight: number,
+): PreferredFinishSegmentKind {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 4) return 'none';
+  const absDx = Math.abs(dx);
+  const absDy = Math.abs(dy);
+  const axisTol = Math.max(0.5, len * 0.08);
+  const bottomTol = Math.max(2.5, worldHeight * 0.04);
+  if (absDy <= axisTol && Math.max(from.y, to.y) <= worldMinY + bottomTol) {
+    return 'bottom_horizontal';
+  }
+  if (absDx <= axisTol) {
+    return 'vertical';
+  }
+  return 'none';
+}
+
+function getBestClosingKindAtVertex(
+  worldPts: Point2D[],
+  idx: number,
+  worldMinY: number,
+  worldHeight: number,
+): { kind: PreferredFinishSegmentKind; step: 1 | -1 } {
+  const n = worldPts.length;
+  if (n < 3) return { kind: 'none', step: 1 };
+  const cur = worldPts[idx];
+  const fwdPrev = worldPts[(idx - 1 + n) % n];
+  const revPrev = worldPts[(idx + 1) % n];
+  const fwdKind = classifyFinishSegment(fwdPrev, cur, worldMinY, worldHeight);
+  const revKind = classifyFinishSegment(revPrev, cur, worldMinY, worldHeight);
+  const rank = (k: PreferredFinishSegmentKind) =>
+    k === 'bottom_horizontal' ? 2 : k === 'vertical' ? 1 : 0;
+  return rank(revKind) > rank(fwdKind)
+    ? { kind: revKind, step: -1 }
+    : { kind: fwdKind, step: 1 };
+}
+
+/**
+ * Primary rule: when a contour can finish along a bottom horizontal line or any vertical line,
+ * prefer those vertices (closest sharp corner to incoming wire, bottom-horizontal over vertical).
+ * Fallback rule (curves/tilted shapes without such edges): minimize horizontal gravitational
+ * moment arm |Cx - Px| across the upper half (y >= midY).
+ */
 export function chooseBestSingleCorner(
   part: PartContour,
   worldPts: Point2D[],
   prevPt: Point2D,
   nextPt: Point2D | null,
   respectPinned: boolean,
+  cogPt?: Point2D,
 ): CornerChoice {
-  const candidates = getCandidateCorners(part);
+  const n = worldPts.length;
+  if (n === 0) {
+    return { entryIdx: 0, exitIdx: 0, status: 'fallback_smooth', turnAngleDeg: 0 };
+  }
 
-  if (respectPinned && part.pinnedEntryCornerIndex !== null && part.pinnedEntryCornerIndex < worldPts.length) {
-    const pinnedMeta = part.corners.find((c) => c.index === part.pinnedEntryCornerIndex);
+  const cornerMetaByIdx = new Map(part.corners.map((c) => [c.index, c]));
+
+  if (respectPinned && part.pinnedEntryCornerIndex !== null && part.pinnedEntryCornerIndex < n) {
+    const pinnedMeta = cornerMetaByIdx.get(part.pinnedEntryCornerIndex);
     return {
       entryIdx: part.pinnedEntryCornerIndex,
       exitIdx: part.pinnedEntryCornerIndex,
@@ -112,52 +175,133 @@ export function chooseBestSingleCorner(
     };
   }
 
-  // Hard rule: part must finish within 1.5 mm of its highest world vertex
+  const cog = cogPt ?? getPartCenterOfGravity(part);
+  let worldMinY = Infinity;
   let worldMaxY = -Infinity;
-  for (let i = 0; i < worldPts.length; i++) {
-    if (worldPts[i].y > worldMaxY) worldMaxY = worldPts[i].y;
+  for (let i = 0; i < n; i++) {
+    const y = worldPts[i].y;
+    if (y < worldMinY) worldMinY = y;
+    if (y > worldMaxY) worldMaxY = y;
+  }
+  const worldHeight = Math.max(0, worldMaxY - worldMinY);
+  const midY = (worldMinY + worldMaxY) * 0.5;
+  const windingSign = part.transform.flipX !== part.transform.flipY ? -1 : 1;
+
+  // 1) Prefer finishing on a bottom horizontal edge or any vertical edge over CoG balancing.
+  const preferredPool: Array<{
+    idx: number;
+    kind: PreferredFinishSegmentKind;
+    step: 1 | -1;
+  }> = [];
+  for (let i = 0; i < n; i++) {
+    const best = getBestClosingKindAtVertex(worldPts, i, worldMinY, worldHeight);
+    if (best.kind !== 'none') {
+      preferredPool.push({ idx: i, kind: best.kind, step: best.step });
+    }
   }
 
-  let topCandidates = candidates.filter(
-    (c) => c.index < worldPts.length && worldPts[c.index].y >= worldMaxY - TOP_FINISH_TOLERANCE_MM,
-  );
+  if (preferredPool.length > 0) {
+    let bestIdx = preferredPool[0].idx;
+    let bestTurn = cornerMetaByIdx.get(bestIdx)?.turnAngleDeg ?? 0;
+    let bestIsSharp = cornerMetaByIdx.get(bestIdx)?.isSharp ?? false;
+    let bestScore = Infinity;
 
-  // For curved/smooth parts with no detected corner near the top, synthesize top world vertex candidates
-  if (topCandidates.length === 0) {
-    const synth: typeof candidates = [];
-    for (let i = 0; i < worldPts.length; i++) {
-      if (worldPts[i].y >= worldMaxY - TOP_FINISH_TOLERANCE_MM) {
-        const meta = part.corners.find((c) => c.index === i);
-        synth.push(
-          meta ?? {
-            index: i,
-            turnAngleDeg: 0,
-            interiorAngleDeg: 180,
-            isSharp: false,
-            outwardNormal: { x: 0, y: 1 },
-          },
-        );
+    for (const cand of preferredPool) {
+      const { idx, kind, step } = cand;
+      const pt = worldPts[idx];
+      const meta = cornerMetaByIdx.get(idx);
+      const isSharp = meta?.isSharp ?? false;
+      const dPrev = dist(prevPt, pt);
+      const dNext = nextPt ? dist(pt, nextPt) : 0;
+
+      const prevV = worldPts[(idx - 1 + n) % n];
+      const nextV = worldPts[(idx + 1) % n];
+      const cross =
+        (pt.x - prevV.x) * (nextV.y - pt.y) - (pt.y - prevV.y) * (nextV.x - pt.x);
+      const isConcave = cross * windingSign < -1e-2;
+
+      const firstNext = worldPts[(idx + step + n) % n];
+      const firstDir = normalizeVec({ x: firstNext.x - pt.x, y: firstNext.y - pt.y });
+      const upwardStartBonus = firstDir.y > 0.5 ? -35 : 0;
+      const kindBonus = kind === 'bottom_horizontal' ? -120 : -60;
+      const sharpBonus = isSharp ? -50 : 0;
+      const concavePenalty = isConcave ? 40 : 0;
+
+      const score =
+        kindBonus +
+        sharpBonus +
+        concavePenalty +
+        upwardStartBonus +
+        dPrev * 1.0 +
+        dNext * 0.15;
+
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+        bestTurn = meta?.turnAngleDeg ?? 0;
+        bestIsSharp = isSharp;
       }
     }
-    if (synth.length > 0) {
-      topCandidates = synth;
-    } else {
-      topCandidates = candidates;
-    }
+
+    return {
+      entryIdx: bestIdx,
+      exitIdx: bestIdx,
+      status: bestIsSharp ? 'sharp' : 'fallback_smooth',
+      turnAngleDeg: bestTurn,
+    };
   }
 
-  let bestIdx = topCandidates[0]?.index ?? 0;
-  let bestTurn = topCandidates[0]?.turnAngleDeg ?? 0;
-  let bestIsSharp = topCandidates[0]?.isSharp ?? false;
+  // 2) Fallback for rounded/tilted shapes without bottom-horizontal or vertical edges:
+  //    evaluate existing vertices in the upper half first (y >= midY) and minimize |Cx - Px|.
+  const upperIndices: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (worldPts[i].y >= midY - 1e-3) {
+      upperIndices.push(i);
+    }
+  }
+  const basePool = upperIndices.length > 0 ? upperIndices : worldPts.map((_, i) => i);
+
+  // Prefer vertices at or above the part's center of gravity when available
+  const aboveCogPool = basePool.filter((idx) => worldPts[idx].y >= cog.y - 1e-3);
+  const evalPool = aboveCogPool.length > 0 ? aboveCogPool : basePool;
+
+  // Primary optimization criterion: minimize |Cx - Px|
+  let minMoment = Infinity;
+  const momentByIdx = new Map<number, number>();
+  for (const idx of evalPool) {
+    const m = Math.abs(cog.x - worldPts[idx].x);
+    momentByIdx.set(idx, m);
+    if (m < minMoment) minMoment = m;
+  }
+
+  // Keep vertices whose gravitational moments are comparable so technological suitability breaks ties
+  const finalistPool = evalPool.filter(
+    (idx) => (momentByIdx.get(idx) ?? Infinity) <= minMoment + SIMILAR_MOMENT_BAND_MM,
+  );
+
+  let bestIdx = finalistPool[0] ?? 0;
+  let bestTurn = cornerMetaByIdx.get(bestIdx)?.turnAngleDeg ?? 0;
+  let bestIsSharp = cornerMetaByIdx.get(bestIdx)?.isSharp ?? false;
   let bestScore = Infinity;
 
-  for (const c of topCandidates) {
-    const pt = worldPts[c.index];
+  for (const idx of finalistPool) {
+    const pt = worldPts[idx];
+    const meta = cornerMetaByIdx.get(idx);
+    const isSharp = meta?.isSharp ?? false;
     const dPrev = dist(prevPt, pt);
     const dNext = nextPt ? dist(pt, nextPt) : 0;
+    const moment = momentByIdx.get(idx) ?? Math.abs(cog.x - pt.x);
+    const overhangY = Math.max(0, cog.y - pt.y);
 
-    // Outward corner alignment bonus: incoming wire should approach from outside the corner apex
-    const outDir = transformDirection(c.outwardNormal, part.transform);
+    const prevV = worldPts[(idx - 1 + n) % n];
+    const nextV = worldPts[(idx + 1) % n];
+    const cross =
+      (pt.x - prevV.x) * (nextV.y - pt.y) - (pt.y - prevV.y) * (nextV.x - pt.x);
+    const isConcave = cross * windingSign < -1e-2;
+
+    const outDir = meta
+      ? transformDirection(meta.outwardNormal, part.transform)
+      : normalizeVec({ x: pt.x - cog.x, y: pt.y - cog.y });
     const toPrev = normalizeVec({ x: prevPt.x - pt.x, y: prevPt.y - pt.y });
     const alignPrev = toPrev.x * outDir.x + toPrev.y * outDir.y;
 
@@ -167,25 +311,25 @@ export function chooseBestSingleCorner(
       alignNext = toNext.x * outDir.x + toNext.y * outDir.y;
     }
 
-    // Strongly reward exposed convex sharp corners & outward alignment; penalize concave notches
-    const n = worldPts.length;
-    const prevV = worldPts[(c.index - 1 + n) % n];
-    const nextV = worldPts[(c.index + 1) % n];
-    const cross =
-      (pt.x - prevV.x) * (nextV.y - pt.y) - (pt.y - prevV.y) * (nextV.x - pt.x);
-    const windingSign = part.transform.flipX !== part.transform.flipY ? -1 : 1;
-    const isConcave = cross * windingSign < -1e-2;
-    const sharpBonus = c.isSharp ? -25 : 0;
-    const concavePenalty = isConcave ? 15 : 0;
+    const sharpBonus = isSharp ? -35 : 0;
+    const concavePenalty = isConcave ? 20 : 0;
     const alignmentPenalty = (1 - alignPrev) * 2.0 + (nextPt ? (1 - alignNext) * 0.5 : 0);
-    const heightTieBreak = (worldMaxY - pt.y) * 5.0;
-    const score = dPrev + dNext * 0.15 + sharpBonus + concavePenalty + alignmentPenalty + heightTieBreak;
+    const heightTieBreak = (worldMaxY - pt.y) * 1.5;
+    const score =
+      moment * 6.0 +
+      overhangY * 8.0 +
+      heightTieBreak +
+      sharpBonus +
+      concavePenalty +
+      alignmentPenalty +
+      dPrev * 0.25 +
+      dNext * 0.05;
 
     if (score < bestScore) {
       bestScore = score;
-      bestIdx = c.index;
-      bestTurn = c.turnAngleDeg;
-      bestIsSharp = c.isSharp;
+      bestIdx = idx;
+      bestTurn = meta?.turnAngleDeg ?? 0;
+      bestIsSharp = isSharp;
     }
   }
 
@@ -195,6 +339,93 @@ export function chooseBestSingleCorner(
     status: bestIsSharp ? 'sharp' : 'fallback_smooth',
     turnAngleDeg: bestTurn,
   };
+}
+
+/**
+ * Evaluate both clockwise (CW) and counter-clockwise (CCW) traversal directions for a closed
+ * contour starting and ending at `startIdx`, prioritizing a bottom-horizontal or vertical
+ * closing segment (and cutting upward along the first edge when approaching from below).
+ */
+function chooseBestContourDirection(
+  vertices: Point2D[],
+  startIdx: number,
+  cog: Point2D,
+  incomingPt: Point2D,
+  outgoingPt: Point2D | null,
+): { loop: Point2D[]; direction: CutDirection; finishSegmentKind: PreferredFinishSegmentKind } {
+  const n = vertices.length;
+  if (n < 3) {
+    const loop = [...vertices, ...(vertices.length > 0 ? [vertices[0]] : [])];
+    return { loop, direction: 'ccw', finishSegmentKind: 'none' };
+  }
+
+  let worldMinY = Infinity;
+  let worldMaxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const y = vertices[i].y;
+    if (y < worldMinY) worldMinY = y;
+    if (y > worldMaxY) worldMaxY = y;
+  }
+  const worldHeight = Math.max(0, worldMaxY - worldMinY);
+
+  const buildLoop = (step: 1 | -1): Point2D[] => {
+    const out: Point2D[] = [];
+    for (let k = 0; k <= n; k++) {
+      out.push(vertices[(startIdx + step * k + n * 2) % n]);
+    }
+    return out;
+  };
+
+  const startPt = vertices[startIdx];
+  const inDir = normalizeVec({ x: startPt.x - incomingPt.x, y: startPt.y - incomingPt.y });
+  const outDir = outgoingPt
+    ? normalizeVec({ x: outgoingPt.x - startPt.x, y: outgoingPt.y - startPt.y })
+    : null;
+
+  const scoreDirection = (step: 1 | -1): { score: number; kind: PreferredFinishSegmentKind } => {
+    const firstNext = vertices[(startIdx + step + n) % n];
+    const lastPrev = vertices[(startIdx - step + n) % n];
+    const firstDir = normalizeVec({ x: firstNext.x - startPt.x, y: firstNext.y - startPt.y });
+    const lastDir = normalizeVec({ x: startPt.x - lastPrev.x, y: startPt.y - lastPrev.y });
+
+    const kind = classifyFinishSegment(lastPrev, startPt, worldMinY, worldHeight);
+    const kindBonus = kind === 'bottom_horizontal' ? -1000 : kind === 'vertical' ? -800 : 0;
+
+    // When entering near the bottom or from below, prefer cutting upward first (e.g., left vertical spine)
+    const upwardFirstBonus = inDir.y >= -0.15 ? firstDir.y * -40 : 0;
+
+    // Prefer final closing segment whose midpoint stays close to Cx when neither edge is preferred
+    const closingMidX = (lastPrev.x + startPt.x) * 0.5;
+    const closingMomentPenalty = kind === 'none' ? Math.abs(cog.x - closingMidX) * 2.0 : 0;
+
+    // Prefer approaching the upper closing vertex upward from below/side rather than plunging down
+    const climbReward = kind === 'none' ? (startPt.y - lastPrev.y) * 0.4 : 0;
+
+    // Prefer smooth wire entry and exit continuity to limit dwell burns
+    const entryAlign = inDir.x * firstDir.x + inDir.y * firstDir.y;
+    const exitAlign = outDir ? lastDir.x * outDir.x + lastDir.y * outDir.y : 0;
+
+    return {
+      score:
+        kindBonus +
+        upwardFirstBonus +
+        closingMomentPenalty -
+        climbReward -
+        entryAlign * 6.0 -
+        exitAlign * 4.0,
+      kind,
+    };
+  };
+
+  const fwd = scoreDirection(1);
+  const rev = scoreDirection(-1);
+  const pickRev = rev.score + 1e-4 < fwd.score;
+  const chosenStep: 1 | -1 = pickRev ? -1 : 1;
+  const chosenKind = pickRev ? rev.kind : fwd.kind;
+  const loop = buildLoop(chosenStep);
+  const area = signedPolygonArea(loop.slice(0, n));
+  const direction: CutDirection = area >= 0 ? 'ccw' : 'cw';
+  return { loop, direction, finishSegmentKind: chosenKind };
 }
 
 function closestPointOnSegment(p: Point2D, a: Point2D, b: Point2D): { pt: Point2D; t: number; d: number } {
@@ -1402,6 +1633,7 @@ function emitArcWithHoleSlits(
   ) => void,
   emitOuterPerimeter: (pts: Point2D[], part: PartContour) => void = (pts, p) =>
     pushSegment('perimeter', pts, p),
+  onHoleDirection?: (holeIndex: number, dir: CutDirection) => void,
 ) {
   if (attachments.length === 0) {
     emitOuterPerimeter(arcPts, part);
@@ -1421,16 +1653,21 @@ function emitArcWithHoleSlits(
   }
 
   const emitHole = (anchorPt: Point2D, att: HoleAttachment) => {
-    const hLen = att.holePts.length;
     const hEntry = att.holePts[att.holeVertexIdx];
+    const hCog = getBoundingBox(att.holePts);
+    const { loop: holeLoop, direction } = chooseBestContourDirection(
+      att.holePts,
+      att.holeVertexIdx,
+      { x: (hCog.minX + hCog.maxX) * 0.5, y: (hCog.minY + hCog.maxY) * 0.5 },
+      anchorPt,
+      anchorPt,
+    );
+    onHoleDirection?.(att.holeIndex, direction);
     pushSegment('slit', [anchorPt, hEntry], part);
-    const holeLoop: Point2D[] = [];
-    for (let m = 0; m <= hLen; m++) {
-      holeLoop.push(att.holePts[(att.holeVertexIdx + m) % hLen]);
-    }
     if (att.children && att.children.length > 0) {
       emitArcWithHoleSlits(holeLoop, att.children, part, pushSegment, (pts, p) =>
         pushSegment('perimeter', pts, p),
+        onHoleDirection,
       );
     } else {
       pushSegment('perimeter', holeLoop, part);
@@ -1508,6 +1745,7 @@ export function computeToolpath(
       bridgeLengthMm: 0,
       leadInLengthMm: 0,
       returnLengthMm: 0,
+      remnantCutLengthMm: 0,
       partReports: [],
       sharpEntryCount: 0,
       detourCount: 0,
@@ -1515,6 +1753,14 @@ export function computeToolpath(
       totalParts: 0,
       holeCount: 0,
       estimatedTimeSec: 0,
+      avgMomentArmXMm: 0,
+      maxMomentArmXMm: 0,
+      upperHalfFinishCount: 0,
+      remnantSide: settings.remnantSide === 'left' ? 'left' : 'right',
+      remnantWidthMm: settings.bedWidth,
+      remnantHeightMm: settings.bedHeight,
+      usedStripWidthMm: 0,
+      remnantMeetsMinWidth: true,
     };
   }
 
@@ -1873,7 +2119,7 @@ export function computeToolpath(
     emitFn('perimeter', currentRun, part);
   };
 
-  /** Emit a complete 1-point part starting/finishing at its highest point with vertical hole slits from above */
+  /** Emit a complete 1-point part balancing |Cx - Px| in the upper half with CW/CCW direction optimization */
   const emitCompleteSinglePart = (
     part: PartContour,
     orderIdx: number,
@@ -1885,8 +2131,9 @@ export function computeToolpath(
     const wPts = worldMap.get(part.id)!;
     const wHoles = holesMap.get(part.id)!;
     const cutPart = cutPartMap.get(part.id)!;
+    const cog = cogMap.get(part.id)!;
 
-    const ch = chooseBestSingleCorner(cutPart, wPts, cursor, nextTarget, settings.respectPinnedCorners);
+    const ch = chooseBestSingleCorner(cutPart, wPts, cursor, nextTarget, settings.respectPinnedCorners, cog);
     const entryPt = wPts[ch.entryIdx];
     const outDir = computePolygonVertexOutwardDir(wPts, ch.entryIdx);
 
@@ -1902,21 +2149,35 @@ export function computeToolpath(
       return;
     }
 
-    // Reorder closed loop starting and ending at the highest entry/exit point
-    const n = wPts.length;
-    const loop: Point2D[] = [];
-    for (let k = 0; k <= n; k++) {
-      loop.push(wPts[(ch.entryIdx + k) % n]);
-    }
+    // Optimize both CW and CCW contour traversal starting and closing at the chosen vertex
+    const { loop, direction: cutDirection, finishSegmentKind } = chooseBestContourDirection(
+      wPts,
+      ch.entryIdx,
+      cog,
+      cursor,
+      nextTarget,
+    );
 
+    const holeCutDirections: CutDirection[] = wHoles.map(() => 'cw');
     if (allowDetours && wHoles.length > 0) {
       const allHoleIndices = wHoles.map((_, idx) => idx);
       const attachments = computeVerticalHoleAttachments(wPts, wHoles, allHoleIndices, loop);
-      emitArcWithHoleSlits(loop, attachments, cutPart, pushSegment, emitOuterPerimeter);
+      emitArcWithHoleSlits(
+        loop,
+        attachments,
+        cutPart,
+        pushSegment,
+        emitOuterPerimeter,
+        (hIdx, dir) => {
+          if (hIdx >= 0 && hIdx < holeCutDirections.length) holeCutDirections[hIdx] = dir;
+        },
+      );
     } else {
       emitOuterPerimeter(loop, cutPart);
     }
 
+    const bb = getBoundingBox(wPts);
+    const midY = (bb.minY + bb.maxY) * 0.5;
     const holePerimeter = wHoles.reduce((s, h) => s + polygonPerimeter(h), 0);
     const origEntryIdx = mapOrigCornerIdx(part.id, ch.entryIdx, part.localPoints.length - 1);
     partReports.push({
@@ -1928,13 +2189,19 @@ export function computeToolpath(
       entryStatus: ch.status,
       entryPoint: entryPt,
       exitPoint: entryPt,
-      centerOfGravity: cogMap.get(part.id)!,
+      centerOfGravity: cog,
       turnAngleDeg: ch.turnAngleDeg,
       perimeterMm: polygonPerimeter(wPts) + holePerimeter,
+      cutDirection,
+      finishSegmentKind,
+      holeCutDirections: wHoles.length > 0 ? holeCutDirections : undefined,
+      momentArmXMm: Math.abs(cog.x - entryPt.x),
+      upperHalfFinish: entryPt.y >= midY - 0.5,
     });
   };
 
-  if (settings.cutStrategy === 'split_pass' && ordered.length >= 1) {
+  const useSplitPass = false;
+  if (useSplitPass && ordered.length >= 1) {
     // Hybrid loop-aware Shortest Path pass:
     // - Pick the optimal prefix length `k` (0..n) of "stem" parts to split by routed
     //   travel distance, including detours and the return-to-start leg:
@@ -2149,6 +2416,9 @@ export function computeToolpath(
 
         if (emitToOutput) {
           const holePerimeter = wHoles.reduce((s, h) => s + polygonPerimeter(h), 0);
+          const cog = cogMap.get(part.id)!;
+          const bb = getBoundingBox(wPts);
+          const exitPt = wPts[ch.exitIdx];
           partReports.push({
             partId: part.id,
             partName: part.name,
@@ -2157,10 +2427,13 @@ export function computeToolpath(
             exitCornerIndex: mapOrigCornerIdx(part.id, ch.exitIdx, part.localPoints.length - 1),
             entryStatus: ch.status,
             entryPoint: wPts[ch.entryIdx],
-            exitPoint: wPts[ch.exitIdx],
-            centerOfGravity: cogMap.get(part.id)!,
+            exitPoint: exitPt,
+            centerOfGravity: cog,
             turnAngleDeg: ch.turnAngleDeg,
             perimeterMm: polygonPerimeter(wPts) + holePerimeter,
+            cutDirection: signedPolygonArea(wPts) >= 0 ? 'ccw' : 'cw',
+            momentArmXMm: Math.abs(cog.x - exitPt.x),
+            upperHalfFinish: exitPt.y >= (bb.minY + bb.maxY) * 0.5 - 0.5,
           });
         }
       }
@@ -2371,6 +2644,25 @@ export function computeToolpath(
     }
   }
 
+  const remnantMetrics = computeRemnantMetrics(ordered, settings);
+
+  // Schedule the optional final vertical remnant separation cut strictly after all part cuts complete
+  if (
+    settings.includeRemnantCut &&
+    !pathBlocked &&
+    ordered.length > 0 &&
+    remnantMetrics.remnantWidthMm > 0 &&
+    remnantMetrics.cutLineX > 0.5 &&
+    remnantMetrics.cutLineX < settings.bedWidth - 0.5
+  ) {
+    const cutX = remnantMetrics.cutLineX;
+    const cutStart = { x: cutX, y: settings.bedHeight };
+    const cutEnd = { x: cutX, y: 0 };
+    if (pushTravelSegment('bridge', cutStart)) {
+      pushSegment('remnant_cut', [cutStart, cutEnd]);
+    }
+  }
+
   if (settings.returnToStart) {
     pushTravelSegment('return', trueStartPoint);
   }
@@ -2402,12 +2694,26 @@ export function computeToolpath(
   let bridgeLengthMm = 0;
   let leadInLengthMm = 0;
   let returnLengthMm = 0;
+  let remnantCutLengthMm = 0;
   for (const s of segments) {
     if (s.kind === 'perimeter' || s.kind === 'slit' || s.kind === 'loop') cutLengthMm += s.lengthMm;
-    else if (s.kind === 'bridge') bridgeLengthMm += s.lengthMm;
+    else if (s.kind === 'remnant_cut') {
+      cutLengthMm += s.lengthMm;
+      remnantCutLengthMm += s.lengthMm;
+    } else if (s.kind === 'bridge') bridgeLengthMm += s.lengthMm;
     else if (s.kind === 'lead_in') leadInLengthMm += s.lengthMm;
     else if (s.kind === 'return') returnLengthMm += s.lengthMm;
   }
+
+  let momentSum = 0;
+  let maxMomentArmXMm = 0;
+  let upperHalfFinishCount = 0;
+  for (const r of partReports) {
+    momentSum += r.momentArmXMm;
+    if (r.momentArmXMm > maxMomentArmXMm) maxMomentArmXMm = r.momentArmXMm;
+    if (r.upperHalfFinish) upperHalfFinishCount++;
+  }
+  const avgMomentArmXMm = partReports.length > 0 ? momentSum / partReports.length : 0;
 
   const sharpEntryCount = partReports.filter(
     (r) => r.entryStatus === 'sharp' || r.entryStatus === 'pinned_sharp',
@@ -2426,6 +2732,7 @@ export function computeToolpath(
     bridgeLengthMm,
     leadInLengthMm,
     returnLengthMm,
+    remnantCutLengthMm,
     partReports,
     sharpEntryCount,
     detourCount,
@@ -2433,5 +2740,13 @@ export function computeToolpath(
     totalParts: ordered.length,
     holeCount,
     estimatedTimeSec: travelSec,
+    avgMomentArmXMm,
+    maxMomentArmXMm,
+    upperHalfFinishCount,
+    remnantSide: remnantMetrics.remnantSide,
+    remnantWidthMm: remnantMetrics.remnantWidthMm,
+    remnantHeightMm: remnantMetrics.remnantHeightMm,
+    usedStripWidthMm: remnantMetrics.usedStripWidthMm,
+    remnantMeetsMinWidth: remnantMetrics.meetsMinWidth,
   };
 }

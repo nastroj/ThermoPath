@@ -2,9 +2,11 @@ import { inflatePathsD, JoinType, EndType } from 'clipper2-ts';
 import type {
   BoundingBox,
   CornerInfo,
+  MachineSettings,
   PartContour,
   PartTransform,
   Point2D,
+  RemnantSide,
 } from '../types/cad';
 
 export const DEG_TO_RAD = Math.PI / 180;
@@ -172,6 +174,86 @@ export function getBoundingBox(pts: Point2D[]): BoundingBox {
     maxY,
     width: maxX - minX,
     height: maxY - minY,
+  };
+}
+
+export interface RemnantMetrics {
+  remnantSide: RemnantSide;
+  usedMinX: number;
+  usedMaxX: number;
+  usedMaxY: number;
+  usedStripWidthMm: number;
+  cutLineX: number;
+  remnantWidthMm: number;
+  remnantHeightMm: number;
+  meetsMinWidth: boolean;
+  hasParts: boolean;
+}
+
+/**
+ * Compute the largest contiguous full-height rectangular remnant on the configured sheet side.
+ */
+export function computeRemnantMetrics(
+  parts: PartContour[],
+  settings: Pick<MachineSettings, 'bedWidth' | 'bedHeight' | 'clearanceMm' | 'remnantSide' | 'minRemnantWidthMm' | 'kerfWidthMm'>,
+): RemnantMetrics {
+  const remnantSide: RemnantSide = settings.remnantSide === 'left' ? 'left' : 'right';
+  if (parts.length === 0) {
+    return {
+      remnantSide,
+      usedMinX: 0,
+      usedMaxX: 0,
+      usedMaxY: 0,
+      usedStripWidthMm: 0,
+      cutLineX: remnantSide === 'left' ? settings.bedWidth : 0,
+      remnantWidthMm: settings.bedWidth,
+      remnantHeightMm: settings.bedHeight,
+      meetsMinWidth: true,
+      hasParts: false,
+    };
+  }
+
+  let usedMinX = Infinity;
+  let usedMaxX = -Infinity;
+  let usedMaxY = -Infinity;
+  for (const part of parts) {
+    const bb = getBoundingBox(getWorldPoints(part));
+    if (bb.minX < usedMinX) usedMinX = bb.minX;
+    if (bb.maxX > usedMaxX) usedMaxX = bb.maxX;
+    if (bb.maxY > usedMaxY) usedMaxY = bb.maxY;
+  }
+
+  const kerfHalf = Math.max(0, settings.kerfWidthMm || 0) * 0.5;
+  const margin = Math.max(4, settings.clearanceMm) + kerfHalf;
+
+  let cutLineX: number;
+  let remnantWidthMm: number;
+  let usedStripWidthMm: number;
+
+  if (remnantSide === 'left') {
+    cutLineX = Math.max(0, Math.min(settings.bedWidth, Math.floor(usedMinX - margin)));
+    remnantWidthMm = Math.max(0, cutLineX);
+    usedStripWidthMm = Math.max(0, settings.bedWidth - cutLineX);
+  } else {
+    cutLineX = Math.max(0, Math.min(settings.bedWidth, Math.ceil(usedMaxX + margin)));
+    remnantWidthMm = Math.max(0, settings.bedWidth - cutLineX);
+    usedStripWidthMm = cutLineX;
+  }
+
+  const minReq = Math.max(0, settings.minRemnantWidthMm || 0);
+  const meetsMinWidth = minReq <= 0 || remnantWidthMm + 1e-6 >= minReq;
+
+  return {
+    remnantSide,
+    usedMinX: Number.isFinite(usedMinX) ? usedMinX : 0,
+    usedMaxX: Number.isFinite(usedMaxX) ? usedMaxX : 0,
+    usedMaxY: Number.isFinite(usedMaxY) ? usedMaxY : 0,
+    usedStripWidthMm,
+    cutLineX,
+    remnantWidthMm,
+    remnantHeightMm: settings.bedHeight,
+    meetsMinWidth,
+    hasParts: true,
   };
 }
 

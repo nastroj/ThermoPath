@@ -1,9 +1,10 @@
-import type {
-  BoundingBox,
-  MachineSettings,
-  PartContour,
-  PartTransform,
-  Point2D,
+import {
+  isTopStartEdge,
+  type BoundingBox,
+  type MachineSettings,
+  type PartContour,
+  type PartTransform,
+  type Point2D,
 } from '../types/cad';
 import {
   getBoundingBoxFlat,
@@ -17,6 +18,22 @@ import {
   transformPointsFlat,
 } from './geometry';
 import { BoundingBoxSpatialIndex } from './spatialIndex';
+
+function mirrorTransformX(t: PartTransform, bedWidth: number): PartTransform {
+  return {
+    ...t,
+    x: bedWidth - t.x,
+    rotationDeg: normalizeAngleDeg(-t.rotationDeg),
+    flipX: !t.flipX,
+  };
+}
+
+function mirrorPartsHorizontal(parts: PartContour[], bedWidth: number): PartContour[] {
+  return parts.map((p) => ({
+    ...p,
+    transform: mirrorTransformX(p.transform, bedWidth),
+  }));
+}
 
 /** Fast evenly-spaced sub-polygon proxy for high-speed collision checks on smooth curves */
 export function simplifyLoop(pts: Point2D[], maxVerts = 18): Point2D[] {
@@ -72,7 +89,11 @@ export interface PackingStrategyTaskResult {
   sig: string;
 }
 
-function isBetterPackingScore(candidate: PackingScore, best: PackingScore): boolean {
+function isBetterPackingScore(
+  candidate: PackingScore,
+  best: PackingScore,
+  preferTopStart = false,
+): boolean {
   if (candidate.unplacedCount !== best.unplacedCount) {
     return candidate.unplacedCount < best.unplacedCount;
   }
@@ -80,7 +101,17 @@ function isBetterPackingScore(candidate: PackingScore, best: PackingScore): bool
   if (candidate.smoothTopCount !== best.smoothTopCount) {
     return candidate.smoothTopCount < best.smoothTopCount;
   }
-  // Next objective: preserve the widest right-hand sheet remnant.
+  // Prefer layouts that hug the starting edge vertically (top edge for top starts, bottom edge for bottom starts) when strip width is close.
+  if (Math.abs(candidate.usedMaxX - best.usedMaxX) <= 16.0) {
+    if (preferTopStart) {
+      if (candidate.usedMaxY > best.usedMaxY + 2.0) return true;
+      if (candidate.usedMaxY < best.usedMaxY - 2.0) return false;
+    } else {
+      if (candidate.usedMaxY < best.usedMaxY - 2.0) return true;
+      if (candidate.usedMaxY > best.usedMaxY + 2.0) return false;
+    }
+  }
+  // Next objective: preserve the widest sheet remnant.
   if (candidate.usedMaxX < best.usedMaxX - 1.0) return true;
   if (candidate.usedMaxX > best.usedMaxX + 1.0) return false;
   // Secondary objective: tighter overall footprint area when strip width is essentially tied.
@@ -366,48 +397,52 @@ function buildNestingStrategies(
             : 2;
 
   const strategies: NestingStrategy[] = [
-    // Pass 1 is always the baseline (largest bounding-box area first, narrow angles, top-fill).
+    // Pass 1 is always the baseline (largest bounding-box area first, narrow angles, top-biased).
+    // Bottom-start layouts are rigidly shifted down to bottomMargin after packing so every
+    // interlocking clearance is preserved while hugging the bottom edge & return corridor.
     { order: 'bbox-area', angleMode: 'narrow', fillBias: 'top' },
   ];
 
   if (canRotateFreely) {
     strategies.push(
-      { order: 'concavity', angleMode: 'inverted180', fillBias: 'bottom' },
+      { order: 'concavity', angleMode: 'inverted180', fillBias: 'top' },
+      { order: 'concavity', angleMode: 'alternating', fillBias: 'top' },
       { order: 'concavity', angleMode: 'alternating', fillBias: 'bottom' },
       { order: 'bbox-area', angleMode: 'alternating', fillBias: 'top' },
-      { order: 'poly-area', angleMode: 'min-area', fillBias: 'bottom' },
-      { order: 'poly-area', angleMode: 'inverted180', fillBias: 'bottom' },
+      { order: 'poly-area', angleMode: 'min-area', fillBias: 'top' },
+      { order: 'poly-area', angleMode: 'inverted180', fillBias: 'top' },
       { order: 'max-dim', angleMode: 'narrow', fillBias: 'top' },
       { order: 'width', angleMode: 'inverted180', fillBias: 'top' },
-      { order: 'bbox-area', angleMode: 'diagonal', fillBias: 'bottom' },
-      { order: 'height', angleMode: 'narrow', fillBias: 'bottom' },
+      { order: 'bbox-area', angleMode: 'diagonal', fillBias: 'top' },
+      { order: 'height', angleMode: 'narrow', fillBias: 'top' },
       { order: 'width', angleMode: 'min-area', fillBias: 'top' },
       // Fallbacks that still produce distinct layouts when all parts are identical shapes
-      { order: 'bbox-area', angleMode: 'min-area', fillBias: 'bottom' },
+      { order: 'bbox-area', angleMode: 'min-area', fillBias: 'top' },
       { order: 'bbox-area', angleMode: 'narrow', fillBias: 'bottom' },
     );
   } else if (canRotate90) {
     strategies.push(
-      { order: 'concavity', angleMode: 'inverted180', fillBias: 'bottom' },
+      { order: 'concavity', angleMode: 'inverted180', fillBias: 'top' },
+      { order: 'concavity', angleMode: 'alternating', fillBias: 'top' },
       { order: 'concavity', angleMode: 'alternating', fillBias: 'bottom' },
       { order: 'bbox-area', angleMode: 'alternating', fillBias: 'top' },
-      { order: 'poly-area', angleMode: 'inverted180', fillBias: 'bottom' },
+      { order: 'poly-area', angleMode: 'inverted180', fillBias: 'top' },
       { order: 'max-dim', angleMode: 'narrow', fillBias: 'top' },
-      { order: 'poly-area', angleMode: 'rotated90', fillBias: 'bottom' },
+      { order: 'poly-area', angleMode: 'rotated90', fillBias: 'top' },
       { order: 'width', angleMode: 'inverted180', fillBias: 'top' },
-      { order: 'height', angleMode: 'narrow', fillBias: 'bottom' },
+      { order: 'height', angleMode: 'narrow', fillBias: 'top' },
       { order: 'width', angleMode: 'rotated90', fillBias: 'top' },
       // Distinct layouts when all parts are identical shapes
-      { order: 'bbox-area', angleMode: 'rotated90', fillBias: 'bottom' },
+      { order: 'bbox-area', angleMode: 'rotated90', fillBias: 'top' },
       { order: 'bbox-area', angleMode: 'narrow', fillBias: 'bottom' },
     );
   } else {
     strategies.push(
-      { order: 'concavity', angleMode: 'narrow', fillBias: 'bottom' },
-      { order: 'poly-area', angleMode: 'narrow', fillBias: 'bottom' },
+      { order: 'concavity', angleMode: 'narrow', fillBias: 'top' },
+      { order: 'poly-area', angleMode: 'narrow', fillBias: 'top' },
       { order: 'width', angleMode: 'narrow', fillBias: 'top' },
       { order: 'max-dim', angleMode: 'narrow', fillBias: 'top' },
-      { order: 'height', angleMode: 'narrow', fillBias: 'bottom' },
+      { order: 'height', angleMode: 'narrow', fillBias: 'top' },
       { order: 'bbox-area', angleMode: 'narrow', fillBias: 'bottom' },
     );
   }
@@ -473,6 +508,18 @@ function runPackingPass(
   const placedIndex = new BoundingBoxSpatialIndex<PlacedItem>(adaptiveCellSize);
   for (const item of placed) placedIndex.insert(item, item.bb);
 
+  const reserveReturnCorridor =
+    !isTopStartEdge(settings.startEdge) && settings.returnToStart;
+  const maxUnlockedHeight = orderedUnlocked.reduce(
+    (m, u) => Math.max(m, metricsById.get(u.id)?.localBb.height ?? 0),
+    0,
+  );
+  const desiredReturnBottomMargin = Math.max(margin, 8);
+  const bottomMargin =
+    reserveReturnCorridor && maxUnlockedHeight + desiredReturnBottomMargin + margin <= settings.bedHeight
+      ? desiredReturnBottomMargin
+      : margin;
+
   const isFreeExactOffset = (
     flatPts: Float64Array,
     flatLen: number,
@@ -482,7 +529,7 @@ function runPackingPass(
   ): boolean => {
     if (
       candidateBb.minX < margin - 0.6 ||
-      candidateBb.minY < margin - 0.6 ||
+      candidateBb.minY < bottomMargin - 0.6 ||
       candidateBb.maxX > settings.bedWidth - margin + 0.6 ||
       candidateBb.maxY > settings.bedHeight - margin + 0.6
     ) {
@@ -506,6 +553,7 @@ function runPackingPass(
   };
 
   const bedPad = margin - 0.5;
+  const bottomBedPad = bottomMargin - 0.5;
   const isFreeTranslatedFast = (
     zeroFastFlat: Float64Array,
     fastLen: number,
@@ -520,7 +568,7 @@ function runPackingPass(
     const maxY = zeroBb.maxY + cy;
     if (
       minX < bedPad ||
-      minY < bedPad ||
+      minY < bottomBedPad ||
       maxX > settings.bedWidth - bedPad ||
       maxY > settings.bedHeight - bedPad
     ) {
@@ -586,6 +634,68 @@ function runPackingPass(
     }
   };
 
+  // When Wire Start Point is along the top edge, slide each part snugly upward to stay close to the start point.
+  const compactTowardTopEdge = (part: PartContour, localFlat: Float64Array) => {
+    const flatLen = localFlat.length;
+    transformPointsFlat(localFlat, part.transform, workCompactFlat);
+    const curBb = getBoundingBoxFlat(workCompactFlat, flatLen);
+    let accShiftY = 0;
+    for (const step of [12, 4, 1]) {
+      let moved = true;
+      let guard = 0;
+      while (moved && guard < 20) {
+        moved = false;
+        guard++;
+        const nextMaxY = curBb.maxY + step;
+        if (nextMaxY > settings.bedHeight - margin + 0.6) break;
+        scratchBb.minX = curBb.minX;
+        scratchBb.maxX = curBb.maxX;
+        scratchBb.minY = curBb.minY + step;
+        scratchBb.maxY = nextMaxY;
+        scratchBb.width = curBb.width;
+        scratchBb.height = curBb.height;
+        if (isFreeExactOffset(workCompactFlat, flatLen, 0, accShiftY + step, scratchBb)) {
+          part.transform.y += step;
+          accShiftY += step;
+          curBb.minY = scratchBb.minY;
+          curBb.maxY = nextMaxY;
+          moved = true;
+        }
+      }
+    }
+  };
+
+  // When Wire Start Point is along the bottom edge, slide each part snugly downward while keeping the return corridor clear.
+  const compactTowardBottomEdge = (part: PartContour, localFlat: Float64Array) => {
+    const flatLen = localFlat.length;
+    transformPointsFlat(localFlat, part.transform, workCompactFlat);
+    const curBb = getBoundingBoxFlat(workCompactFlat, flatLen);
+    let accShiftY = 0;
+    for (const step of [12, 4, 1]) {
+      let moved = true;
+      let guard = 0;
+      while (moved && guard < 20) {
+        moved = false;
+        guard++;
+        const nextMinY = curBb.minY - step;
+        if (nextMinY < bottomMargin - 0.6) break;
+        scratchBb.minX = curBb.minX;
+        scratchBb.maxX = curBb.maxX;
+        scratchBb.minY = nextMinY;
+        scratchBb.maxY = curBb.maxY - step;
+        scratchBb.width = curBb.width;
+        scratchBb.height = curBb.height;
+        if (isFreeExactOffset(workCompactFlat, flatLen, 0, accShiftY - step, scratchBb)) {
+          part.transform.y -= step;
+          accShiftY -= step;
+          curBb.minY = nextMinY;
+          curBb.maxY = scratchBb.maxY;
+          moved = true;
+        }
+      }
+    }
+  };
+
   const candFeats = new Float64Array(16);
   const otherFeats = new Float64Array(16);
   const pickFlatFeatures = (
@@ -625,6 +735,10 @@ function runPackingPass(
     [-gap, 0],
     [0, gap],
     [0, -gap],
+    [gap, gap],
+    [gap, -gap],
+    [-gap, gap],
+    [-gap, -gap],
   ] as const;
 
   for (let uIdx = 0; uIdx < orderedUnlocked.length; uIdx++) {
@@ -646,7 +760,7 @@ function runPackingPass(
         p.transform.flipX = !p.transform.flipX;
         p.transform.rotationDeg = normalizeAngleDeg(p.transform.rotationDeg + 180);
       }
-    } else {
+    } else if (settings.remnantSide !== 'left') {
       if (p.transform.flipX && p.transform.flipY) {
         p.transform.rotationDeg = normalizeAngleDeg(p.transform.rotationDeg + 180);
       }
@@ -667,6 +781,7 @@ function runPackingPass(
     let bestRightmost = Infinity;
     let bestPrimaryY = partFillBias === 'top' ? -Infinity : Infinity;
     let bestTieBreak = Infinity;
+    let bestAngleIdx = Infinity;
 
     for (let flipIdx = 0; flipIdx < flipOptions.length; flipIdx++) {
       const flipX = flipOptions[flipIdx];
@@ -685,7 +800,7 @@ function runPackingPass(
         const zeroBb = getBoundingBoxFlat(workZeroFlat, zeroFlatLen);
         const minCenterX = margin - zeroBb.minX;
         const maxCenterX = settings.bedWidth - margin - zeroBb.maxX;
-        const minCenterY = margin - zeroBb.minY;
+        const minCenterY = bottomMargin - zeroBb.minY;
         const maxCenterY = settings.bedHeight - margin - zeroBb.maxY;
         if (minCenterX > maxCenterX || minCenterY > maxCenterY) return;
 
@@ -753,8 +868,17 @@ function runPackingPass(
           const bbMaxY = zeroBb.maxY + cy;
           const primaryY = partFillBias === 'top' ? bbMaxY : bbMinY;
           const tieBreak = bbMinY * 0.25 + bbMinX * 0.25 + flipMargin + rotPrefMargin;
-          const narrower = bbMaxX < bestRightmost - 1.0;
-          const sameWidth = Math.abs(bbMaxX - bestRightmost) <= 1.0;
+          const lockAlternating =
+            angleMode === 'alternating' && bestAngleIdx === 0 && angIdx > 0;
+          const breaksRowForSliver = Math.abs(primaryY - bestPrimaryY) >= 20;
+          const widthTolerance = lockAlternating
+            ? Math.max(5.0, gap)
+            : breaksRowForSliver
+              ? Math.max(2.0, gap * 0.5)
+              : 1.0;
+          const narrower = bbMaxX < bestRightmost - widthTolerance;
+          if (lockAlternating) return narrower;
+          const sameWidth = Math.abs(bbMaxX - bestRightmost) <= widthTolerance;
           const betterY =
             partFillBias === 'top'
               ? primaryY > bestPrimaryY + 0.1
@@ -776,6 +900,7 @@ function runPackingPass(
           bestPrimaryY = primaryY;
           bestTieBreak = tieBreak;
           bestAngle = ang;
+          bestAngleIdx = angIdx;
           bestFlipX = flipX;
           bestX = cx;
           bestY = cy;
@@ -820,7 +945,7 @@ function runPackingPass(
           const bbMaxY = zeroBb.maxY + cy;
           if (
             bbMinX < bedPad ||
-            bbMinY < bedPad ||
+            bbMinY < bottomBedPad ||
             bbMaxX > settings.bedWidth - bedPad ||
             bbMaxY > settings.bedHeight - bedPad
           ) {
@@ -894,7 +1019,7 @@ function runPackingPass(
               for (let ofi = 0; ofi < otherFeatLen; ofi += 2) {
                 const baseX = otherFeats[ofi] - cpx;
                 const baseY = otherFeats[ofi + 1] - cpy;
-                for (let s = 0; s < 4; s++) {
+                for (let s = 0; s < shiftOffsets.length; s++) {
                   const x = baseX + shiftOffsets[s][0];
                   const y = baseY + shiftOffsets[s][1];
                   if (x < minCenterX || x > maxCenterX || y < minCenterY || y > maxCenterY) continue;
@@ -968,6 +1093,11 @@ function runPackingPass(
       p.transform.y = bestY;
       // Fine exact slide-to-contact compaction so parts sit snugly at exact clearanceMm
       compactTowardOrigin(p, localFlat);
+      if (partFillBias === 'top') {
+        compactTowardTopEdge(p, localFlat);
+      } else {
+        compactTowardBottomEdge(p, localFlat);
+      }
     } else {
       // Does not fit: park it right of the bed so it is visible and blocks export.
       unplacedCount++;
@@ -999,6 +1129,21 @@ function runPackingPass(
     usedMaxY = Math.max(usedMaxY, finalBb.maxY);
   }
 
+  // Rigidly shift the entire unlocked layout down to bottomMargin for bottom-start sheets
+  // so parts sit as close as possible to the start corner while preserving every interlocking
+  // clearance and leaving the return-wire corridor clear.
+  if (!isTopStartEdge(settings.startEdge) && lockedItems.length === 0 && unplacedCount === 0 && placed.length > 0) {
+    const groupMinY = placed.reduce((m, item) => Math.min(m, item.bb.minY), Infinity);
+    const shiftDownY = groupMinY - bottomMargin;
+    if (shiftDownY > 0.1) {
+      for (const u of orderedUnlocked) {
+        const part = clonedById.get(u.id)!;
+        part.transform.y -= shiftDownY;
+      }
+      usedMaxY -= shiftDownY;
+    }
+  }
+
   const smoothTopCount = cloned.reduce((count, part) => {
     if (
       part.corners.some((c) => c.isSharp) &&
@@ -1027,7 +1172,11 @@ function preparePackingRunPlan(
   settings: MachineSettings,
   maxPassesOverride?: number,
 ) {
-  const gap = Math.max(1, settings.clearanceMm + Math.max(0, settings.kerfWidthMm || 0));
+  const loopPad =
+    settings.cornerLoopMode !== 'none'
+      ? Math.min(3.5, Math.max(0, settings.cornerLoopSizeMm || 0) * 0.65)
+      : 0;
+  const gap = Math.max(1, settings.clearanceMm + Math.max(0, settings.kerfWidthMm || 0) + loopPad);
   const margin = Math.max(4, Math.min(10, gap));
 
   const lockedItems: PlacedItem[] = [];
@@ -1131,14 +1280,16 @@ export function runPackingStrategiesByIndices(
   strategyIndices: number[],
   maxPassesOverride?: number,
 ): PackingStrategyTaskResult[] {
-  const plan = preparePackingRunPlan(parts, settings, maxPassesOverride);
+  const isLeftRemnant = settings.remnantSide === 'left';
+  const workingParts = isLeftRemnant ? mirrorPartsHorizontal(parts, settings.bedWidth) : parts;
+  const plan = preparePackingRunPlan(workingParts, settings, maxPassesOverride);
   if (plan.unlocked.length === 0) return [];
   const wanted = new Set(strategyIndices);
   const out: PackingStrategyTaskResult[] = [];
   for (const pass of plan.plannedPasses) {
     if (!wanted.has(pass.strategyIndex)) continue;
     const candidate = runPackingPass(
-      parts,
+      workingParts,
       plan.lockedItems,
       pass.orderedUnlocked,
       plan.metricsById,
@@ -1148,7 +1299,10 @@ export function runPackingStrategiesByIndices(
       plan.gap,
       plan.margin,
     );
-    const sig = candidate.parts
+    const nativeParts = isLeftRemnant
+      ? mirrorPartsHorizontal(candidate.parts, settings.bedWidth)
+      : candidate.parts;
+    const sig = nativeParts
       .map(
         (p) =>
           `${p.id}:${Math.round(p.transform.x / 5)}:${Math.round(p.transform.y / 5)}:${Math.round(p.transform.rotationDeg)}:${p.transform.flipX ? 1 : 0}`,
@@ -1156,7 +1310,7 @@ export function runPackingStrategiesByIndices(
       .join('|');
     out.push({
       strategyIndex: pass.strategyIndex,
-      parts: candidate.parts,
+      parts: nativeParts,
       score: candidate.score,
       sig,
     });
@@ -1168,6 +1322,7 @@ export function selectCandidateLayoutsFromPassResults(
   parts: PartContour[],
   passResults: Array<Pick<PackingStrategyTaskResult, 'strategyIndex' | 'parts' | 'score' | 'sig'>>,
   maxCandidates = 4,
+  preferTopStart = false,
 ): PartContour[][] {
   const ordered = [...passResults].sort((a, b) => a.strategyIndex - b.strategyIndex);
   const results: Array<{ parts: PartContour[]; score: PackingScore; sig: string }> = [];
@@ -1177,7 +1332,13 @@ export function selectCandidateLayoutsFromPassResults(
     }
   }
 
-  results.sort((a, b) => (isBetterPackingScore(a.score, b.score) ? -1 : isBetterPackingScore(b.score, a.score) ? 1 : 0));
+  results.sort((a, b) =>
+    isBetterPackingScore(a.score, b.score, preferTopStart)
+      ? -1
+      : isBetterPackingScore(b.score, a.score, preferTopStart)
+        ? 1
+        : 0,
+  );
 
   if (results.length === 0) {
     return [
@@ -1206,7 +1367,9 @@ export function packUnlockedCandidateLayouts(
   maxCandidates = 4,
   maxPassesOverride?: number,
 ): PartContour[][] {
-  const plan = preparePackingRunPlan(parts, settings, maxPassesOverride);
+  const isLeftRemnant = settings.remnantSide === 'left';
+  const workingParts = isLeftRemnant ? mirrorPartsHorizontal(parts, settings.bedWidth) : parts;
+  const plan = preparePackingRunPlan(workingParts, settings, maxPassesOverride);
   if (plan.unlocked.length === 0) {
     return [
       parts.map((p) => ({
@@ -1219,7 +1382,7 @@ export function packUnlockedCandidateLayouts(
   const passResults: PackingStrategyTaskResult[] = [];
   for (const pass of plan.plannedPasses) {
     const candidate = runPackingPass(
-      parts,
+      workingParts,
       plan.lockedItems,
       pass.orderedUnlocked,
       plan.metricsById,
@@ -1229,7 +1392,10 @@ export function packUnlockedCandidateLayouts(
       plan.gap,
       plan.margin,
     );
-    const sig = candidate.parts
+    const nativeParts = isLeftRemnant
+      ? mirrorPartsHorizontal(candidate.parts, settings.bedWidth)
+      : candidate.parts;
+    const sig = nativeParts
       .map(
         (p) =>
           `${p.id}:${Math.round(p.transform.x / 5)}:${Math.round(p.transform.y / 5)}:${Math.round(p.transform.rotationDeg)}:${p.transform.flipX ? 1 : 0}`,
@@ -1237,13 +1403,18 @@ export function packUnlockedCandidateLayouts(
       .join('|');
     passResults.push({
       strategyIndex: pass.strategyIndex,
-      parts: candidate.parts,
+      parts: nativeParts,
       score: candidate.score,
       sig,
     });
   }
 
-  return selectCandidateLayoutsFromPassResults(parts, passResults, maxCandidates);
+  return selectCandidateLayoutsFromPassResults(
+    parts,
+    passResults,
+    maxCandidates,
+    isTopStartEdge(settings.startEdge),
+  );
 }
 
 /**

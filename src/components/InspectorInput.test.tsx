@@ -38,11 +38,14 @@ const React = await import('react');
 const { act, useState } = React;
 const { createRoot } = await import('react-dom/client');
 const { NumericInput } = await import('./NumericInput');
-const { InspectorPanel } = await import('./InspectorPanel');
+const { OptionsModal } = await import('./OptionsModal');
+const { PathStatsModal } = await import('./PathStatsModal');
 const { PropertiesModal } = await import('./PropertiesModal');
+const { SimulationBar } = await import('./SimulationBar');
 const { DEFAULT_MACHINE_SETTINGS } = await import('../types/cad');
 const { computeToolpath, validateLayoutAndToolpath } = await import('../core/optimizer');
 const { detectCorners } = await import('../core/geometry');
+const { loadMachineSettings, saveMachineSettings } = await import('../core/storage');
 
 import type { Root } from 'react-dom/client';
 import type { MachineSettings, PartContour } from '../types/cad';
@@ -93,7 +96,7 @@ function makeSamplePart(): PartContour {
   };
 }
 
-describe('NumericInput and InspectorPanel input handling', () => {
+describe('NumericInput, OptionsModal, SimulationBar, and PathStatsModal handling', () => {
   beforeEach(() => {
     Object.defineProperty(domWindow, 'innerWidth', { configurable: true, writable: true, value: 390 });
     Object.defineProperty(domWindow, 'innerHeight', { configurable: true, writable: true, value: 844 });
@@ -223,20 +226,19 @@ describe('NumericInput and InspectorPanel input handling', () => {
     assert.equal(input.value, '-14.3');
   });
 
-  it('preserves input focus in mobile Options drawer across parent re-renders, unmemoized onClose, and window resize', () => {
-    function InspectorHarness() {
+  it('preserves input focus in OptionsModal across parent re-renders, unmemoized onClose, and window resize', () => {
+    function OptionsHarness() {
       const [settings, setSettings] = useState<MachineSettings>(DEFAULT_MACHINE_SETTINGS);
       const [parts] = useState<PartContour[]>(() => [makeSamplePart()]);
       const toolpath = computeToolpath(parts, settings);
       const validation = validateLayoutAndToolpath(parts, toolpath, settings);
 
       return (
-        <InspectorPanel
+        <OptionsModal
           parts={parts}
           settings={settings}
           toolpath={toolpath}
           validation={validation}
-          lastSummary={null}
           onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
           // Deliberately pass a fresh inline callback on every render to verify stability
           onClose={() => {}}
@@ -245,10 +247,10 @@ describe('NumericInput and InspectorPanel input handling', () => {
     }
 
     act(() => {
-      root.render(<InspectorHarness />);
+      root.render(<OptionsHarness />);
     });
 
-    const closeBtn = container.querySelector('button[aria-label="Close inspector"]') as HTMLButtonElement;
+    const closeBtn = container.querySelector('button[aria-label="Close options"]') as HTMLButtonElement;
     assert.ok(closeBtn);
     assert.equal(domWindow.document.activeElement as unknown, closeBtn);
 
@@ -261,7 +263,7 @@ describe('NumericInput and InspectorPanel input handling', () => {
       return input;
     };
 
-    // Part-specific controls must not live in the remade Options sidebar
+    // Part-specific controls must not live in the Options modal
     assert.equal(
       Array.from(container.querySelectorAll('label')).some((l) => l.textContent?.trim() === 'X (mm)'),
       false,
@@ -377,5 +379,243 @@ describe('NumericInput and InspectorPanel input handling', () => {
     act(() => setInputValue(qtyInput, '14'));
     assert.equal(qtyInput.value, '14');
     assert.equal(domWindow.document.activeElement as unknown, qtyInput);
+  });
+
+  it('shows nesting and cutting options without collapsible headings, removes sheet presets and project buttons, auto-syncs remnant side, and persists cutStrategy', () => {
+    let latestSettings: MachineSettings = { ...DEFAULT_MACHINE_SETTINGS };
+
+    function OptionsHarness() {
+      const [settings, setSettings] = useState<MachineSettings>(DEFAULT_MACHINE_SETTINGS);
+      const [parts] = useState<PartContour[]>(() => [makeSamplePart()]);
+      const toolpath = computeToolpath(parts, settings);
+      const validation = validateLayoutAndToolpath(parts, toolpath, settings);
+
+      return (
+        <OptionsModal
+          parts={parts}
+          settings={settings}
+          toolpath={toolpath}
+          validation={validation}
+          onUpdateSettings={(patch) => {
+            setSettings((prev) => {
+              const next = { ...prev, ...patch };
+              latestSettings = next;
+              saveMachineSettings(next);
+              return next;
+            });
+          }}
+          onClose={() => {}}
+        />
+      );
+    }
+
+    act(() => {
+      root.render(<OptionsHarness />);
+    });
+
+    assert.equal(container.querySelectorAll('details').length, 0, 'OptionsModal should not use collapsible details');
+    assert.equal(container.textContent?.includes('Advanced nesting'), false);
+    assert.equal(container.textContent?.includes('Advanced cutting'), false);
+    assert.ok(container.querySelector('input[aria-label="Min corner angle"]'));
+    assert.ok(container.textContent?.includes('Allow part mirroring'));
+    assert.ok(container.textContent?.includes('Corner loops'));
+    assert.ok(container.textContent?.includes('Return wire to start point'));
+
+    // Material presets stay, Save/Open project and sheet size presets are removed
+    assert.ok(container.textContent?.includes('Save preset'));
+    assert.equal(container.textContent?.includes('Save project'), false);
+    assert.equal(container.textContent?.includes('Open project'), false);
+    const allButtons = Array.from(container.querySelectorAll('button'));
+    assert.equal(allButtons.some((b) => b.textContent?.includes('1150×550')), false);
+    assert.equal(allButtons.some((b) => b.textContent?.includes('1250×600')), false);
+
+    const buttons = Array.from(container.querySelectorAll('button'));
+    const topRightBtn = buttons.find((b) =>
+      b.getAttribute('aria-label')?.includes('Top-Right') || b.textContent?.includes('Top-Right'),
+    );
+    assert.ok(topRightBtn, 'Expected Top-Right start corner button');
+    act(() => {
+      topRightBtn.click();
+    });
+    assert.equal(latestSettings.startEdge, 'top-right');
+    assert.equal(latestSettings.remnantSide, 'left');
+
+    const shortestPathBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Shortest path'),
+    );
+    assert.equal(shortestPathBtn, undefined, 'Shortest path button should be removed');
+
+    const reloaded = loadMachineSettings();
+    assert.equal(reloaded.startEdge, 'top-right');
+    assert.equal(reloaded.remnantSide, 'left');
+    assert.equal(reloaded.cutStrategy, 'single_corner');
+
+    // Header must NOT contain Defaults button
+    const headerEl = container.querySelector('#options-dialog-title')?.closest('.border-b');
+    assert.ok(headerEl);
+    assert.equal(headerEl.textContent?.includes('Defaults'), false);
+
+    // Defaults button is placed under Material Presets
+    const defaultsBtn = container.querySelector('button[aria-label="Reset options to defaults"]') as HTMLButtonElement;
+    assert.ok(defaultsBtn, 'Expected Defaults button under Material Presets');
+    assert.equal(defaultsBtn.disabled, false);
+
+    // Clicking Defaults opens confirmation dialog
+    act(() => {
+      defaultsBtn.click();
+    });
+    const confirmDialog = container.querySelector('#reset-defaults-dialog') as HTMLElement;
+    assert.ok(confirmDialog, 'Expected reset defaults confirmation dialog');
+    assert.ok(confirmDialog.textContent?.includes('Reset options to defaults?'));
+
+    // Cancel preserves customized settings
+    const cancelBtn = Array.from(confirmDialog.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Cancel') as HTMLButtonElement;
+    assert.ok(cancelBtn);
+    act(() => {
+      cancelBtn.click();
+    });
+    assert.equal(container.querySelector('#reset-defaults-dialog'), null);
+    assert.equal(latestSettings.startEdge, 'top-right');
+
+    // Confirm resets options back to defaults
+    act(() => {
+      defaultsBtn.click();
+    });
+    const confirmBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Reset to defaults') as HTMLButtonElement;
+    assert.ok(confirmBtn);
+    act(() => {
+      confirmBtn.click();
+    });
+    assert.equal(container.querySelector('#reset-defaults-dialog'), null);
+    assert.equal(latestSettings.startEdge, DEFAULT_MACHINE_SETTINGS.startEdge);
+    assert.equal(latestSettings.remnantSide, DEFAULT_MACHINE_SETTINGS.remnantSide);
+    assert.equal(defaultsBtn.disabled, true, 'Defaults button should be disabled when at default settings');
+  });
+
+  it('removes inline telemetry text from SimulationBar and opens combined PathStatsModal from footer', () => {
+    const validPart = makeSamplePart();
+    const outOfBoundsPart: PartContour = {
+      ...validPart,
+      id: 'part_oob',
+      transform: { ...validPart.transform, x: -50, y: 120 },
+    };
+
+    let setHarnessParts!: (next: PartContour[]) => void;
+
+    function FooterAndStatsHarness() {
+      const [settings] = useState<MachineSettings>(DEFAULT_MACHINE_SETTINGS);
+      const [parts, setParts] = useState<PartContour[]>([]);
+      const [open, setOpen] = useState(false);
+      const [rotatePortrait, setRotatePortrait] = useState(false);
+      setHarnessParts = setParts;
+      const toolpath = computeToolpath(parts, settings);
+      const validation = validateLayoutAndToolpath(parts, toolpath, settings);
+      return (
+        <div>
+          <SimulationBar
+            toolpath={toolpath}
+            isPlaying={false}
+            progressDistMm={0}
+            speedMultiplier={8}
+            canOptimize={parts.length > 0}
+            zoomScale={1}
+            hasValidationIssues={parts.length > 0 && !validation.isValid}
+            hasRemnantWarning={false}
+            statsOpen={open}
+            autoRotatePortrait={rotatePortrait}
+            onToggleRotatePortrait={() => setRotatePortrait((prev) => !prev)}
+            onOpenStats={() => setOpen(true)}
+            onZoomIn={() => {}}
+            onZoomOut={() => {}}
+            onFitBed={() => {}}
+            onTogglePlay={() => {}}
+            onRestart={() => {}}
+            onScrub={() => {}}
+            onChangeSpeed={() => {}}
+            onOptimize={() => {}}
+          />
+          {open && (
+            <PathStatsModal
+              parts={parts}
+              settings={settings}
+              toolpath={toolpath}
+              validation={validation}
+              lastSummary={null}
+              progressDistMm={0}
+              currentPoint={{ x: 12.5, y: 34.0 }}
+              currentKind="perimeter"
+              onClose={() => setOpen(false)}
+            />
+          )}
+        </div>
+      );
+    }
+
+    act(() => {
+      root.render(<FooterAndStatsHarness />);
+    });
+
+    // Footer must not show telemetry text like Cut, Br, sharp, mm progress, or X/Y coordinates
+    assert.equal(container.textContent?.includes('Cut '), false);
+    assert.equal(container.textContent?.includes('sharp'), false);
+    assert.equal(container.textContent?.includes('0 / 0 mm'), false);
+
+    const statsBtn = container.querySelector('button[aria-label^="Open path stats"]') as HTMLButtonElement;
+    assert.ok(statsBtn, 'Expected Path Stats button in footer');
+
+    // 0° / 90° button is in footer directly in front of zoom controls
+    const rotateBtn = container.querySelector(
+      'button[aria-label*="Bed view is rotated 90°"], button[aria-label*="Bed view is upright (0°)"]',
+    ) as HTMLButtonElement;
+    assert.ok(rotateBtn, 'Expected 0° / 90° orientation toggle button in footer');
+    const zoomGroup = container.querySelector('[role="group"][aria-label="Canvas zoom controls"]');
+    assert.ok(zoomGroup);
+    assert.equal(
+      rotateBtn.nextElementSibling,
+      zoomGroup,
+      'Expected 0° / 90° button in front of zoom controls',
+    );
+    assert.equal(rotateBtn.textContent?.trim(), '0°');
+    act(() => {
+      rotateBtn.click();
+    });
+    assert.equal(rotateBtn.textContent?.trim(), '90°');
+
+    // Empty bed state inside modal
+    act(() => {
+      statsBtn.click();
+    });
+    const emptyDialog = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    assert.ok(emptyDialog);
+    assert.ok(emptyDialog.textContent?.includes('Empty bed'));
+    act(() => {
+      domWindow.dispatchEvent(new domWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    assert.equal(container.querySelector('[role="dialog"]'), null);
+
+    // Populated valid layout
+    act(() => {
+      setHarnessParts([validPart]);
+    });
+    assert.equal(container.textContent?.includes('Cut '), false);
+    assert.equal(container.textContent?.includes('sharp'), false);
+    act(() => {
+      statsBtn.click();
+    });
+    const validDialog = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    assert.ok(validDialog);
+    assert.ok(validDialog.textContent?.includes('Valid path'));
+    assert.ok(validDialog.textContent?.includes('Total length'));
+    assert.ok(validDialog.textContent?.includes('Used strip'));
+    assert.ok(validDialog.textContent?.includes('Moment ΔX'));
+    assert.ok(validDialog.textContent?.includes('Sharp entries'));
+    assert.ok(validDialog.textContent?.includes('X 12.5 · Y 34.0 mm'));
+    assert.ok(validDialog.textContent?.includes('Contour cut'));
+
+    // Validation failure appears inside the same modal
+    act(() => {
+      setHarnessParts([outOfBoundsPart]);
+    });
+    assert.ok(container.querySelector('[role="alert"]')?.textContent?.includes('outside bed bounds'));
   });
 });
