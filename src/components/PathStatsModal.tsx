@@ -1,8 +1,8 @@
 import { useEffect, useRef } from 'react';
 import {
-  Activity,
   AlertTriangle,
   CheckCircle2,
+  Info,
   X,
 } from 'lucide-react';
 import type {
@@ -141,7 +141,7 @@ export function PathStatsModal({
       ref={dialogRef}
       role="dialog"
       aria-modal="true"
-      aria-labelledby="path-stats-dialog-title"
+      aria-labelledby="info-dialog-title"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -163,7 +163,7 @@ export function PathStatsModal({
               {hasParts && !validation.isValid ? (
                 <AlertTriangle className="w-4 h-4 text-red-700" aria-hidden="true" />
               ) : (
-                <Activity
+                <Info
                   className={`w-4 h-4 ${remnantWarning ? 'text-amber-700' : 'text-blue-700'}`}
                   aria-hidden="true"
                 />
@@ -171,10 +171,10 @@ export function PathStatsModal({
             </div>
             <div className="min-w-0">
               <h2
-                id="path-stats-dialog-title"
+                id="info-dialog-title"
                 className="text-sm font-semibold text-slate-900 leading-tight"
               >
-                Path Stats &amp; Status
+                Info &amp; Status
               </h2>
               <p className="text-[11px] text-slate-500 tabular-nums mt-0.5 truncate">
                 {hasParts ? (
@@ -206,7 +206,7 @@ export function PathStatsModal({
             ref={closeBtnRef}
             type="button"
             onClick={onClose}
-            aria-label="Close path stats"
+            aria-label="Close info"
             className="min-h-[36px] min-w-[36px] sm:min-h-[32px] sm:min-w-[32px] inline-flex items-center justify-center -mr-1 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <X className="w-4 h-4" />
@@ -333,6 +333,12 @@ export function PathStatsModal({
               <section className="p-4 sm:p-5 space-y-3">
                 <h3 className="text-xs font-semibold text-slate-900">Sheet &amp; Remnant</h3>
                 <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-[11px] tabular-nums">
+                  <div>
+                    <dt className="text-slate-500">Bed size</dt>
+                    <dd className="font-mono font-medium text-slate-900">
+                      {settings.bedWidth} × {settings.bedHeight} mm
+                    </dd>
+                  </div>
                   <div>
                     <dt className="text-slate-500">Used strip</dt>
                     <dd className="font-mono font-medium text-slate-900">

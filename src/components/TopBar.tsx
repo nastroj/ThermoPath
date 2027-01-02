@@ -521,7 +521,7 @@ export function TopBar({
         </div>
 
         {/* Right-aligned Help ? button in Row 1 */}
-        <div ref={shortcutsPopoverRef} className="relative shrink-0 ml-auto z-10 pl-1.5 bg-slate-50/90">
+        <div ref={shortcutsPopoverRef} className="relative shrink-0 ml-auto z-30 pl-1.5 bg-slate-50/90">
           <button
             type="button"
             onClick={() => {

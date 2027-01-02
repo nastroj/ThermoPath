@@ -318,7 +318,7 @@ export function DraftingCanvas({
   >({ kind: 'none' });
 
   const fitBedToView = useCallback(() => {
-    const isNarrow = size.width < 640;
+    const isCompact = size.width < 768;
     const rotated = Boolean(autoRotatePortrait);
     const virtualWidth = rotated ? size.height : size.width;
     const virtualHeight = rotated ? size.width : size.height;
@@ -341,9 +341,9 @@ export function DraftingCanvas({
       return;
     }
 
-    const padX = isNarrow ? 16 : 36;
-    const padTop = isNarrow ? 20 : 24;
-    const padBottom = isNarrow ? 20 : 24;
+    const padX = isCompact ? 16 : 36;
+    const padTop = isCompact ? 8 : 24;
+    const padBottom = isCompact ? 8 : 24;
     const availW = Math.max(80, virtualWidth - RULER_SIZE - padX);
     const availH = Math.max(80, virtualHeight - RULER_SIZE - padTop - padBottom);
     const scale = Math.min(availW / settings.bedWidth, availH / settings.bedHeight);
@@ -631,27 +631,6 @@ export function DraftingCanvas({
         ctx.restore();
       }
     }
-
-    // Subtle bed dimension tag near sheet edge
-    ctx.save();
-    ctx.font = '500 10px "IBM Plex Mono", monospace';
-    ctx.fillStyle = '#94a3b8';
-    if (rotatePortraitView) {
-      ctx.translate(bedX + bedW + 6, bedY + bedH);
-      ctx.rotate(-Math.PI / 2);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
-      ctx.fillText(`Bed ${settings.bedWidth} × ${settings.bedHeight} mm`, 0, 0);
-    } else {
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'top';
-      ctx.fillText(
-        `Bed ${settings.bedWidth} × ${settings.bedHeight} mm`,
-        bedX + bedW - 4,
-        bedY + bedH + 6,
-      );
-    }
-    ctx.restore();
 
     const { outOfBounds: oobSet, overlap: overlapSet, crossings: crossingSegSet, reports: reportByPart } = drawingIndexes;
 

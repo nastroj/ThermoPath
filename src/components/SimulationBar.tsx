@@ -1,7 +1,7 @@
 import type { RefObject } from 'react';
 import {
-  Activity,
   AlertTriangle,
+  Info,
   Maximize2,
   Pause,
   Play,
@@ -75,10 +75,10 @@ export function SimulationBar({
       aria-pressed={statsOpen}
       aria-label={
         hasValidationIssues
-          ? 'Open path stats and status (validation issues found)'
-          : 'Open path stats and status'
+          ? 'Open info and status (validation issues found)'
+          : 'Open info and status'
       }
-      title="View path lengths, remnant, validation, and simulation stats"
+      title="View path information, remnant, validation, and simulation stats"
       className={`inline-flex items-center justify-center gap-1.5 h-9 sm:h-8 px-2 sm:px-2.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
         statsOpen
           ? 'border-blue-600 bg-blue-50 text-blue-800'
@@ -95,15 +95,15 @@ export function SimulationBar({
           aria-hidden="true"
         />
       ) : (
-        <Activity className="w-3.5 h-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+        <Info className="w-3.5 h-3.5 shrink-0 text-slate-500" aria-hidden="true" />
       )}
-      <span>Path Stats</span>
+      <span>Info</span>
     </button>
   );
 
   return (
     <div className="shrink-0 flex flex-col md:flex-row md:items-center md:justify-between gap-1.5 sm:gap-2 px-2 sm:px-4 pt-1.5 sm:pt-2 pb-[calc(0.375rem+env(safe-area-inset-bottom))] sm:pb-2 bg-white border-t border-slate-200 select-none">
-      {/* Transport + Speed + Progress Slider (+ Path Stats on mobile row 1) */}
+      {/* Transport + Speed + Progress Slider (+ Info on mobile row 1) */}
       <div className="flex items-center gap-1 sm:gap-2 min-w-0 flex-1 justify-between md:justify-start">
         <div className="flex items-center gap-1 shrink-0">
           <button
@@ -177,19 +177,19 @@ export function SimulationBar({
           className="cad-slider flex-1 min-w-[50px] md:max-w-[360px] disabled:opacity-40"
         />
 
-        {/* On mobile (< md), Path Stats button is placed on the right of Row 1, directly above Optimize */}
+        {/* On mobile (< md), Info button is placed on the right of Row 1, directly above Optimize */}
         <div className="md:hidden shrink-0">
           {pathStatsButton}
         </div>
       </div>
 
-      {/* Footer Actions: 0°/90° + Zoom Controls + Optimize Path (and Path Stats on md+) */}
+      {/* Footer Actions: 0°/90° + Zoom Controls + Optimize Path (and Info on md+) */}
       <div className="flex items-center justify-between md:justify-end gap-1.5 sm:gap-2 shrink-0">
         <div className="hidden md:block shrink-0">
           {pathStatsButton}
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="ml-auto md:ml-0 flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Bed orientation rotation toggle (0° / 90°) */}
           <button
             type="button"

@@ -560,8 +560,8 @@ describe('NumericInput, OptionsModal, SimulationBar, and PathStatsModal handling
     assert.equal(container.textContent?.includes('sharp'), false);
     assert.equal(container.textContent?.includes('0 / 0 mm'), false);
 
-    const statsBtn = container.querySelector('button[aria-label^="Open path stats"]') as HTMLButtonElement;
-    assert.ok(statsBtn, 'Expected Path Stats button in footer');
+    const statsBtn = container.querySelector('button[aria-label^="Open info"]') as HTMLButtonElement;
+    assert.ok(statsBtn, 'Expected Info button in footer');
 
     // 0° / 90° button is in footer directly in front of zoom controls
     const rotateBtn = container.querySelector(

@@ -866,20 +866,21 @@ describe('App simulation reset on loading samples and files', () => {
     });
     assert.equal(container.querySelector('[role="dialog"]'), null);
 
-    // Floating Path Status chip on canvas must be gone, and footer Path Stats button opens combined modal
+    // Floating Path Status chip on canvas must be gone, and footer Info button opens combined modal
     assert.equal(container.querySelector('button[aria-label="Expand path status"]'), null);
     assert.equal(container.querySelector('button[aria-label="Collapse path status"]'), null);
-    const statsBtn = container.querySelector('button[aria-label^="Open path stats"]') as HTMLButtonElement;
-    assert.ok(statsBtn, 'Expected Path Stats button in footer');
+    const statsBtn = container.querySelector('button[aria-label^="Open info"]') as HTMLButtonElement;
+    assert.ok(statsBtn, 'Expected Info button in footer');
     act(() => {
       statsBtn.click();
     });
-    const statsModal = await waitForDialog('Expected Path Stats & Status modal to open');
-    assert.ok(statsModal.textContent?.includes('Path Stats & Status'));
+    const statsModal = await waitForDialog('Expected Info & Status modal to open');
+    assert.ok(statsModal.textContent?.includes('Info & Status'));
     assert.ok(statsModal.textContent?.includes('Total length'));
+    assert.ok(statsModal.textContent?.includes('Bed size'));
     assert.ok(statsModal.textContent?.includes('Remnant'));
     act(() => {
-      (statsModal.querySelector('button[aria-label="Close path stats"]') as HTMLButtonElement).click();
+      (statsModal.querySelector('button[aria-label="Close info"]') as HTMLButtonElement).click();
     });
     assert.equal(container.querySelector('[role="dialog"]'), null);
 
