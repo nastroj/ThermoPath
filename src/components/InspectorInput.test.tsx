@@ -618,4 +618,101 @@ describe('NumericInput, OptionsModal, SimulationBar, and PathStatsModal handling
     });
     assert.ok(container.querySelector('[role="alert"]')?.textContent?.includes('outside bed bounds'));
   });
+
+  it('configures snap-to-grid interval, presets, and alignment target inside OptionsModal and resets via Defaults', () => {
+    let latestSettings: MachineSettings = { ...DEFAULT_MACHINE_SETTINGS };
+
+    function GridOptionsHarness() {
+      const [settings, setSettings] = useState<MachineSettings>(DEFAULT_MACHINE_SETTINGS);
+      const [parts] = useState<PartContour[]>(() => [makeSamplePart()]);
+      const toolpath = computeToolpath(parts, settings);
+      const validation = validateLayoutAndToolpath(parts, toolpath, settings);
+
+      return (
+        <OptionsModal
+          parts={parts}
+          settings={settings}
+          toolpath={toolpath}
+          validation={validation}
+          onUpdateSettings={(patch) => {
+            setSettings((prev) => {
+              const next = { ...prev, ...patch };
+              latestSettings = next;
+              saveMachineSettings(next);
+              return next;
+            });
+          }}
+          onClose={() => {}}
+        />
+      );
+    }
+
+    act(() => {
+      root.render(<GridOptionsHarness />);
+    });
+
+    const defaultsBtn = container.querySelector('button[aria-label="Reset options to defaults"]') as HTMLButtonElement;
+    assert.equal(defaultsBtn.disabled, true);
+
+    const snapCheckbox = Array.from(container.querySelectorAll('label'))
+      .find((l) => l.textContent?.trim() === 'Snap to grid')
+      ?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    assert.ok(snapCheckbox);
+    assert.equal(snapCheckbox.checked, false);
+
+    act(() => {
+      snapCheckbox.click();
+    });
+    assert.equal(latestSettings.snapEnabled, true);
+    assert.equal(defaultsBtn.disabled, false);
+
+    const presetGroup = container.querySelector('[role="group"][aria-label="Grid interval presets"]') as HTMLElement;
+    const preset25Btn = Array.from(presetGroup.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '25',
+    ) as HTMLButtonElement;
+    assert.ok(preset25Btn);
+    act(() => {
+      preset25Btn.click();
+    });
+    assert.equal(latestSettings.gridSnapMm, 25);
+
+    const gridIntervalInput = Array.from(container.querySelectorAll('label'))
+      .find((l) => l.textContent?.includes('Grid interval (mm)'))
+      ?.querySelector('input') as HTMLInputElement;
+    assert.equal(gridIntervalInput.value, '25');
+
+    focusInput(gridIntervalInput);
+    act(() => setInputValue(gridIntervalInput, '12.5'));
+    assert.equal(latestSettings.gridSnapMm, 12.5);
+
+    const targetGroup = container.querySelector('[role="group"][aria-label="Grid snap target"]') as HTMLElement;
+    const edgesBtn = Array.from(targetGroup.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Edges',
+    ) as HTMLButtonElement;
+    act(() => {
+      edgesBtn.click();
+    });
+    assert.equal(latestSettings.gridSnapAlign, 'edges');
+
+    const reloaded = loadMachineSettings();
+    assert.equal(reloaded.snapEnabled, true);
+    assert.equal(reloaded.gridSnapMm, 12.5);
+    assert.equal(reloaded.gridSnapAlign, 'edges');
+
+    // Reset via Defaults restores grid settings too
+    act(() => {
+      defaultsBtn.click();
+    });
+    const confirmDialog = container.querySelector('#reset-defaults-dialog') as HTMLElement;
+    const confirmBtn = Array.from(confirmDialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Reset to defaults',
+    ) as HTMLButtonElement;
+    act(() => {
+      confirmBtn.click();
+    });
+    assert.equal(latestSettings.snapEnabled, false);
+    assert.equal(latestSettings.gridSnapMm, 5);
+    assert.equal(latestSettings.gridSnapAlign, 'center');
+    assert.equal(defaultsBtn.disabled, true);
+  });
 });

@@ -83,6 +83,7 @@ export interface CustomTravelRouteEdit {
 
 export type RemnantSide = 'left' | 'right';
 export type CutDirection = 'cw' | 'ccw';
+export type GridSnapAlignMode = 'center' | 'edges' | 'both';
 
 export interface MachineSettings {
   bedWidth: number;
@@ -101,6 +102,7 @@ export interface MachineSettings {
   feedRateMmPerSec: number;
   gridSnapMm: number;
   snapEnabled: boolean;
+  gridSnapAlign: GridSnapAlignMode;
   includeBedBoundsInExport: boolean;
   includeRefPartsInExport: boolean;
   kerfWidthMm: number;
@@ -317,6 +319,7 @@ export const DEFAULT_MACHINE_SETTINGS: MachineSettings = {
   feedRateMmPerSec: DEFAULT_FEED_RATE_CM_PER_MIN / 6,
   gridSnapMm: 5,
   snapEnabled: false,
+  gridSnapAlign: 'center',
   includeBedBoundsInExport: false,
   includeRefPartsInExport: false,
   kerfWidthMm: 0,

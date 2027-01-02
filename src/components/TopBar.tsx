@@ -30,12 +30,21 @@ import {
   X,
 } from 'lucide-react';
 import { getCommonGroupInfo } from '../core/assembly';
+import {
+  GRID_INTERVAL_PRESETS,
+  MAX_GRID_SNAP_MM,
+  MIN_GRID_SNAP_MM,
+  formatGridStepLabel,
+} from '../core/gridSnap';
+import { NumericInput } from './NumericInput';
 import type {
   AppView,
   CanvasTool,
   ComputedToolpath,
   CustomTravelRouteEdit,
+  GridSnapAlignMode,
   LayerVisibility,
+  MachineSettings,
   PartContour,
 } from '../types/cad';
 
@@ -45,9 +54,13 @@ interface TopBarProps {
   activeTool: CanvasTool;
   snapEnabled: boolean;
   gridSnapMm: number;
+  gridSnapAlign?: GridSnapAlignMode;
   layers: LayerVisibility;
   onChangeTool: (tool: CanvasTool) => void;
   onToggleSnap: () => void;
+  onUpdateGridSnap?: (
+    patch: Partial<Pick<MachineSettings, 'snapEnabled' | 'gridSnapMm' | 'gridSnapAlign'>>,
+  ) => void;
   onToggleLayer: (key: keyof LayerVisibility) => void;
   parts: PartContour[];
   selectedPartIds: string[];
@@ -97,6 +110,7 @@ const SHORTCUTS: { keys: string; desc: string }[] = [
   { keys: 'V', desc: 'Select & move tool' },
   { keys: 'C', desc: 'Pick entry corner tool' },
   { keys: 'H / Space', desc: 'Pan canvas' },
+  { keys: 'G', desc: 'Toggle snap to grid' },
   { keys: 'F', desc: 'Fit bed to viewport' },
   { keys: 'Ctrl / ⌘ + Click', desc: 'Toggle part in selection' },
   { keys: 'Shift + Drag', desc: 'Marquee box select' },
@@ -121,9 +135,11 @@ export function TopBar({
   activeTool,
   snapEnabled,
   gridSnapMm,
+  gridSnapAlign = 'center',
   layers,
   onChangeTool,
   onToggleSnap,
+  onUpdateGridSnap,
   onToggleLayer,
   parts,
   selectedPartIds,
@@ -160,18 +176,26 @@ export function TopBar({
 }: TopBarProps) {
   const [sequenceOpen, setSequenceOpen] = useState(false);
   const [selectionOpen, setSelectionOpen] = useState(false);
+  const [snapOpen, setSnapOpen] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [confirmingNewFile, setConfirmingNewFile] = useState(false);
   const [popoverTopPx, setPopoverTopPx] = useState(96);
-  const [popoverLeft, setPopoverLeft] = useState<{ sequence: number; selection: number; layers: number }>({
+  const [popoverLeft, setPopoverLeft] = useState<{
+    sequence: number;
+    selection: number;
+    snap: number;
+    layers: number;
+  }>({
     sequence: 8,
     selection: 8,
+    snap: 8,
     layers: 8,
   });
   const headerRef = useRef<HTMLElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const selectionPopoverRef = useRef<HTMLDivElement>(null);
+  const snapPopoverRef = useRef<HTMLDivElement>(null);
   const layersPopoverRef = useRef<HTMLDivElement>(null);
   const shortcutsPopoverRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -193,6 +217,11 @@ export function TopBar({
       const maxLeft = Math.max(8, window.innerWidth - 300);
       setPopoverLeft((p) => ({ ...p, selection: Math.min(Math.max(8, rect.left), maxLeft) }));
     }
+    if (snapPopoverRef.current) {
+      const rect = snapPopoverRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 280);
+      setPopoverLeft((p) => ({ ...p, snap: Math.min(Math.max(8, rect.left), maxLeft) }));
+    }
     if (layersPopoverRef.current) {
       const rect = layersPopoverRef.current.getBoundingClientRect();
       const maxLeft = Math.max(8, window.innerWidth - 224);
@@ -208,6 +237,7 @@ export function TopBar({
       setPopoverLeft((p) => ({ ...p, sequence: Math.min(Math.max(8, rect.left), maxLeft) }));
     }
     setSelectionOpen(false);
+    setSnapOpen(false);
     setLayersOpen(false);
     setShortcutsOpen(false);
     setSequenceOpen(next);
@@ -221,6 +251,7 @@ export function TopBar({
       setPopoverLeft((p) => ({ ...p, selection: Math.min(Math.max(8, rect.left), maxLeft) }));
     }
     setSequenceOpen(false);
+    setSnapOpen(false);
     setLayersOpen(false);
     setShortcutsOpen(false);
     setSelectionOpen(nextOpen);
@@ -232,6 +263,20 @@ export function TopBar({
     }
   };
 
+  const handleToggleSnapMenu = () => {
+    const nextOpen = !snapOpen;
+    if (nextOpen && snapPopoverRef.current) {
+      const rect = snapPopoverRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 280);
+      setPopoverLeft((p) => ({ ...p, snap: Math.min(Math.max(8, rect.left), maxLeft) }));
+    }
+    setSequenceOpen(false);
+    setSelectionOpen(false);
+    setLayersOpen(false);
+    setShortcutsOpen(false);
+    setSnapOpen(nextOpen);
+  };
+
   const handleToggleLayers = () => {
     const nextOpen = !layersOpen;
     if (nextOpen && layersPopoverRef.current) {
@@ -241,12 +286,13 @@ export function TopBar({
     }
     setSequenceOpen(false);
     setSelectionOpen(false);
+    setSnapOpen(false);
     setShortcutsOpen(false);
     setLayersOpen(nextOpen);
   };
 
   useEffect(() => {
-    if (!sequenceOpen && !selectionOpen && !layersOpen) return;
+    if (!sequenceOpen && !selectionOpen && !snapOpen && !layersOpen) return;
     const scrollEl = row2ScrollRef.current;
     if (!scrollEl) return;
     scrollEl.addEventListener('scroll', updatePopoverPositions, { passive: true });
@@ -255,7 +301,7 @@ export function TopBar({
       scrollEl.removeEventListener('scroll', updatePopoverPositions);
       window.removeEventListener('resize', updatePopoverPositions);
     };
-  }, [sequenceOpen, selectionOpen, layersOpen]);
+  }, [sequenceOpen, selectionOpen, snapOpen, layersOpen]);
 
   useLayoutEffect(() => {
     const el = headerRef.current;
@@ -274,7 +320,7 @@ export function TopBar({
   }, [activeView]);
 
   useEffect(() => {
-    if (!sequenceOpen && !selectionOpen && !layersOpen && !shortcutsOpen) return;
+    if (!sequenceOpen && !selectionOpen && !snapOpen && !layersOpen && !shortcutsOpen) return;
     const handlePointerDown = (e: MouseEvent | PointerEvent) => {
       const target = e.target as Node;
       if (sequenceOpen && popoverRef.current && !popoverRef.current.contains(target)) {
@@ -282,6 +328,9 @@ export function TopBar({
       }
       if (selectionOpen && selectionPopoverRef.current && !selectionPopoverRef.current.contains(target)) {
         setSelectionOpen(false);
+      }
+      if (snapOpen && snapPopoverRef.current && !snapPopoverRef.current.contains(target)) {
+        setSnapOpen(false);
       }
       if (layersOpen && layersPopoverRef.current && !layersPopoverRef.current.contains(target)) {
         setLayersOpen(false);
@@ -298,6 +347,7 @@ export function TopBar({
       if (e.key === 'Escape') {
         setSequenceOpen(false);
         setSelectionOpen(false);
+        setSnapOpen(false);
         setLayersOpen(false);
         setShortcutsOpen(false);
       }
@@ -310,7 +360,7 @@ export function TopBar({
       document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [sequenceOpen, selectionOpen, layersOpen, shortcutsOpen]);
+  }, [sequenceOpen, selectionOpen, snapOpen, layersOpen, shortcutsOpen]);
 
   useEffect(() => {
     if (!confirmingNewFile) return;
@@ -368,6 +418,7 @@ export function TopBar({
   const closeMenus = () => {
     setSequenceOpen(false);
     setSelectionOpen(false);
+    setSnapOpen(false);
     setLayersOpen(false);
     setShortcutsOpen(false);
   };
@@ -527,6 +578,7 @@ export function TopBar({
             onClick={() => {
               setSequenceOpen(false);
               setSelectionOpen(false);
+              setSnapOpen(false);
               setLayersOpen(false);
               setShortcutsOpen((o) => !o);
             }}
@@ -1058,22 +1110,173 @@ export function TopBar({
 
               <span className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5 shrink-0" aria-hidden="true" />
 
-              <button
-                type="button"
-                onClick={() => {
-                  closeMenus();
-                  onToggleSnap();
-                }}
-                title={`Toggle ${gridSnapMm} mm grid snap`}
-                aria-label="Toggle grid snap"
-                aria-pressed={snapEnabled}
-                className={`${ROW_BTN_BASE} w-9 xl:w-auto xl:px-2.5 ${
-                  snapEnabled ? BTN_ACTIVE : BTN_IDLE
-                }`}
-              >
-                <Magnet className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden xl:inline">Snap</span>
-              </button>
+              <div ref={snapPopoverRef} className="relative shrink-0 inline-flex items-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeMenus();
+                    onToggleSnap();
+                  }}
+                  title={`Toggle ${formatGridStepLabel(gridSnapMm)} mm grid snap (G)`}
+                  aria-label="Toggle grid snap"
+                  aria-pressed={snapEnabled}
+                  className={`${ROW_BTN_BASE} w-9 xl:w-auto xl:px-2.5 rounded-r-none ${
+                    snapEnabled ? BTN_ACTIVE : BTN_IDLE
+                  }`}
+                >
+                  <Magnet className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden xl:inline">Snap</span>
+                  <span className="hidden xl:inline font-mono tabular-nums text-[11px] opacity-80">
+                    {formatGridStepLabel(gridSnapMm)}mm
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleSnapMenu}
+                  aria-expanded={snapOpen}
+                  aria-label="Grid snap interval"
+                  title={`Configure grid interval (${formatGridStepLabel(gridSnapMm)} mm)`}
+                  className={`inline-flex items-center justify-center h-9 lg:h-8 w-5 -ml-px border rounded-r-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                    snapOpen || snapEnabled ? BTN_ACTIVE : BTN_IDLE
+                  }`}
+                >
+                  <ChevronDown
+                    className={`w-3 h-3 transition-transform ${snapOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
+
+                {snapOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Grid snap settings"
+                    style={{
+                      top: popoverTopPx,
+                      left: typeof window !== 'undefined' && window.innerWidth < 640 ? 8 : popoverLeft.snap,
+                      right: typeof window !== 'undefined' && window.innerWidth < 640 ? 8 : undefined,
+                    }}
+                    className="fixed sm:w-68 max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col"
+                  >
+                    <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-200">
+                      <span className="text-xs font-semibold text-slate-900">Grid &amp; Snap</span>
+                      <button
+                        type="button"
+                        onClick={() => setSnapOpen(false)}
+                        aria-label="Close grid snap settings"
+                        className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1 -mr-1 text-slate-500 hover:text-slate-900 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="p-3 space-y-3">
+                      <label className="flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer">
+                        <span className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={snapEnabled}
+                            onChange={onToggleSnap}
+                            className="accent-blue-700 rounded"
+                          />
+                          <span>Snap parts &amp; routes to grid</span>
+                        </span>
+                        <kbd className="font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-600">
+                          G
+                        </kbd>
+                      </label>
+
+                      <div className="space-y-1.5 border-t border-slate-100 pt-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-slate-600">
+                            Grid interval (mm)
+                          </span>
+                          <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                            {formatGridStepLabel(gridSnapMm)} mm
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-6 gap-1">
+                          {GRID_INTERVAL_PRESETS.map((preset) => {
+                            const active = Math.abs(gridSnapMm - preset) < 0.01;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => onUpdateGridSnap?.({ gridSnapMm: preset })}
+                                className={`h-7 text-[11px] font-mono tabular-nums rounded border transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                                  active
+                                    ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                {preset}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <label className="flex items-center gap-2 pt-1">
+                          <span className="text-[11px] text-slate-600 whitespace-nowrap">
+                            Custom (mm)
+                          </span>
+                          <NumericInput
+                            aria-label="Custom grid interval (mm)"
+                            min={MIN_GRID_SNAP_MM}
+                            max={MAX_GRID_SNAP_MM}
+                            step={1}
+                            decimals={1}
+                            fallbackValue={5}
+                            value={gridSnapMm}
+                            onCommit={(next) => onUpdateGridSnap?.({ gridSnapMm: next })}
+                            className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="space-y-1.5 border-t border-slate-100 pt-2.5">
+                        <span className="text-[11px] font-medium text-slate-600 block">
+                          Align reference
+                        </span>
+                        <div
+                          role="group"
+                          aria-label="Grid snap alignment reference"
+                          className="grid grid-cols-3 p-0.5 bg-slate-100 border border-slate-200 rounded-md"
+                        >
+                          {(
+                            [
+                              { value: 'center', label: 'Center' },
+                              { value: 'edges', label: 'Edges' },
+                              { value: 'both', label: 'Both' },
+                            ] as const
+                          ).map((opt) => {
+                            const active = gridSnapAlign === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => onUpdateGridSnap?.({ gridSnapAlign: opt.value })}
+                                className={`py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                                  active
+                                    ? 'bg-white text-slate-900 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-[10px] text-slate-500 leading-snug">
+                          {gridSnapAlign === 'edges'
+                            ? 'Snaps part outer bounding edges flush to grid lines.'
+                            : gridSnapAlign === 'both'
+                              ? 'Snaps whichever center or outer edge is closest.'
+                              : 'Snaps part center to grid lines (hold Alt for edges).'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <div ref={layersPopoverRef} className="relative shrink-0">
                 <button

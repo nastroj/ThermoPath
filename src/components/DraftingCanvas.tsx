@@ -30,6 +30,14 @@ import {
   getTargetSelectionIds,
 } from '../core/assembly';
 
+import {
+  computeGridDisplayStep,
+  computeGridSnapMove,
+  formatGridStepLabel,
+  snapPointToGrid,
+  type SnapGuideAxis,
+} from '../core/gridSnap';
+
 interface DraftingCanvasProps {
   parts: PartContour[];
   selectedPartIds: string[];
@@ -42,6 +50,7 @@ interface DraftingCanvasProps {
   simulationDistMm: number;
   isSimulating: boolean;
   onChangeTool: (tool: CanvasTool) => void;
+  onToggleSnap?: () => void;
   onSelectPart: (partId: string | null) => void;
   onToggleSelectPart: (partId: string) => void;
   onSelectPartIds: (partIds: string[]) => void;
@@ -69,21 +78,6 @@ interface ViewState {
 
 const RULER_SIZE = 26;
 const MIN_ZOOM_SCALE = 0.2;
-
-function pickGridStep(scalePxPerMm: number): { major: number; minor: number } {
-  const targetPx = 90;
-  const rawMm = targetPx / Math.max(MIN_ZOOM_SCALE, scalePxPerMm);
-  const candidates = [5, 10, 20, 25, 50, 100, 200, 250, 500];
-  let major = 100;
-  for (const c of candidates) {
-    if (c >= rawMm) {
-      major = c;
-      break;
-    }
-  }
-  const minor = major >= 100 ? major / 5 : major >= 25 ? major / 5 : major / 2;
-  return { major, minor };
-}
 
 function drawArrowHead(
   ctx: CanvasRenderingContext2D,
@@ -142,6 +136,7 @@ export function DraftingCanvas({
   simulationDistMm,
   isSimulating,
   onChangeTool,
+  onToggleSnap,
   onSelectPart,
   onToggleSelectPart,
   onSelectPartIds,
@@ -182,6 +177,10 @@ export function DraftingCanvas({
     baseIds: string[];
   } | null>(null);
   const [longPressPulse, setLongPressPulse] = useState<Point2D | null>(null);
+  const [activeSnapGuide, setActiveSnapGuide] = useState<{
+    x: SnapGuideAxis | null;
+    y: SnapGuideAxis | null;
+  } | null>(null);
   const hasUserAdjustedViewRef = useRef(false);
   const isPortraitPhone = size.width < 640 && size.height > size.width;
   const rotatePortraitView = Boolean(autoRotatePortrait);
@@ -300,6 +299,7 @@ export function DraftingCanvas({
         hasMoved: boolean;
         toggleOnClickPartId?: string;
         snapshots: { id: string; origX: number; origY: number }[];
+        origBounds: { minX: number; maxX: number; minY: number; maxY: number } | null;
         historyRecorded: boolean;
       }
     | {
@@ -418,14 +418,16 @@ export function DraftingCanvas({
       }
       if (e.code === 'Space') {
         setSpacePressed(true);
-      } else if (e.key === 'v' || e.key === 'V') {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'v' || e.key === 'V')) {
         onChangeTool('select');
-      } else if (e.key === 'c' || e.key === 'C') {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
         onChangeTool('corner');
-      } else if (e.key === 'h' || e.key === 'H') {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'h' || e.key === 'H')) {
         onChangeTool('pan');
-      } else if (e.key === 'f' || e.key === 'F') {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'f' || e.key === 'F')) {
         handleFitBedClick();
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'g' || e.key === 'G')) {
+        onToggleSnap?.();
       } else if (
         selectedPartIds.length > 0 &&
         ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)
@@ -456,6 +458,7 @@ export function DraftingCanvas({
     };
   }, [
     onChangeTool,
+    onToggleSnap,
     handleFitBedClick,
     selectedPartIds.length,
     selectedSet,
@@ -533,23 +536,31 @@ export function DraftingCanvas({
     ctx.fillRect(bedX, bedY, bedW, bedH);
     ctx.restore();
 
-    // Grid clipped inside bed
-    const { major, minor } = pickGridStep(view.scale);
+    // Grid clipped inside bed (tied to configured gridSnapMm interval)
+    const { snapStep, minor, major, showSnapDots } = computeGridDisplayStep(
+      view.scale,
+      settings.gridSnapMm,
+    );
     ctx.save();
     ctx.beginPath();
     ctx.rect(bedX, bedY, bedW, bedH);
     ctx.clip();
 
+    const visMinX = Math.max(0, Math.floor(screenToMm(RULER_SIZE, 0).x / minor) * minor);
+    const visMaxX = Math.min(settings.bedWidth, Math.ceil(screenToMm(viewWidth, 0).x / minor) * minor);
+    const visMinY = Math.max(0, Math.floor(screenToMm(0, viewHeight).y / minor) * minor);
+    const visMaxY = Math.min(settings.bedHeight, Math.ceil(screenToMm(0, RULER_SIZE).y / minor) * minor);
+
     // Minor grid lines
-    ctx.strokeStyle = '#f1f5f9';
+    ctx.strokeStyle = settings.snapEnabled ? '#e8eef5' : '#f1f5f9';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = 0; x <= settings.bedWidth; x += minor) {
+    for (let x = visMinX; x <= visMaxX + 1e-6; x += minor) {
       const sx = Math.round(view.panX + x * view.scale) + 0.5;
       ctx.moveTo(sx, bedY);
       ctx.lineTo(sx, bedY + bedH);
     }
-    for (let y = 0; y <= settings.bedHeight; y += minor) {
+    for (let y = visMinY; y <= visMaxY + 1e-6; y += minor) {
       const sy = Math.round(view.panY - y * view.scale) + 0.5;
       ctx.moveTo(bedX, sy);
       ctx.lineTo(bedX + bedW, sy);
@@ -557,20 +568,40 @@ export function DraftingCanvas({
     ctx.stroke();
 
     // Major grid lines
-    ctx.strokeStyle = '#e2e8f0';
+    const visMajMinX = Math.max(0, Math.floor(screenToMm(RULER_SIZE, 0).x / major) * major);
+    const visMajMaxX = Math.min(settings.bedWidth, Math.ceil(screenToMm(viewWidth, 0).x / major) * major);
+    const visMajMinY = Math.max(0, Math.floor(screenToMm(0, viewHeight).y / major) * major);
+    const visMajMaxY = Math.min(settings.bedHeight, Math.ceil(screenToMm(0, RULER_SIZE).y / major) * major);
+    ctx.strokeStyle = settings.snapEnabled ? '#cbd5e1' : '#e2e8f0';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = 0; x <= settings.bedWidth; x += major) {
+    for (let x = visMajMinX; x <= visMajMaxX + 1e-6; x += major) {
       const sx = Math.round(view.panX + x * view.scale) + 0.5;
       ctx.moveTo(sx, bedY);
       ctx.lineTo(sx, bedY + bedH);
     }
-    for (let y = 0; y <= settings.bedHeight; y += major) {
+    for (let y = visMajMinY; y <= visMajMaxY + 1e-6; y += major) {
       const sy = Math.round(view.panY - y * view.scale) + 0.5;
       ctx.moveTo(bedX, sy);
       ctx.lineTo(bedX + bedW, sy);
     }
     ctx.stroke();
+
+    // Crisp snap-grid intersection dots when snap is active and spacing >= 12 px
+    if (settings.snapEnabled && showSnapDots) {
+      const dotMinX = Math.max(0, Math.floor(screenToMm(RULER_SIZE, 0).x / snapStep) * snapStep);
+      const dotMaxX = Math.min(settings.bedWidth, Math.ceil(screenToMm(viewWidth, 0).x / snapStep) * snapStep);
+      const dotMinY = Math.max(0, Math.floor(screenToMm(0, viewHeight).y / snapStep) * snapStep);
+      const dotMaxY = Math.min(settings.bedHeight, Math.ceil(screenToMm(0, RULER_SIZE).y / snapStep) * snapStep);
+      ctx.fillStyle = 'rgba(100, 116, 139, 0.45)';
+      for (let x = dotMinX; x <= dotMaxX + 1e-6; x += snapStep) {
+        const sx = Math.round(view.panX + x * view.scale);
+        for (let y = dotMinY; y <= dotMaxY + 1e-6; y += snapStep) {
+          const sy = Math.round(view.panY - y * view.scale);
+          ctx.fillRect(sx - 1, sy - 1, 2, 2);
+        }
+      }
+    }
     ctx.restore();
 
     // Bed border
@@ -1136,6 +1167,44 @@ export function DraftingCanvas({
       ctx.restore();
     }
 
+    // 8.2. Active snap-to-grid alignment guides during drag
+    if (activeSnapGuide && settings.snapEnabled && (activeSnapGuide.x || activeSnapGuide.y)) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(bedX, bedY, bedW, bedH);
+      ctx.clip();
+      ctx.strokeStyle = 'rgba(2, 132, 199, 0.78)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 3]);
+      if (activeSnapGuide.x) {
+        const sx = Math.round(view.panX + activeSnapGuide.x.coordMm * view.scale) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(sx, bedY);
+        ctx.lineTo(sx, bedY + bedH);
+        ctx.stroke();
+      }
+      if (activeSnapGuide.y) {
+        const sy = Math.round(view.panY - activeSnapGuide.y.coordMm * view.scale) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(bedX, sy);
+        ctx.lineTo(bedX + bedW, sy);
+        ctx.stroke();
+      }
+      if (activeSnapGuide.x && activeSnapGuide.y) {
+        const ix = Math.round(view.panX + activeSnapGuide.x.coordMm * view.scale) + 0.5;
+        const iy = Math.round(view.panY - activeSnapGuide.y.coordMm * view.scale) + 0.5;
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#0284c7';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(ix, iy, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     // 8.5. Active marquee selection box & long-press ring
     if (marqueeBox) {
       const a = mmToScreen(marqueeBox.startMm);
@@ -1294,6 +1363,32 @@ export function DraftingCanvas({
       ctx.restore();
     }
 
+    // Active snap-guide tick highlights on rulers
+    if (activeSnapGuide && settings.snapEnabled) {
+      if (activeSnapGuide.x) {
+        const sx = Math.round(view.panX + activeSnapGuide.x.coordMm * view.scale) + 0.5;
+        if (sx >= RULER_SIZE && sx <= viewWidth) {
+          ctx.strokeStyle = '#0284c7';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, RULER_SIZE);
+          ctx.stroke();
+        }
+      }
+      if (activeSnapGuide.y) {
+        const sy = Math.round(view.panY - activeSnapGuide.y.coordMm * view.scale) + 0.5;
+        if (sy >= RULER_SIZE && sy <= viewHeight) {
+          ctx.strokeStyle = '#0284c7';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(0, sy);
+          ctx.lineTo(RULER_SIZE, sy);
+          ctx.stroke();
+        }
+      }
+    }
+
     // Ruler corner square unit label
     ctx.fillStyle = '#f8fafc';
     ctx.fillRect(0, 0, RULER_SIZE - 1, RULER_SIZE - 1);
@@ -1322,6 +1417,7 @@ export function DraftingCanvas({
     marqueeBox,
     marqueePreviewSet,
     longPressPulse,
+    activeSnapGuide,
     settings,
     toolpath,
     validation,
@@ -1385,6 +1481,26 @@ export function DraftingCanvas({
     [partGeometry, sortedParts],
   );
 
+  const computeSnapshotBounds = useCallback(
+    (movingList: PartContour[]): { minX: number; maxX: number; minY: number; maxY: number } | null => {
+      if (movingList.length === 0) return null;
+      let minX = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      for (const p of movingList) {
+        const geo = partGeometry.get(p);
+        if (!geo) continue;
+        if (geo.bounds.minX < minX) minX = geo.bounds.minX;
+        if (geo.bounds.maxX > maxX) maxX = geo.bounds.maxX;
+        if (geo.bounds.minY < minY) minY = geo.bounds.minY;
+        if (geo.bounds.maxY > maxY) maxY = geo.bounds.maxY;
+      }
+      return Number.isFinite(minX) ? { minX, maxX, minY, maxY } : null;
+    },
+    [partGeometry],
+  );
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const point = toViewPoint(e.clientX - rect.left, e.clientY - rect.top);
@@ -1398,6 +1514,7 @@ export function DraftingCanvas({
     if (activePointersRef.current.size >= 2) {
       clearLongPress();
       setMarqueeBox(null);
+      setActiveSnapGuide(null);
       const prevDrag = dragRef.current;
       if (prevDrag.kind === 'move') {
         const restore: Record<string, Partial<PartContour['transform']>> = {};
@@ -1477,7 +1594,11 @@ export function DraftingCanvas({
     }
 
     if (activeTool === 'route') {
-      const added = routeEdit ? onAddRouteWaypoint(mm) : false;
+      const routePoint =
+        settings.snapEnabled && settings.gridSnapMm > 0
+          ? snapPointToGrid(mm, settings.gridSnapMm)
+          : mm;
+      const added = routeEdit ? onAddRouteWaypoint(routePoint) : false;
       setRouteFeedback(
         added ? null : 'Choose an open point on the bed, at least 2 mm from part outlines.',
       );
@@ -1544,6 +1665,7 @@ export function DraftingCanvas({
               origX: p.transform.x,
               origY: p.transform.y,
             })),
+            origBounds: computeSnapshotBounds(nextParts),
             historyRecorded: false,
           };
         } else {
@@ -1561,6 +1683,7 @@ export function DraftingCanvas({
               origX: p.transform.x,
               origY: p.transform.y,
             })),
+            origBounds: computeSnapshotBounds(selectedParts),
             historyRecorded: false,
           };
         }
@@ -1620,6 +1743,7 @@ export function DraftingCanvas({
           origX: p.transform.x,
           origY: p.transform.y,
         })),
+        origBounds: computeSnapshotBounds(movingParts),
         historyRecorded: false,
       };
     } else if (multiSelectMode || e.shiftKey) {
@@ -1717,7 +1841,7 @@ export function DraftingCanvas({
       if (!d.hasMoved && Math.hypot(sx - d.startScreenX, sy - d.startScreenY) > 4) {
         d.hasMoved = true;
       }
-      if (!d.hasMoved && d.toggleOnClickPartId) {
+      if (!d.hasMoved) {
         return;
       }
       const anchorSnap = d.snapshots.find((s) => s.id === d.anchorId) ?? d.snapshots[0];
@@ -1725,10 +1849,21 @@ export function DraftingCanvas({
       let deltaX = mm.x - d.startMm.x;
       let deltaY = mm.y - d.startMm.y;
       if (settings.snapEnabled && settings.gridSnapMm > 0) {
-        const snappedX = Math.round((anchorSnap.origX + deltaX) / settings.gridSnapMm) * settings.gridSnapMm;
-        const snappedY = Math.round((anchorSnap.origY + deltaY) / settings.gridSnapMm) * settings.gridSnapMm;
-        deltaX = snappedX - anchorSnap.origX;
-        deltaY = snappedY - anchorSnap.origY;
+        const baseAlign = settings.gridSnapAlign ?? 'center';
+        const alignMode = e.altKey ? (baseAlign === 'edges' ? 'center' : 'edges') : baseAlign;
+        const snapped = computeGridSnapMove({
+          rawDeltaX: deltaX,
+          rawDeltaY: deltaY,
+          anchorOrig: { x: anchorSnap.origX, y: anchorSnap.origY },
+          origBounds: d.origBounds,
+          gridSnapMm: settings.gridSnapMm,
+          alignMode,
+        });
+        deltaX = snapped.deltaX;
+        deltaY = snapped.deltaY;
+        setActiveSnapGuide({ x: snapped.guideX, y: snapped.guideY });
+      } else {
+        setActiveSnapGuide((prev) => (prev ? null : prev));
       }
       if (!d.historyRecorded && (Math.abs(deltaX) > 0.05 || Math.abs(deltaY) > 0.05)) {
         onBeginDragHistory();
@@ -1744,10 +1879,15 @@ export function DraftingCanvas({
     } else if (d.kind === 'rotate') {
       const curAng = (Math.atan2(mm.y - d.centerMm.y, mm.x - d.centerMm.x) * 180) / Math.PI;
       let deltaDeg = curAng - d.startAngleDeg;
-      if (e.shiftKey) {
-        deltaDeg = Math.round(deltaDeg / 15) * 15;
-      } else if (settings.snapEnabled) {
-        deltaDeg = Math.round(deltaDeg / 5) * 5;
+      const rotSnapStep = e.shiftKey ? 15 : settings.snapEnabled ? 5 : 0;
+      if (rotSnapStep > 0) {
+        if (d.snapshots.length === 1) {
+          const snappedRot =
+            Math.round((d.snapshots[0].origRotDeg + deltaDeg) / rotSnapStep) * rotSnapStep;
+          deltaDeg = snappedRot - d.snapshots[0].origRotDeg;
+        } else {
+          deltaDeg = Math.round(deltaDeg / rotSnapStep) * rotSnapStep;
+        }
       }
       if (!d.historyRecorded && Math.abs(deltaDeg) > 0.05) {
         onBeginDragHistory();
@@ -1775,6 +1915,7 @@ export function DraftingCanvas({
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     clearLongPress();
     activePointersRef.current.delete(e.pointerId);
+    setActiveSnapGuide(null);
 
     if (dragRef.current.kind === 'move') {
       if (!dragRef.current.hasMoved && dragRef.current.toggleOnClickPartId) {
@@ -1952,8 +2093,31 @@ export function DraftingCanvas({
 
       {/* Bottom-right live mouse crosshair readout (desktop) */}
       {cursorMm && (
-        <div className="hidden md:block absolute bottom-3 right-3 px-2 py-1 bg-white/95 border border-slate-200 rounded font-mono text-[11px] tabular-nums text-slate-600 pointer-events-none select-none">
-          {cursorMm.x.toFixed(1)}, {cursorMm.y.toFixed(1)} mm
+        <div className="hidden md:flex items-center gap-2 absolute bottom-3 right-3 px-2 py-1 bg-white/95 border border-slate-200 rounded font-mono text-[11px] tabular-nums text-slate-600 pointer-events-none select-none">
+          {(() => {
+            const displayPt =
+              activeSnapGuide && settings.snapEnabled
+                ? {
+                    x: activeSnapGuide.x?.coordMm ?? cursorMm.x,
+                    y: activeSnapGuide.y?.coordMm ?? cursorMm.y,
+                  }
+                : activeTool === 'route' && settings.snapEnabled && settings.gridSnapMm > 0
+                  ? snapPointToGrid(cursorMm, settings.gridSnapMm)
+                  : cursorMm;
+            return (
+              <span>
+                {displayPt.x.toFixed(1)}, {displayPt.y.toFixed(1)} mm
+              </span>
+            );
+          })()}
+          {settings.snapEnabled && (
+            <>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span className="text-blue-700 font-medium">
+                Snap {formatGridStepLabel(settings.gridSnapMm)} mm
+              </span>
+            </>
+          )}
         </div>
       )}
     </div>

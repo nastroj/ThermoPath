@@ -11,7 +11,7 @@
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "bench:optimizer": "node --import tsx src/core/optimizer.bench.ts",
-    "test": "node --import tsx --test src/core/placement.test.ts src/core/optimizer.test.ts src/core/dxfParser.test.ts src/core/spatialIndex.test.ts src/core/assembly.test.ts src/components/InspectorInput.test.tsx src/App.simulation.test.tsx",
+    "test": "node --import tsx --test src/core/placement.test.ts src/core/optimizer.test.ts src/core/dxfParser.test.ts src/core/spatialIndex.test.ts src/core/assembly.test.ts src/core/gridSnap.test.ts src/components/InspectorInput.test.tsx src/App.simulation.test.tsx",
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"

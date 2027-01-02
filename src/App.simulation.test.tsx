@@ -961,5 +961,60 @@ describe('App simulation reset on loading samples and files', () => {
       multiPopoverBtn.click();
     });
     assert.equal(multiPopoverBtn.getAttribute('aria-expanded'), 'false');
+
+    // Verify TopBar Grid & Snap split button and popover controls
+    const snapToggleBtn = container.querySelector('button[aria-label="Toggle grid snap"]') as HTMLButtonElement;
+    const snapIntervalBtn = container.querySelector('button[aria-label="Grid snap interval"]') as HTMLButtonElement;
+    assert.ok(snapToggleBtn && snapIntervalBtn, 'Expected Grid Snap split button in TopBar');
+    assert.equal(snapToggleBtn.getAttribute('aria-pressed'), 'false');
+
+    // Pressing G toggles snap on/off
+    act(() => {
+      domWindow.dispatchEvent(new domWindow.KeyboardEvent('keydown', { key: 'g', bubbles: true }));
+    });
+    assert.equal(snapToggleBtn.getAttribute('aria-pressed'), 'true');
+
+    // Open Grid & Snap popover
+    act(() => {
+      snapIntervalBtn.click();
+    });
+    assert.equal(snapIntervalBtn.getAttribute('aria-expanded'), 'true');
+    const snapDialog = container.querySelector('[role="dialog"][aria-label="Grid snap settings"]') as HTMLElement;
+    assert.ok(snapDialog, 'Expected Grid snap settings popover');
+
+    const preset10Btn = Array.from(snapDialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '10',
+    ) as HTMLButtonElement;
+    assert.ok(preset10Btn);
+    act(() => {
+      preset10Btn.click();
+    });
+    assert.ok(snapToggleBtn.textContent?.includes('10mm'));
+
+    const alignGroup = snapDialog.querySelector('[role="group"][aria-label="Grid snap alignment reference"]') as HTMLElement;
+    const bothBtn = Array.from(alignGroup.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Both',
+    ) as HTMLButtonElement;
+    act(() => {
+      bothBtn.click();
+    });
+    assert.equal(bothBtn.getAttribute('aria-pressed'), 'true');
+
+    const customIntervalInput = snapDialog.querySelector(
+      'input[aria-label="Custom grid interval (mm)"]',
+    ) as HTMLInputElement;
+    act(() => {
+      customIntervalInput.focus();
+      const setter = Object.getOwnPropertyDescriptor(domWindow.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(customIntervalInput, '2.5');
+      customIntervalInput.dispatchEvent(new domWindow.Event('input', { bubbles: true }) as unknown as Event);
+    });
+    assert.ok(snapToggleBtn.textContent?.includes('2.5mm'));
+
+    act(() => {
+      snapIntervalBtn.click();
+    });
+    assert.equal(snapIntervalBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(container.querySelector('[role="dialog"][aria-label="Grid snap settings"]'), null);
   });
 });

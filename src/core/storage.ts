@@ -10,6 +10,7 @@ import {
   type MachineSettings,
   type PartContour,
 } from '../types/cad';
+import { clampGridSnapMm } from './gridSnap';
 
 const SETTINGS_KEY = 'thermopath_machine_settings_v4';
 const LEGACY_SETTINGS_KEY_V3 = 'thermopath_machine_settings_v3';
@@ -65,7 +66,13 @@ export function loadMachineSettings(): MachineSettings {
         MIN_FEED_RATE_MM_PER_SEC,
         Math.min(MAX_FEED_RATE_MM_PER_SEC, Number(parsed.feedRateMmPerSec) || DEFAULT_MACHINE_SETTINGS.feedRateMmPerSec),
       ),
-      gridSnapMm: Math.max(1, Math.min(100, Number(parsed.gridSnapMm) || DEFAULT_MACHINE_SETTINGS.gridSnapMm)),
+      gridSnapMm: clampGridSnapMm(Number(parsed.gridSnapMm), DEFAULT_MACHINE_SETTINGS.gridSnapMm),
+      gridSnapAlign:
+        parsed.gridSnapAlign === 'center' ||
+        parsed.gridSnapAlign === 'edges' ||
+        parsed.gridSnapAlign === 'both'
+          ? parsed.gridSnapAlign
+          : DEFAULT_MACHINE_SETTINGS.gridSnapAlign,
       allowMirroring: Boolean(parsed.allowMirroring),
       balanceGravityRotation:
         parsed.balanceGravityRotation !== undefined

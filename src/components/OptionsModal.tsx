@@ -9,6 +9,12 @@ import {
 import { NumericInput } from './NumericInput';
 import { ProjectAndPresets } from './ProjectAndPresets';
 import {
+  GRID_INTERVAL_PRESETS,
+  MAX_GRID_SNAP_MM,
+  MIN_GRID_SNAP_MM,
+  formatGridStepLabel,
+} from '../core/gridSnap';
+import {
   DEFAULT_FEED_RATE_CM_PER_MIN,
   DEFAULT_MACHINE_SETTINGS,
   MAX_FEED_RATE_CM_PER_MIN,
@@ -18,6 +24,7 @@ import {
   isTopStartEdge,
   type ComputedToolpath,
   type CornerLoopMode,
+  type GridSnapAlignMode,
   type MachineSettings,
   type PartContour,
   type RotationMode,
@@ -102,6 +109,9 @@ function isAtDefaultSettings(s: MachineSettings): boolean {
     s.remnantSide === d.remnantSide &&
     s.minRemnantWidthMm === d.minRemnantWidthMm &&
     s.includeRemnantCut === d.includeRemnantCut &&
+    s.snapEnabled === d.snapEnabled &&
+    s.gridSnapMm === d.gridSnapMm &&
+    s.gridSnapAlign === d.gridSnapAlign &&
     s.clearanceMm === d.clearanceMm &&
     s.rotationMode === d.rotationMode &&
     s.minCornerAngleDeg === d.minCornerAngleDeg &&
@@ -455,6 +465,98 @@ export function OptionsModal({
                   />
                   <span>Final separation cut after all parts</span>
                 </label>
+
+                <div className="border-t border-slate-100 pt-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settings.snapEnabled}
+                        onChange={(e) => onUpdateSettings({ snapEnabled: e.target.checked })}
+                        className="accent-blue-700"
+                      />
+                      <span>Snap to grid</span>
+                    </label>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                      {formatGridStepLabel(settings.gridSnapMm)} mm
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-[112px_1fr] gap-3 items-end">
+                    <label className="block">
+                      <span className="text-[11px] text-slate-600 block mb-1">Grid interval (mm)</span>
+                      <NumericInput
+                        min={MIN_GRID_SNAP_MM}
+                        max={MAX_GRID_SNAP_MM}
+                        step={1}
+                        decimals={1}
+                        fallbackValue={5}
+                        value={settings.gridSnapMm}
+                        onCommit={(gridSnapMm) => onUpdateSettings({ gridSnapMm })}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </label>
+                    <div>
+                      <span className="text-[11px] text-slate-600 block mb-1">Snap target</span>
+                      <div
+                        role="group"
+                        aria-label="Grid snap target"
+                        className="grid grid-cols-3 p-0.5 bg-slate-100 border border-slate-200 rounded-md"
+                      >
+                        {(
+                          [
+                            { id: 'center', label: 'Center', title: 'Snap part center to grid intersections' },
+                            { id: 'edges', label: 'Edges', title: 'Snap part bounding edges to grid lines' },
+                            { id: 'both', label: 'Both', title: 'Snap whichever is closer: center or edges' },
+                          ] as Array<{ id: GridSnapAlignMode; label: string; title: string }>
+                        ).map((mode) => {
+                          const active = settings.gridSnapAlign === mode.id;
+                          return (
+                            <button
+                              key={mode.id}
+                              type="button"
+                              aria-pressed={active}
+                              title={mode.title}
+                              onClick={() => onUpdateSettings({ gridSnapAlign: mode.id })}
+                              className={`py-1 text-xs font-medium rounded transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                                active
+                                  ? 'bg-white text-slate-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {mode.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="Grid interval presets"
+                    className="grid grid-cols-6 gap-1.5"
+                  >
+                    {GRID_INTERVAL_PRESETS.map((presetMm) => {
+                      const active = Math.abs(settings.gridSnapMm - presetMm) < 0.001;
+                      return (
+                        <button
+                          key={presetMm}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => onUpdateSettings({ gridSnapMm: presetMm })}
+                          className={`py-1 text-[11px] font-mono tabular-nums rounded border transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                            active
+                              ? 'bg-blue-700 text-white border-blue-700 font-semibold'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 hover:border-slate-300'
+                          }`}
+                        >
+                          {presetMm}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </section>
 
               {/* 2. Nesting & Placement */}

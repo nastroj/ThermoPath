@@ -1384,9 +1384,11 @@ export default function App() {
         activeTool={activeTool}
         snapEnabled={settings.snapEnabled}
         gridSnapMm={settings.gridSnapMm}
+        gridSnapAlign={settings.gridSnapAlign}
         layers={layers}
         onChangeTool={setActiveTool}
         onToggleSnap={() => handleUpdateSettings({ snapEnabled: !settings.snapEnabled })}
+        onUpdateGridSnap={handleUpdateSettings}
         onToggleLayer={handleToggleLayer}
         parts={parts}
         selectedPartIds={validSelectedPartIds}
@@ -1474,6 +1476,7 @@ export default function App() {
               onZoomScaleChange={setCanvasZoomScale}
               autoRotatePortrait={autoRotatePortrait}
               onIsPortraitChange={setIsPortraitCanvas}
+              onToggleSnap={() => handleUpdateSettings({ snapEnabled: !settings.snapEnabled })}
             />
             <SimulationBar
               toolpath={toolpath}
