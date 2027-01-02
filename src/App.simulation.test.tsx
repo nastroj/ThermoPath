@@ -160,6 +160,17 @@ async function waitForImportModal(): Promise<HTMLElement> {
   assert.fail('Import modal did not open');
 }
 
+async function waitForDialog(message: string): Promise<HTMLElement> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const dialog = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
+    if (dialog) return dialog;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  }
+  assert.fail(message);
+}
+
 describe('App simulation reset on loading samples and files', () => {
   beforeEach(() => {
     rafCallbacks.clear();
@@ -499,8 +510,7 @@ describe('App simulation reset on loading samples and files', () => {
     act(() => {
       optionsBtn.click();
     });
-    const optionsDialog = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
-    assert.ok(optionsDialog, 'Expected Options modal dialog');
+    const optionsDialog = await waitForDialog('Expected Options modal dialog');
     assert.equal(optionsDialog.textContent?.includes('Drop or click SVG / DXF files here'), false);
     assert.equal(optionsDialog.textContent?.includes('Import units'), false);
     assert.equal(optionsDialog.textContent?.includes('Resize imported file'), false);
@@ -602,7 +612,7 @@ describe('App simulation reset on loading samples and files', () => {
     act(() => {
       (container.querySelector('button[aria-label="Open options"]') as HTMLButtonElement).click();
     });
-    const optionsAfterImport = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    const optionsAfterImport = await waitForDialog('Expected Options modal after import');
     assert.equal(optionsAfterImport.textContent?.includes('Part size (mm)'), false);
     act(() => {
       (optionsAfterImport.querySelector('button[aria-label="Close options"]') as HTMLButtonElement).click();
@@ -620,8 +630,7 @@ describe('App simulation reset on loading samples and files', () => {
       rowPropsBtn.click();
     });
 
-    const propsModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement | null;
-    assert.ok(propsModal, 'Expected Properties modal to open from Cut Sequence');
+    const propsModal = await waitForDialog('Expected Properties modal to open from Cut Sequence');
     const modalLabels = Array.from(propsModal.querySelectorAll('label'));
     const partWidthInput = modalLabels.find((l) => l.textContent?.trim() === 'Width')?.querySelector('input') as HTMLInputElement;
     const partHeightInput = modalLabels.find((l) => l.textContent?.trim() === 'Height')?.querySelector('input') as HTMLInputElement;
@@ -753,7 +762,7 @@ describe('App simulation reset on loading samples and files', () => {
     act(() => {
       (container.querySelector('button[aria-label="Open options"]') as HTMLButtonElement).click();
     });
-    const optionsModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    const optionsModal = await waitForDialog('Expected Options modal after multi-select');
     assert.equal(optionsModal.textContent?.includes('Multi-part selection'), false);
     assert.equal(optionsModal.textContent?.includes('Assembly size (mm)'), false);
     act(() => {
@@ -768,8 +777,7 @@ describe('App simulation reset on loading samples and files', () => {
       propsToolbarBtn.click();
     });
 
-    const propsModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
-    assert.ok(propsModal, 'Expected Properties modal to open from toolbar');
+    const propsModal = await waitForDialog('Expected Properties modal to open from toolbar');
     assert.ok(propsModal.textContent?.includes('2 parts'));
 
     const groupBtn = Array.from(propsModal.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Group') as HTMLButtonElement;
@@ -851,7 +859,7 @@ describe('App simulation reset on loading samples and files', () => {
     act(() => {
       propsToolbarBtn.click();
     });
-    const reopenedModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
+    const reopenedModal = await waitForDialog('Expected Properties modal after undo');
     assert.ok(reopenedModal.textContent?.includes('Group 1'), 'Expected Undo to restore Group 1');
     act(() => {
       (reopenedModal.querySelector('button[aria-label="Close properties"]') as HTMLButtonElement).click();
@@ -866,8 +874,7 @@ describe('App simulation reset on loading samples and files', () => {
     act(() => {
       statsBtn.click();
     });
-    const statsModal = container.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
-    assert.ok(statsModal, 'Expected Path Stats & Status modal to open');
+    const statsModal = await waitForDialog('Expected Path Stats & Status modal to open');
     assert.ok(statsModal.textContent?.includes('Path Stats & Status'));
     assert.ok(statsModal.textContent?.includes('Total length'));
     assert.ok(statsModal.textContent?.includes('Remnant'));
