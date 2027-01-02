@@ -264,11 +264,11 @@ export function TopBar({
       setPopoverTopPx(Math.ceil(el.getBoundingClientRect().bottom) + 4);
     };
     measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    ro?.observe(el);
     window.addEventListener('resize', measure);
     return () => {
-      ro.disconnect();
+      ro?.disconnect();
       window.removeEventListener('resize', measure);
     };
   }, [activeView]);

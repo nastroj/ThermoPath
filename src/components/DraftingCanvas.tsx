@@ -104,6 +104,32 @@ function drawArrowHead(
   ctx.restore();
 }
 
+function addRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+) {
+  const r = Math.max(0, Math.min(radius, width * 0.5, height * 0.5));
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, width, height, r);
+    return;
+  }
+
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + width - r, y);
+  ctx.arcTo(x + width, y, x + width, y + r, r);
+  ctx.lineTo(x + width, y + height - r);
+  ctx.arcTo(x + width, y + height, x + width - r, y + height, r);
+  ctx.lineTo(x + r, y + height);
+  ctx.arcTo(x, y + height, x, y + height - r, r);
+  ctx.lineTo(x, y + r);
+  ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+}
+
 export function DraftingCanvas({
   parts,
   selectedPartIds,
@@ -180,11 +206,13 @@ export function DraftingCanvas({
   // geometry until the parts change, independently of the current view.
   const partGeometry = useMemo(() => new Map(parts.map((part) => {
     const points = getWorldPoints(part);
+    const corners = getCandidateCorners(part);
     return [part, {
       points,
       holes: getWorldHoles(part),
       bounds: getBoundingBox(points),
-      corners: getCandidateCorners(part),
+      corners,
+      cornerByIndex: new Map(corners.map((corner) => [corner.index, corner])),
     }] as const;
   })), [parts]);
   const sortedParts = useMemo(() => [...parts].sort((a, b) => a.order - b.order), [parts]);
@@ -351,6 +379,10 @@ export function DraftingCanvas({
       }
     };
     update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
@@ -466,7 +498,8 @@ export function DraftingCanvas({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const dpr = window.devicePixelRatio || 1;
+    // Keep large canvases affordable on high-DPI phones and external displays.
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.floor(size.width * dpr);
     const height = Math.floor(size.height * dpr);
     if (canvas.width !== width) canvas.width = width;
@@ -1070,7 +1103,7 @@ export function DraftingCanvas({
         ctx.strokeStyle = selectedSet.has(part.id) ? '#1d4ed8' : '#cbd5e1';
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.roundRect(cx - bw * 0.5, cy - bh * 0.5, bw, bh, 4);
+        addRoundedRectPath(ctx, cx - bw * 0.5, cy - bh * 0.5, bw, bh, 4);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = selectedSet.has(part.id) ? '#ffffff' : '#0f172a';
@@ -1207,7 +1240,7 @@ export function DraftingCanvas({
         ctx.rotate(-Math.PI / 2);
         ctx.fillStyle = '#0f172a';
         ctx.beginPath();
-        ctx.roundRect(0, 0, tw, 22, 4);
+        addRoundedRectPath(ctx, 0, 0, tw, 22, 4);
         ctx.fill();
         ctx.fillStyle = '#ffffff';
         ctx.textAlign = 'left';
@@ -1218,7 +1251,7 @@ export function DraftingCanvas({
         const ty = Math.max(RULER_SIZE + 8, hoverCorner.screenPt.y - 26);
         ctx.fillStyle = '#0f172a';
         ctx.beginPath();
-        ctx.roundRect(tx, ty, tw, 22, 4);
+        addRoundedRectPath(ctx, tx, ty, tw, 22, 4);
         ctx.fill();
         ctx.fillStyle = '#ffffff';
         ctx.textAlign = 'left';
@@ -1340,10 +1373,9 @@ export function DraftingCanvas({
       d: number;
     } | null = null;
     for (const part of parts) {
-      const { points: wPts, corners } = partGeometry.get(part)!;
-      const candidateByIndex = new Map(corners.map((corner) => [corner.index, corner]));
+      const { points: wPts, cornerByIndex } = partGeometry.get(part)!;
       for (let cornerIndex = 0; cornerIndex < wPts.length; cornerIndex++) {
-        const corner = candidateByIndex.get(cornerIndex);
+        const corner = cornerByIndex.get(cornerIndex);
         const sp = mmToScreen(wPts[cornerIndex]);
         const d = Math.hypot(sx - sp.x, sy - sp.y);
         if (d <= hitRadius && (!best || d < best.d)) {

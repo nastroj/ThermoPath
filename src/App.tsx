@@ -54,18 +54,15 @@ import {
 import { TopBar } from './components/TopBar';
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { SimulationBar } from './components/SimulationBar';
-import { OptionsModal } from './components/OptionsModal';
-import { PathStatsModal } from './components/PathStatsModal';
-import { PropertiesModal } from './components/PropertiesModal';
 import { OptimizeProgressModal } from './components/OptimizeProgressModal';
-import {
-  ImportFileModal,
-  type ImportPreviewData,
-  type StagedImportFile,
-} from './components/ImportFileModal';
+import type { ImportPreviewData, StagedImportFile } from './components/ImportFileModal';
 
 const ExportView = lazy(() => import('./components/ExportView').then((module) => ({ default: module.ExportView })));
 const SamplesView = lazy(() => import('./components/SamplesView').then((module) => ({ default: module.SamplesView })));
+const OptionsModal = lazy(() => import('./components/OptionsModal').then((module) => ({ default: module.OptionsModal })));
+const PathStatsModal = lazy(() => import('./components/PathStatsModal').then((module) => ({ default: module.PathStatsModal })));
+const PropertiesModal = lazy(() => import('./components/PropertiesModal').then((module) => ({ default: module.PropertiesModal })));
+const ImportFileModal = lazy(() => import('./components/ImportFileModal').then((module) => ({ default: module.ImportFileModal })));
 
 const MAX_HISTORY = 30;
 
@@ -245,6 +242,7 @@ export default function App() {
 
     const prefersReduced =
       typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (prefersReduced) {
       updateProgressDist(toolpath.totalLengthMm);
@@ -636,24 +634,20 @@ export default function App() {
   }, [parts, settings, pushHistory, resetSimulation]);
 
   const handleUndo = useCallback(() => {
-    setUndoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setRedoStack((r) => [...r, cloneParts(parts)]);
-      setParts(last);
-      return prev.slice(0, -1);
-    });
-  }, [parts]);
+    if (undoStack.length === 0) return;
+    const previousParts = undoStack[undoStack.length - 1];
+    setRedoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneParts(parts)]);
+    setParts(previousParts);
+    setUndoStack(undoStack.slice(0, -1));
+  }, [parts, undoStack]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setUndoStack((u) => [...u, cloneParts(parts)]);
-      setParts(last);
-      return prev.slice(0, -1);
-    });
-  }, [parts]);
+    if (redoStack.length === 0) return;
+    const nextParts = redoStack[redoStack.length - 1];
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneParts(parts)]);
+    setParts(nextParts);
+    setRedoStack(redoStack.slice(0, -1));
+  }, [parts, redoStack]);
 
   const handleSelectPart = useCallback(
     (partId: string | null) => {
@@ -1543,71 +1537,79 @@ export default function App() {
       />
 
       {optionsModalOpen && (
-        <OptionsModal
-          parts={parts}
-          settings={settings}
-          toolpath={toolpath}
-          validation={validation}
-          onUpdateSettings={handleUpdateSettings}
-          onClose={handleCloseOptions}
-        />
+        <Suspense fallback={null}>
+          <OptionsModal
+            parts={parts}
+            settings={settings}
+            toolpath={toolpath}
+            validation={validation}
+            onUpdateSettings={handleUpdateSettings}
+            onClose={handleCloseOptions}
+          />
+        </Suspense>
       )}
 
       {statsModalOpen && (
-        <PathStatsModal
-          parts={parts}
-          settings={settings}
-          toolpath={toolpath}
-          validation={validation}
-          lastSummary={lastSummary}
-          progressDistMm={progressDistMm}
-          currentPoint={simSample.point}
-          currentKind={simSample.kind}
-          onClose={handleCloseStats}
-        />
+        <Suspense fallback={null}>
+          <PathStatsModal
+            parts={parts}
+            settings={settings}
+            toolpath={toolpath}
+            validation={validation}
+            lastSummary={lastSummary}
+            progressDistMm={progressDistMm}
+            currentPoint={simSample.point}
+            currentKind={simSample.kind}
+            onClose={handleCloseStats}
+          />
+        </Suspense>
       )}
 
       {propertiesModalOpen && (
-        <PropertiesModal
-          parts={parts}
-          selectedPartIds={validSelectedPartIds}
-          settings={settings}
-          toolpath={toolpath}
-          onSelectPart={(id) => handleSelectPart(id)}
-          onUpdatePartTransform={handleUpdatePartTransform}
-          onResizePart={handleResizePart}
-          onResetPartTransform={handleResetPartTransform}
-          onDuplicatePart={handleDuplicatePart}
-          onClearPin={(id) => handleSetPinnedCorner(id, null)}
-          onSetPinnedCorner={handleSetPinnedCorner}
-          onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
-          onGroupSelected={handleGroupSelected}
-          onUngroupSelected={handleUngroupSelected}
-          onTranslateSelected={handleTranslateSelectedParts}
-          onRotateSelectedAroundCenter={handleRotateSelectedAroundCenter}
-          onFlipSelectedAroundCenter={handleFlipSelectedAroundCenter}
-          onResizeAssembly={handleResizeAssembly}
-          onLockSelected={handleLockSelectedParts}
-          onResetSelectedTransforms={handleResetSelectedTransforms}
-          onDuplicateSelected={handleDuplicateSelectedParts}
-          onDeleteSelected={handleDeleteSelectedParts}
-          onClose={() => setPropertiesModalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <PropertiesModal
+            parts={parts}
+            selectedPartIds={validSelectedPartIds}
+            settings={settings}
+            toolpath={toolpath}
+            onSelectPart={(id) => handleSelectPart(id)}
+            onUpdatePartTransform={handleUpdatePartTransform}
+            onResizePart={handleResizePart}
+            onResetPartTransform={handleResetPartTransform}
+            onDuplicatePart={handleDuplicatePart}
+            onClearPin={(id) => handleSetPinnedCorner(id, null)}
+            onSetPinnedCorner={handleSetPinnedCorner}
+            onSetPinnedExitCorner={(id, index) => handleSetPinnedCorner(id, index, true)}
+            onGroupSelected={handleGroupSelected}
+            onUngroupSelected={handleUngroupSelected}
+            onTranslateSelected={handleTranslateSelectedParts}
+            onRotateSelectedAroundCenter={handleRotateSelectedAroundCenter}
+            onFlipSelectedAroundCenter={handleFlipSelectedAroundCenter}
+            onResizeAssembly={handleResizeAssembly}
+            onLockSelected={handleLockSelectedParts}
+            onResetSelectedTransforms={handleResetSelectedTransforms}
+            onDuplicateSelected={handleDuplicateSelectedParts}
+            onDeleteSelected={handleDeleteSelectedParts}
+            onClose={() => setPropertiesModalOpen(false)}
+          />
+        </Suspense>
       )}
 
       {pendingImport && (
-        <ImportFileModal
-          files={pendingImport.files}
-          unit={pendingImport.unit}
-          preview={pendingImport.preview}
-          bedWidth={settings.bedWidth}
-          bedHeight={settings.bedHeight}
-          onChangeUnit={(nextUnit) => {
-            void handleChangePendingImportUnit(nextUnit);
-          }}
-          onCancel={() => setPendingImport(null)}
-          onConfirm={handleConfirmImport}
-        />
+        <Suspense fallback={null}>
+          <ImportFileModal
+            files={pendingImport.files}
+            unit={pendingImport.unit}
+            preview={pendingImport.preview}
+            bedWidth={settings.bedWidth}
+            bedHeight={settings.bedHeight}
+            onChangeUnit={(nextUnit) => {
+              void handleChangePendingImportUnit(nextUnit);
+            }}
+            onCancel={() => setPendingImport(null)}
+            onConfirm={handleConfirmImport}
+          />
+        </Suspense>
       )}
     </div>
   );
