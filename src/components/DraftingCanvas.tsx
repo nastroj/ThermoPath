@@ -665,10 +665,15 @@ export function DraftingCanvas({
           ctx.closePath();
         }
 
-        if (hasError) {
+        if (hasError && isSelected) {
+          ctx.fillStyle = 'rgba(29, 78, 216, 0.16)';
+          ctx.strokeStyle = '#1d4ed8';
+          ctx.lineWidth = 3;
+          ctx.setLineDash([5, 3]);
+        } else if (hasError) {
           ctx.fillStyle = 'rgba(220, 38, 38, 0.08)';
           ctx.strokeStyle = '#dc2626';
-          ctx.lineWidth = isSelected ? 2.2 : 1.5;
+          ctx.lineWidth = 1.5;
         } else if (isSelected) {
           ctx.fillStyle = 'rgba(29, 78, 216, 0.1)';
           ctx.strokeStyle = '#1d4ed8';
@@ -680,7 +685,30 @@ export function DraftingCanvas({
         }
         ctx.fill('evenodd');
         ctx.stroke();
+        if (hasError && isSelected) {
+          ctx.setLineDash([]);
+          ctx.strokeStyle = 'rgba(220, 38, 38, 0.85)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
         ctx.restore();
+
+        // Extra focus ring or badge for selected overlapping parts
+        if (hasError && isSelected) {
+          const center = sPts.reduce(
+            (acc, p) => ({ x: acc.x + p.x / sPts.length, y: acc.y + p.y / sPts.length }),
+            { x: 0, y: 0 },
+          );
+          ctx.save();
+          ctx.fillStyle = '#1d4ed8';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(center.x, center.y, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     }
 

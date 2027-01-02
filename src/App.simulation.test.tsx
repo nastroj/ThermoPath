@@ -902,5 +902,56 @@ describe('App simulation reset on loading samples and files', () => {
     assert.ok(topBarPropsBtn, 'Expected Properties button in TopBar');
     const optionsBtn = container.querySelector('button[aria-label="Open options"]') as HTMLButtonElement;
     assert.ok(optionsBtn, 'Expected Options button in TopBar');
+
+    // Verify Cut Sequence, Multi, and Layers popovers open and toggle cleanly
+    const cutSeqBtn = container.querySelector('button[aria-label^="Cut Sequence"]') as HTMLButtonElement;
+    assert.ok(cutSeqBtn, 'Expected Cut Sequence button');
+    act(() => {
+      cutSeqBtn.click();
+    });
+    assert.equal(cutSeqBtn.getAttribute('aria-expanded'), 'true');
+    assert.ok(container.textContent?.includes('Cut Sequence'));
+
+    const multiPopoverBtn = container.querySelector('button[aria-label="Multi-select parts"]') as HTMLButtonElement;
+    assert.ok(multiPopoverBtn, 'Expected Multi button');
+    act(() => {
+      multiPopoverBtn.click();
+    });
+    assert.equal(multiPopoverBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(cutSeqBtn.getAttribute('aria-expanded'), 'false');
+    assert.ok(container.textContent?.includes('Selection & Grouping'));
+
+    const layersBtn = container.querySelector('button[aria-label="Layer visibility"]') as HTMLButtonElement;
+    assert.ok(layersBtn, 'Expected Layers button');
+    act(() => {
+      layersBtn.click();
+    });
+    assert.equal(layersBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(multiPopoverBtn.getAttribute('aria-expanded'), 'false');
+    assert.ok(container.textContent?.includes('Parts Geometry'));
+
+    act(() => {
+      layersBtn.click();
+    });
+    assert.equal(layersBtn.getAttribute('aria-expanded'), 'false');
+
+    // Test toggle off for Cut Sequence and Multi
+    act(() => {
+      cutSeqBtn.click();
+    });
+    assert.equal(cutSeqBtn.getAttribute('aria-expanded'), 'true');
+    act(() => {
+      cutSeqBtn.click();
+    });
+    assert.equal(cutSeqBtn.getAttribute('aria-expanded'), 'false');
+
+    act(() => {
+      multiPopoverBtn.click();
+    });
+    assert.equal(multiPopoverBtn.getAttribute('aria-expanded'), 'true');
+    act(() => {
+      multiPopoverBtn.click();
+    });
+    assert.equal(multiPopoverBtn.getAttribute('aria-expanded'), 'false');
   });
 });

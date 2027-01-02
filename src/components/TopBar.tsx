@@ -164,6 +164,11 @@ export function TopBar({
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [confirmingNewFile, setConfirmingNewFile] = useState(false);
   const [popoverTopPx, setPopoverTopPx] = useState(96);
+  const [popoverLeft, setPopoverLeft] = useState<{ sequence: number; selection: number; layers: number }>({
+    sequence: 8,
+    selection: 8,
+    layers: 8,
+  });
   const headerRef = useRef<HTMLElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const selectionPopoverRef = useRef<HTMLDivElement>(null);
@@ -173,6 +178,84 @@ export function TopBar({
   const newFileModalRef = useRef<HTMLDivElement>(null);
   const cancelNewFileBtnRef = useRef<HTMLButtonElement>(null);
   const prevFocusedNewFileRef = useRef<HTMLElement | null>(null);
+
+  const row2ScrollRef = useRef<HTMLDivElement>(null);
+
+  const updatePopoverPositions = () => {
+    if (typeof window === 'undefined') return;
+    if (popoverRef.current) {
+      const rect = popoverRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 412);
+      setPopoverLeft((p) => ({ ...p, sequence: Math.min(Math.max(8, rect.left), maxLeft) }));
+    }
+    if (selectionPopoverRef.current) {
+      const rect = selectionPopoverRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 300);
+      setPopoverLeft((p) => ({ ...p, selection: Math.min(Math.max(8, rect.left), maxLeft) }));
+    }
+    if (layersPopoverRef.current) {
+      const rect = layersPopoverRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 224);
+      setPopoverLeft((p) => ({ ...p, layers: Math.min(Math.max(8, rect.left), maxLeft) }));
+    }
+  };
+
+  const handleToggleSequence = () => {
+    const next = !sequenceOpen;
+    if (next && popoverRef.current) {
+      const rect = popoverRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 412);
+      setPopoverLeft((p) => ({ ...p, sequence: Math.min(Math.max(8, rect.left), maxLeft) }));
+    }
+    setSelectionOpen(false);
+    setLayersOpen(false);
+    setShortcutsOpen(false);
+    setSequenceOpen(next);
+  };
+
+  const handleToggleSelection = () => {
+    const nextOpen = !selectionOpen;
+    if (nextOpen && selectionPopoverRef.current) {
+      const rect = selectionPopoverRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 300);
+      setPopoverLeft((p) => ({ ...p, selection: Math.min(Math.max(8, rect.left), maxLeft) }));
+    }
+    setSequenceOpen(false);
+    setLayersOpen(false);
+    setShortcutsOpen(false);
+    setSelectionOpen(nextOpen);
+    if (nextOpen && !multiSelectMode) {
+      if (activeTool !== 'select') onChangeTool('select');
+      onSetMultiSelectMode(true);
+    } else if (!nextOpen && multiSelectMode && selectedParts.length <= 1) {
+      onSetMultiSelectMode(false);
+    }
+  };
+
+  const handleToggleLayers = () => {
+    const nextOpen = !layersOpen;
+    if (nextOpen && layersPopoverRef.current) {
+      const rect = layersPopoverRef.current.getBoundingClientRect();
+      const maxLeft = Math.max(8, window.innerWidth - 224);
+      setPopoverLeft((p) => ({ ...p, layers: Math.min(Math.max(8, rect.left), maxLeft) }));
+    }
+    setSequenceOpen(false);
+    setSelectionOpen(false);
+    setShortcutsOpen(false);
+    setLayersOpen(nextOpen);
+  };
+
+  useEffect(() => {
+    if (!sequenceOpen && !selectionOpen && !layersOpen) return;
+    const scrollEl = row2ScrollRef.current;
+    if (!scrollEl) return;
+    scrollEl.addEventListener('scroll', updatePopoverPositions, { passive: true });
+    window.addEventListener('resize', updatePopoverPositions, { passive: true });
+    return () => {
+      scrollEl.removeEventListener('scroll', updatePopoverPositions);
+      window.removeEventListener('resize', updatePopoverPositions);
+    };
+  }, [sequenceOpen, selectionOpen, layersOpen]);
 
   useLayoutEffect(() => {
     const el = headerRef.current;
@@ -192,7 +275,7 @@ export function TopBar({
 
   useEffect(() => {
     if (!sequenceOpen && !selectionOpen && !layersOpen && !shortcutsOpen) return;
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: MouseEvent | PointerEvent) => {
       const target = e.target as Node;
       if (sequenceOpen && popoverRef.current && !popoverRef.current.contains(target)) {
         setSequenceOpen(false);
@@ -219,9 +302,11 @@ export function TopBar({
         setShortcutsOpen(false);
       }
     };
+    document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('mousedown', handlePointerDown);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
@@ -339,7 +424,7 @@ export function TopBar({
               disabled={isOptimizing}
               title="Add SVG or DXF file"
               aria-label="Import SVG or DXF file"
-              className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${BTN_IDLE}`}
+              className={`${ROW_BTN_BASE} w-9 sm:w-auto sm:px-2.5 ${BTN_IDLE}`}
             >
               <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden sm:inline">Add file</span>
@@ -369,7 +454,7 @@ export function TopBar({
               aria-pressed={activeView === 'samples'}
               title={activeView === 'samples' ? 'Back to Workspace' : 'Browse sample job library'}
               aria-label={activeView === 'samples' ? 'Back to Workspace' : 'Sample job library'}
-              className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+              className={`${ROW_BTN_BASE} w-9 md:w-auto md:px-2.5 ${
                 activeView === 'samples' ? BTN_ACTIVE : BTN_IDLE
               }`}
             >
@@ -386,7 +471,7 @@ export function TopBar({
               disabled={!canUndo || isOptimizing}
               title="Undo (Ctrl+Z)"
               aria-label="Undo"
-              className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${BTN_IDLE}`}
+              className={`${ROW_BTN_BASE} w-9 xl:w-auto xl:px-2.5 ${BTN_IDLE}`}
             >
               <Undo2 className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden xl:inline">Undo</span>
@@ -398,7 +483,7 @@ export function TopBar({
               disabled={!canRedo || isOptimizing}
               title="Redo (Ctrl+Shift+Z)"
               aria-label="Redo"
-              className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${BTN_IDLE}`}
+              className={`${ROW_BTN_BASE} w-9 xl:w-auto xl:px-2.5 ${BTN_IDLE}`}
             >
               <Redo2 className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden xl:inline">Redo</span>
@@ -421,7 +506,7 @@ export function TopBar({
               aria-pressed={activeView === 'export'}
               title={activeView === 'export' ? 'Back to Workspace' : 'Export DXF / PLT cut file'}
               aria-label={activeView === 'export' ? 'Back to Workspace' : 'Export DXF / PLT cut file'}
-              className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+              className={`${ROW_BTN_BASE} w-9 sm:w-auto sm:px-2.5 ${
                 activeView === 'export' ? BTN_ACTIVE : BTN_IDLE
               }`}
             >
@@ -486,38 +571,37 @@ export function TopBar({
       {activeView === 'workspace' && (
         <div className="relative flex items-center gap-1.5 sm:gap-2 px-2 sm:px-4 py-1.5 border-t border-slate-200/80 bg-white">
           <div className="relative flex-1 min-w-0">
-            <div className="flex flex-nowrap overflow-x-auto scrollbar-none items-center gap-1 sm:gap-1.5 py-0.5">
+            <div ref={row2ScrollRef} className="flex flex-nowrap overflow-x-auto scrollbar-none items-center gap-1 sm:gap-1.5 py-0.5">
               {/* Cut Sequence */}
               <div ref={popoverRef} className="relative shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    setSelectionOpen(false);
-                    setLayersOpen(false);
-                    setShortcutsOpen(false);
-                    setSequenceOpen((open) => !open);
-                  }}
+                  onClick={handleToggleSequence}
                   aria-expanded={sequenceOpen}
                   aria-label={`Cut Sequence (${parts.length})`}
                   title={`Cut Sequence (${parts.length} parts)`}
-                  className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                  className={`${ROW_BTN_BASE} w-9 sm:w-auto sm:px-2.5 ${
                     sequenceOpen ? BTN_ACTIVE : BTN_IDLE
                   }`}
                 >
                   <ListOrdered className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden lg:inline">Cut Sequence</span>
-                  <span className="hidden lg:inline font-mono tabular-nums text-[11px] text-slate-500">
+                  <span className="hidden sm:inline">Cut Sequence</span>
+                  <span className="hidden sm:inline font-mono tabular-nums text-[11px] text-slate-500">
                     ({parts.length})
                   </span>
                   <ChevronDown
-                    className={`hidden lg:inline w-3 h-3 text-slate-500 transition-transform ${sequenceOpen ? 'rotate-180' : ''}`}
+                    className={`hidden sm:inline w-3 h-3 text-slate-500 transition-transform ${sequenceOpen ? 'rotate-180' : ''}`}
                   />
                 </button>
 
                 {sequenceOpen && (
                   <div
-                    style={{ top: typeof window !== 'undefined' && window.innerWidth < 640 ? popoverTopPx : undefined }}
-                    className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto sm:top-full sm:mt-1.5 sm:w-[396px] max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col max-h-[min(70vh,460px)]"
+                    style={{
+                      top: popoverTopPx,
+                      left: typeof window !== 'undefined' && window.innerWidth < 640 ? 8 : popoverLeft.sequence,
+                      right: typeof window !== 'undefined' && window.innerWidth < 640 ? 8 : undefined,
+                    }}
+                    className="fixed sm:w-[396px] max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col max-h-[min(70vh,460px)]"
                   >
                     <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-200 shrink-0">
                       <div className="flex items-center gap-2 min-w-0">
@@ -741,47 +825,35 @@ export function TopBar({
                 title="Select & Move (V)"
                 aria-label="Select and Move"
                 aria-pressed={activeTool === 'select'}
-                className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                className={`${ROW_BTN_BASE} w-9 sm:w-auto sm:px-2.5 ${
                   activeTool === 'select' ? BTN_ACTIVE : BTN_IDLE
                 }`}
               >
                 <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden lg:inline">Move</span>
+                <span className="hidden sm:inline">Move</span>
               </button>
 
               <div ref={selectionPopoverRef} className="relative shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    setSequenceOpen(false);
-                    setLayersOpen(false);
-                    setShortcutsOpen(false);
-                    const nextOpen = !selectionOpen;
-                    setSelectionOpen(nextOpen);
-                    if (nextOpen && !multiSelectMode) {
-                      if (activeTool !== 'select') onChangeTool('select');
-                      onSetMultiSelectMode(true);
-                    } else if (!nextOpen && multiSelectMode && selectedParts.length <= 1) {
-                      onSetMultiSelectMode(false);
-                    }
-                  }}
+                  onClick={handleToggleSelection}
                   title="Selection and grouping actions"
                   aria-label="Multi-select parts"
                   aria-pressed={multiSelectMode}
                   aria-expanded={selectionOpen}
-                  className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                  className={`${ROW_BTN_BASE} w-9 sm:w-auto sm:px-2.5 ${
                     multiSelectMode || selectionOpen ? BTN_ACTIVE : BTN_IDLE
                   }`}
                 >
                   <CheckSquare className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden lg:inline">Multi</span>
+                  <span className="hidden sm:inline">Multi</span>
                   {selectedParts.length > 0 && (
-                    <span className="hidden lg:inline font-mono tabular-nums text-[11px] opacity-80">
+                    <span className="hidden sm:inline font-mono tabular-nums text-[11px] opacity-80">
                       ({selectedParts.length})
                     </span>
                   )}
                   <ChevronDown
-                    className={`hidden lg:inline w-3 h-3 text-slate-500 transition-transform ${selectionOpen ? 'rotate-180' : ''}`}
+                    className={`hidden sm:inline w-3 h-3 text-slate-500 transition-transform ${selectionOpen ? 'rotate-180' : ''}`}
                   />
                 </button>
 
@@ -789,8 +861,12 @@ export function TopBar({
                   <div
                     role="toolbar"
                     aria-label="Selection and grouping actions"
-                    style={{ top: typeof window !== 'undefined' && window.innerWidth < 640 ? popoverTopPx : undefined }}
-                    className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto sm:top-full sm:mt-1.5 sm:w-72 max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col"
+                    style={{
+                      top: popoverTopPx,
+                      left: typeof window !== 'undefined' && window.innerWidth < 640 ? 8 : popoverLeft.selection,
+                      right: typeof window !== 'undefined' && window.innerWidth < 640 ? 8 : undefined,
+                    }}
+                    className="fixed sm:w-72 max-w-[calc(100vw-1rem)] bg-white border border-slate-200 rounded-md shadow-xl z-50 flex flex-col"
                   >
                     <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-200">
                       <div className="min-w-0">
@@ -936,7 +1012,7 @@ export function TopBar({
                 title="Pan Bed (H / Space)"
                 aria-label="Pan Bed"
                 aria-pressed={activeTool === 'pan'}
-                className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                className={`${ROW_BTN_BASE} w-9 xl:w-auto xl:px-2.5 ${
                   activeTool === 'pan' ? BTN_ACTIVE : BTN_IDLE
                 }`}
               >
@@ -953,7 +1029,7 @@ export function TopBar({
                 title="Pick Entry Corner (C)"
                 aria-label="Pick Entry Corner"
                 aria-pressed={activeTool === 'corner'}
-                className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                className={`${ROW_BTN_BASE} w-9 lg:w-auto lg:px-2.5 ${
                   activeTool === 'corner' ? BTN_ACTIVE : BTN_IDLE
                 }`}
               >
@@ -970,7 +1046,7 @@ export function TopBar({
                 title="Route Waypoints"
                 aria-label="Route Waypoints"
                 aria-pressed={activeTool === 'route'}
-                className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                className={`${ROW_BTN_BASE} w-9 xl:w-auto xl:px-2.5 ${
                   activeTool === 'route'
                     ? 'border-orange-500 bg-orange-50 text-orange-800'
                     : BTN_IDLE
@@ -991,7 +1067,7 @@ export function TopBar({
                 title={`Toggle ${gridSnapMm} mm grid snap`}
                 aria-label="Toggle grid snap"
                 aria-pressed={snapEnabled}
-                className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                className={`${ROW_BTN_BASE} w-9 xl:w-auto xl:px-2.5 ${
                   snapEnabled ? BTN_ACTIVE : BTN_IDLE
                 }`}
               >
@@ -1002,29 +1078,28 @@ export function TopBar({
               <div ref={layersPopoverRef} className="relative shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    setSequenceOpen(false);
-                    setSelectionOpen(false);
-                    setShortcutsOpen(false);
-                    setLayersOpen((o) => !o);
-                  }}
+                  onClick={handleToggleLayers}
                   aria-expanded={layersOpen}
                   title="Layer visibility"
                   aria-label="Layer visibility"
-                  className={`${ROW_BTN_BASE} ${ICON_BTN_SIZE} ${
+                  className={`${ROW_BTN_BASE} w-9 sm:w-auto sm:px-2.5 ${
                     layersOpen ? BTN_ACTIVE : BTN_IDLE
                   }`}
                 >
                   <Layers className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden lg:inline">Layers</span>
+                  <span className="hidden sm:inline">Layers</span>
                   <ChevronDown
-                    className={`hidden lg:inline w-3 h-3 text-slate-500 transition-transform ${layersOpen ? 'rotate-180' : ''}`}
+                    className={`hidden sm:inline w-3 h-3 text-slate-500 transition-transform ${layersOpen ? 'rotate-180' : ''}`}
                   />
                 </button>
                 {layersOpen && (
                   <div
-                    style={{ top: typeof window !== 'undefined' && window.innerWidth < 640 ? popoverTopPx : undefined }}
-                    className="fixed sm:absolute left-2 right-2 sm:left-0 sm:right-auto sm:top-full sm:mt-1.5 sm:w-52 py-1.5 px-2 bg-white border border-slate-200 rounded-md shadow-xl z-50"
+                    style={{
+                      top: popoverTopPx,
+                      left: typeof window !== 'undefined' && window.innerWidth < 640 ? 8 : popoverLeft.layers,
+                      right: typeof window !== 'undefined' && window.innerWidth < 640 ? 8 : undefined,
+                    }}
+                    className="fixed sm:w-52 py-1.5 px-2 bg-white border border-slate-200 rounded-md shadow-xl z-50"
                   >
                     {LAYER_ITEMS.map((item) => (
                       <label
