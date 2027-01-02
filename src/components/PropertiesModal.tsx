@@ -193,7 +193,7 @@ export function PropertiesModal({
       }}
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4 bg-slate-900/40 backdrop-blur-[2px]"
     >
-      <div className="w-full sm:max-w-lg bg-white border-t sm:border border-slate-200 rounded-t-2xl sm:rounded-lg shadow-2xl flex flex-col max-h-[88dvh] sm:max-h-[86vh] pb-[env(safe-area-inset-bottom)] sm:pb-0">
+      <div className="w-full sm:max-w-lg bg-white border-t sm:border border-slate-200 rounded-t-2xl sm:rounded-lg shadow-2xl flex flex-col max-h-[96dvh] sm:max-h-[86vh] pb-[env(safe-area-inset-bottom)] sm:pb-0">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-slate-200 shrink-0">
           <div className="flex items-start gap-2.5 min-w-0">

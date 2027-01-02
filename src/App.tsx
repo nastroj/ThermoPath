@@ -1377,7 +1377,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="h-screen w-full flex flex-col overflow-hidden bg-slate-50 text-slate-900">
+    <div className="h-[100dvh] w-full flex flex-col overflow-hidden bg-slate-50 text-slate-900">
       <TopBar
         activeView={activeView}
         onChangeView={handleChangeView}
